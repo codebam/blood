@@ -420,3 +420,73 @@ fn main() -> u8 {
         assert rejected
     }
 }
+
+test "rust emit: owned-string index borrows and explicitly clones" {
+    let m = compiler.empty_module()
+    m.types = [
+        compiler.BirTypeNode.Unit,
+        compiler.BirTypeNode.Str,
+        compiler.BirTypeNode.Buf { elem: 1u32 },
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U64 },
+        compiler.BirTypeNode.View { elem: 1u32 },
+    ]
+    let place = compiler.BirPlace {
+        root: 0u32,
+        projections: [
+            compiler.BirProj.Index { index: 1u32, elem_ty: 1u32, bounds: compiler.Bounds.Checked },
+        ],
+    }
+    let f = compiler.BirFunction {
+        def: 0, always_inline: false, budget: Option.None, overflow: Option.None,
+        params: [], return_type: 0u32,
+        slots: [compiler.BirSlot { id: 0u32, name: "args", ty: 2u32, kind: compiler.BirSlotKind.Local }],
+        reg_types: [4u32, 3u32, 1u32], uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+        blocks: [],
+    }
+    let read_own = Option.Some(compiler.OwnershipOp.Read { dst: 0u32, access: compiler.BirMem.Root { at: place.clone() }, loan: 0u32 })
+    let borrowed = load_place_expr(m, f, place.clone(), 0u32, read_own, "t")?
+    assert borrowed.contains(".as_str()")
+    let copy_own = Option.Some(compiler.OwnershipOp.Copy { dst: 2u32, access: compiler.BirMem.Root { at: place.clone() } })
+    let cloned = load_place_expr(m, f, place, 2u32, copy_own, "t")?
+    assert cloned.contains(".clone()")
+}
+
+test "rust emit: moving out of an indexed owned element is refused" {
+    let m = compiler.empty_module()
+    m.types = [
+        compiler.BirTypeNode.Unit,
+        compiler.BirTypeNode.Str,
+        compiler.BirTypeNode.Buf { elem: 1u32 },
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U64 },
+    ]
+    let place = compiler.BirPlace {
+        root: 0u32,
+        projections: [
+            compiler.BirProj.Index { index: 1u32, elem_ty: 1u32, bounds: compiler.Bounds.Checked },
+        ],
+    }
+    let inst = compiler.BirInst {
+        origin: Option.None,
+        ownership: Option.Some(compiler.OwnershipOp.Take { dst: 0u32, access: compiler.BirMem.Root { at: place.clone() } }),
+        op: compiler.BirOp.LoadPlace { dst: 0u32, place },
+        body_start: 0u64, body_len: 0u64,
+    }
+    let f = compiler.BirFunction {
+        def: 0, always_inline: false, budget: Option.None, overflow: Option.None,
+        params: [], return_type: 1u32,
+        slots: [compiler.BirSlot { id: 0u32, name: "args", ty: 2u32, kind: compiler.BirSlotKind.Local }],
+        reg_types: [1u32, 3u32], uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+        blocks: [compiler.BirBlock { id: 0u32, label: "b", insts: [inst], term: compiler.BirTerminator.Return { value: 0u32, origin: Option.None }, loop_origin: Option.None }],
+    }
+    let types: Vec<u32> = []
+    let pending: Vec<u32> = []
+    let out = ""
+    let rejected = try {
+        emit_function(m, f, mut types, mut pending, mut out)?
+        false
+    } catch {
+        RustEmitError.Unsupported { message, .. } => message.contains("move out of an indexed owned element")
+        _ => ?
+    }
+    assert rejected
+}

@@ -1,0 +1,13 @@
+// diff: expect-exit 47
+// Borrow and explicitly clone owned-string elements through a shared slice parameter.
+priv fn pick(args: [str], at: u64) -> u64 {
+  let a = args[at]
+  if a == "beta" { at + 1 } else { 0 }
+}
+priv fn clone_at(args: [str], at: u64) -> str {
+  args[at].clone()
+}
+pub fn main() -> u8 {
+  let args: Vec<str> = ["alpha", "beta"]
+  if pick(args, 1) == 2 && clone_at(args, 0) == "alpha" { 47 } else { 0 }
+}

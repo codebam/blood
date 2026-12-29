@@ -9,6 +9,7 @@ priv struct PlaceAccess {
     priv cell: str,
     priv ro: str,
     priv raw: str,
+    priv indexed_owned: bool,
 }
 
 priv struct ReturnLoan {
@@ -135,6 +136,10 @@ priv fn reg_borrowed(f: compiler.BirFunction, reg: u32) -> bool {
     f.counted is .Some(c) && reg.to_u64() < c.regs.len() && c.regs[reg.to_u64()].borrowed
 }
 
+priv fn slot_borrowed(f: compiler.BirFunction, slot: u32) -> bool {
+    f.counted is .Some(c) && slot.to_u64() < c.slots.len() && c.slots[slot.to_u64()].borrowed
+}
+
 priv fn reg_mut_defined(f: compiler.BirFunction, reg: u32) -> bool {
     for block in f.blocks {
         for inst in block.insts {
@@ -182,6 +187,10 @@ priv fn slot_kind(m: compiler.BirModule, f: compiler.BirFunction, slot: u32) -> 
     for p in f.params {
         if p.slot == slot { return param_kind(m, p) }
     }
+    if !scalar_like(m, f.slots[slot.to_u64()].ty) && slot_borrowed(f, slot) {
+        if slot_mut_used(f, slot) { return .MutBox }
+        return .SharedBox
+    }
     let k = local_kind(m, f.slots[slot.to_u64()].ty)
     if k is .SharedBox && slot_mut_used(f, slot) { return .MutBox }
     k
@@ -227,15 +236,15 @@ priv fn root_access(m: compiler.BirModule, f: compiler.BirFunction, slot: u32, w
     let cell = "slot${slot}"
     if kind is .Scalar {
         let ro = if writable { "(&mut $cell)" } else { "(&$cell)" }
-        return PlaceAccess { ty, kind: CellKind.Scalar, cell: cell.clone(), ro, raw: cell.clone() }
+        return PlaceAccess { ty, kind: CellKind.Scalar, cell: cell.clone(), ro, raw: cell.clone(), indexed_owned: false }
     }
     if kind is .OwnedBox {
         let ro = if writable { "$cell.as_mut().unwrap()" } else { "$cell.as_ref().unwrap()" }
-        return PlaceAccess { ty, kind: CellKind.OwnedBox, cell: cell.clone(), ro, raw: "" }
+        return PlaceAccess { ty, kind: CellKind.OwnedBox, cell: cell.clone(), ro, raw: "", indexed_owned: false }
     }
     if kind is .SharedBox {
         let ro = "(*$cell.as_ref().unwrap())"
-        return PlaceAccess { ty, kind: CellKind.SharedBox, cell: cell.clone(), ro, raw: "" }
+        return PlaceAccess { ty, kind: CellKind.SharedBox, cell: cell.clone(), ro, raw: "", indexed_owned: false }
     }
     if kind is .MutBox {
         let ro = if writable {
@@ -243,18 +252,18 @@ priv fn root_access(m: compiler.BirModule, f: compiler.BirFunction, slot: u32, w
         } else {
             "(&**$cell.as_ref().unwrap())"
         }
-        return PlaceAccess { ty, kind: CellKind.MutBox, cell: cell.clone(), ro, raw: "" }
+        return PlaceAccess { ty, kind: CellKind.MutBox, cell: cell.clone(), ro, raw: "", indexed_owned: false }
     }
     if kind is .SharedDirect {
-        return PlaceAccess { ty, kind: CellKind.SharedDirect, cell: cell.clone(), ro: cell.clone(), raw: "" }
+        return PlaceAccess { ty, kind: CellKind.SharedDirect, cell: cell.clone(), ro: cell.clone(), raw: "", indexed_owned: false }
     }
     if scalar_like(m, ty) {
         let raw = "*$cell"
         let ro = if writable { "(&mut *$cell)" } else { "(&*$cell)" }
-        return PlaceAccess { ty, kind: CellKind.Scalar, cell: raw.clone(), ro, raw }
+        return PlaceAccess { ty, kind: CellKind.Scalar, cell: raw.clone(), ro, raw, indexed_owned: false }
     }
     let ro = if writable { "(&mut *$cell)" } else { "(&*$cell)" }
-    PlaceAccess { ty, kind: CellKind.MutDirect, cell: cell.clone(), ro, raw: "" }
+    PlaceAccess { ty, kind: CellKind.MutDirect, cell: cell.clone(), ro, raw: "", indexed_owned: false }
 }
 
 priv fn index_expr(m: compiler.BirModule, f: compiler.BirFunction, base: str, index: u32, bounds: compiler.Bounds, item: str) -> str {
@@ -275,7 +284,7 @@ priv fn access_field(m: compiler.BirModule, acc: PlaceAccess, field_idx: u64, fi
     let field_cell = "(${base}).f${field_idx}"
     if scalar_like(m, field_ty) {
         let ro = if writable { "(&mut ${field_cell})" } else { "(&${field_cell})" }
-        return PlaceAccess { ty: field_ty, kind: CellKind.Scalar, cell: field_cell.clone(), ro, raw: field_cell }
+        return PlaceAccess { ty: field_ty, kind: CellKind.Scalar, cell: field_cell.clone(), ro, raw: field_cell, indexed_owned: false }
     }
     match m.types[field_ty.to_u64()] {
         .Struct { .. } | .Enum { .. } | .Str | .Buf { .. } | .Array { .. } => {
@@ -284,7 +293,7 @@ priv fn access_field(m: compiler.BirModule, acc: PlaceAccess, field_idx: u64, fi
             } else {
                 "(${field_cell}).as_ref().unwrap()"
             }
-            PlaceAccess { ty: field_ty, kind: CellKind.OwnedBox, cell: field_cell, ro, raw: "" }
+            PlaceAccess { ty: field_ty, kind: CellKind.OwnedBox, cell: field_cell, ro, raw: "", indexed_owned: false }
         },
         _ => fail RustEmitError.Unsupported { item: item.clone(), message: "reference or tuple field" },
     }
@@ -300,13 +309,22 @@ priv fn access_index(m: compiler.BirModule, f: compiler.BirFunction, acc: PlaceA
         _ => fail RustEmitError.Unsupported { item: item.clone(), message: "index projection on a non-indexable place" },
     }
     if !scalar_like(m, elem_ty) {
-        fail RustEmitError.Unsupported { item: item.clone(), message: "index projection with an owned element" }
+        match m.types[elem_ty.to_u64()] {
+            .Str | .Struct { .. } | .Enum { .. } | .Buf { .. } | .Array { .. } => ()
+            _ => fail RustEmitError.Unsupported { item: item.clone(), message: "index projection with an unsupported owned element" },
+        }
+        let base = acc.ro
+        let ie = index_expr(m, f, base, index, bounds, item)
+        let elem = "(${base})[${ie}]"
+        let ro = if writable { "(&mut ${elem})" } else { "(&${elem})" }
+        let kind = if writable { CellKind.MutDirect } else { CellKind.SharedBox }
+        return PlaceAccess { ty: elem_ty, kind, cell: elem.clone(), ro, raw: "", indexed_owned: true }
     }
     let base = acc.ro
     let ie = index_expr(m, f, base, index, bounds, item)
     let elem = "(${base})[${ie}]"
     let ro = if writable { "(&mut ${elem})" } else { "(&${elem})" }
-    PlaceAccess { ty: elem_ty, kind: CellKind.Scalar, cell: elem.clone(), ro, raw: elem }
+    PlaceAccess { ty: elem_ty, kind: CellKind.Scalar, cell: elem.clone(), ro, raw: elem, indexed_owned: false }
 }
 
 priv fn access_variant(m: compiler.BirModule, acc: PlaceAccess, variant_idx: u32, field_idx: u64, field_ty: u32, writable: bool, item: str) -> PlaceAccess fails { RustEmitError } {
@@ -318,12 +336,12 @@ priv fn access_variant(m: compiler.BirModule, acc: PlaceAccess, variant_idx: u32
     let view = "match ${acc.ro} { E${def}::V${variant_idx} { f${field_idx}: field, .. } => field, _ => unreachable!(\"checked enum variant\") }"
     if scalar_like(m, field_ty) {
         let raw = "(*(${view}))"
-        return PlaceAccess { ty: field_ty, kind: CellKind.Scalar, cell: raw.clone(), ro: view, raw }
+        return PlaceAccess { ty: field_ty, kind: CellKind.Scalar, cell: raw.clone(), ro: view, raw, indexed_owned: false }
     }
     match m.types[field_ty.to_u64()] {
         .Struct { .. } | .Enum { .. } | .Str | .Buf { .. } | .Array { .. } => {
             let ro = "(${view}).as_ref().unwrap()"
-            PlaceAccess { ty: field_ty, kind: CellKind.SharedBox, cell: view, ro, raw: "" }
+            PlaceAccess { ty: field_ty, kind: CellKind.SharedBox, cell: view, ro, raw: "", indexed_owned: false }
         },
         _ => fail RustEmitError.Unsupported { item: item.clone(), message: "reference enum field" },
     }
@@ -337,7 +355,7 @@ priv fn place_access(m: compiler.BirModule, f: compiler.BirFunction, place: comp
             .Index { index, elem_ty, bounds } => access_index(m, f, acc, index, elem_ty, bounds, writable, item)?,
             .Variant { variant_idx, field_idx, field_ty } => access_variant(m, acc, variant_idx, field_idx, field_ty, writable, item)?,
             .Deref { elem_ty, .. } => match m.types[acc.ty.to_u64()] {
-                .View { .. } | .Mut { .. } => PlaceAccess { ty: elem_ty, kind: acc.kind, cell: acc.cell, ro: acc.ro, raw: acc.raw },
+                .View { .. } | .Mut { .. } => PlaceAccess { ty: elem_ty, kind: acc.kind, cell: acc.cell, ro: acc.ro, raw: acc.raw, indexed_owned: acc.indexed_owned },
                 _ => fail RustEmitError.Unsupported { item: item.clone(), message: "deref projection on a non-view place" },
             },
             .UnionField => fail RustEmitError.Unsupported { item: item.clone(), message: "union field projection" },

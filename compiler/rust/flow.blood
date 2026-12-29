@@ -36,7 +36,7 @@ priv fn place_ref_for_param(m: compiler.BirModule, f: compiler.BirFunction, plac
         .View { elem } => match m.types[elem.to_u64()] { .Str => true, _ => false },
         _ => false,
     }
-    let source_str_owned = match m.types[acc.ty.to_u64()] { .Str => acc.kind is .OwnedBox, _ => false }
+    let source_str_owned = match m.types[acc.ty.to_u64()] { .Str => acc.kind is .OwnedBox || acc.indexed_owned, _ => false }
     if target_text && source_str_owned { "${expr}.as_str()" } else { expr }
 }
 
@@ -262,12 +262,13 @@ priv fn load_place_expr(m: compiler.BirModule, f: compiler.BirFunction, place: c
         }
         let expr = acc.ro
         let target_text = match m.types[dst_ty.to_u64()] { .Str | .View { .. } => true, _ => false }
-        let source_owned_str = match m.types[acc.ty.to_u64()] { .Str => acc.kind is .OwnedBox, _ => false }
+        let source_owned_str = match m.types[acc.ty.to_u64()] { .Str => acc.kind is .OwnedBox || acc.indexed_owned, _ => false }
         if target_text && source_owned_str { return "${expr}.as_str()" }
         return expr
     }
-    let acc = place_access(m, f, place, copy || take, item)?
     if take {
+        let acc = place_access(m, f, place, true, item)?
+        if acc.indexed_owned { fail RustEmitError.Unsupported { item: item.clone(), message: "move out of an indexed owned element" } }
         match acc.kind {
             .OwnedBox | .MutBox => return "${acc.cell}.take().unwrap()",
             .Scalar => return acc.raw,
@@ -275,6 +276,8 @@ priv fn load_place_expr(m: compiler.BirModule, f: compiler.BirFunction, place: c
         }
     }
     if copy {
+        let acc = place_access(m, f, place, false, item)?
+        if acc.indexed_owned { return "(*(${acc.ro})).clone()" }
         match acc.kind {
             .OwnedBox => if scalar_enum_type(m, acc.ty) { return "*(${acc.ro})" } else { return "(${acc.ro}).clone()" },
             .SharedBox => return acc.ro,
@@ -313,6 +316,23 @@ priv fn buf_source_ref(m: compiler.BirModule, f: compiler.BirFunction, source: c
     match source {
         .Place { place } => place_access(m, f, place, false, item)?.ro,
         .Const { def, .. } => fail RustEmitError.Unsupported { item: item.clone(), message: "const buffer source" },
+    }
+}
+
+priv fn owned_elem_value(m: compiler.BirModule, f: compiler.BirFunction, reg: u32, elem_ty: u32, dead: bool, item: str) -> str fails { RustEmitError } {
+    if scalar_like(m, elem_ty) { return "r$reg" }
+    let k = reg_kind(m, f, reg)
+    match m.types[elem_ty.to_u64()] {
+        .Str => match k {
+            .OwnedBox => if dead { "r$reg.take().unwrap()" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "implicit copy of an owned value" } },
+            .SharedBox => if static_str_reg(m, f, reg) { "blood_rust_runtime::Text::from(${reg_text_ref(m, f, reg, item)?})" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "implicit copy of borrowed text into an owner" } },
+            _ => fail RustEmitError.Unsupported { item: item.clone(), message: "owned container element operand" },
+        },
+        _ => match k {
+            .OwnedBox => if dead { "r$reg.take().unwrap()" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "implicit copy of an owned value" } },
+            .Scalar => "r$reg",
+            _ => fail RustEmitError.Unsupported { item: item.clone(), message: "owned container element from a borrowed view" },
+        },
     }
 }
 
@@ -401,6 +421,20 @@ priv fn emit_inst(m: compiler.BirModule, item: str, f: compiler.BirFunction, bi:
                     fail RustEmitError.Unsupported { item: item.clone(), message: "owned store operand" }
                 }
                 out.push("    ${acc.cell} = Some($raw);
+")
+            } else if acc.indexed_owned {
+                let dest_ty = acc.ty
+                let raw = if sk is .OwnedBox {
+                    if dead_register(m, f, bi, ii, src) { "r$src.take().unwrap()" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "implicit copy of an owned value" } }
+                } else if sk is .SharedBox {
+                    match m.types[dest_ty.to_u64()] {
+                        .Str => if static_str_reg(m, f, src) { "blood_rust_runtime::Text::from(${reg_text_ref(m, f, src, item)?})" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "implicit copy of borrowed text into an owner" } },
+                        _ => fail RustEmitError.Unsupported { item: item.clone(), message: "owned store from a borrowed view" },
+                    }
+                } else {
+                    fail RustEmitError.Unsupported { item: item.clone(), message: "owned store operand" }
+                }
+                out.push("    *(${acc.ro}) = $raw;
 ")
             } else if acc.kind is .SharedBox {
                 if !(sk is .SharedBox) { fail RustEmitError.Unsupported { item: item.clone(), message: "borrowed store operand" } }
@@ -544,12 +578,21 @@ priv fn emit_inst(m: compiler.BirModule, item: str, f: compiler.BirFunction, bi:
         },
         .BufSet { place, index, elem, .. } => {
             let acc = place_access(m, f, place, true, item)?
-            out.push("    { let __blood_i = r$index as usize; assert!(__blood_i < (${acc.ro}).len(), \"bounds_check\"); (${acc.ro})[__blood_i] = r$elem; }
+            let elem_ty = match m.types[acc.ty.to_u64()] {
+                .Buf { elem: elem_type } => elem_type,
+                _ => fail RustEmitError.Unsupported { item: item.clone(), message: "buffer store on a non-buffer place" },
+            }
+            let ev = owned_elem_value(m, f, elem, elem_ty, dead_register(m, f, bi, ii, elem), item)?
+            out.push("    { let __blood_i = r$index as usize; assert!(__blood_i < (${acc.ro}).len(), \"bounds_check\"); (${acc.ro})[__blood_i] = $ev; }
 ")
         },
         .BufPush { place, elem } => {
             let acc = place_access(m, f, place, true, item)?
-            let ev = reg_raw_copy(m, f, elem, dead_register(m, f, bi, ii, elem), item)?
+            let elem_ty = match m.types[acc.ty.to_u64()] {
+                .Buf { elem: elem_type } => elem_type,
+                _ => fail RustEmitError.Unsupported { item: item.clone(), message: "buffer push on a non-buffer place" },
+            }
+            let ev = owned_elem_value(m, f, elem, elem_ty, dead_register(m, f, bi, ii, elem), item)?
             out.push("    (${acc.ro}).push($ev);
 ")
         },

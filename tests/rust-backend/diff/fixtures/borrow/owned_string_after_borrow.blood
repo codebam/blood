@@ -1,0 +1,8 @@
+// diff: expect-exit 45
+// Use an owned-string collection after a shared borrow of one element.
+pub fn main() -> u8 {
+  let args: Vec<str> = ["alpha", "beta"]
+  let first = args[0]
+  let n = args.len()
+  if first == "alpha" && n == 2 { 45 } else { 0 }
+}

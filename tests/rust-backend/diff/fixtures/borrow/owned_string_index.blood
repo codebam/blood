@@ -1,0 +1,9 @@
+// diff: expect-exit 44
+// Borrow owned-string elements by literal and variable index.
+pub fn main() -> u8 {
+  let args: Vec<str> = ["msg", "x"]
+  let first = args[0]
+  let i: u64 = 1u64
+  let second = args[i]
+  if args.len() == 2 && first == "msg" && second == "x" { 44 } else { 0 }
+}
