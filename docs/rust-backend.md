@@ -2,12 +2,12 @@
 
 The Rust backend is an opt-in source emitter for a verified MVP subset of Blood. Passing
 `--emit=rust` to `blood build` lowers the linked Blood BIR of one executable program to a
-single standalone Rust 2021 source file. The default `blood build` and `blood run` paths
+single Rust 2021 source file. The default `blood build` and `blood run` paths
 still use the native backend; nothing changes unless `--emit=rust` is passed.
 
 Emitted Rust starts with `#![forbid(unsafe_code)]`, inlines the small dependency-free
 `blood_rust_runtime` prelude (owned text/byte views and bounds/UTF-8 checked slices), and is
-compiled and run in verification with:
+standalone unless it uses the optional process boundary below. For standalone programs:
 
     rustc -F unsafe-code --edition 2021 OUT.rs -o program
 
@@ -15,12 +15,38 @@ Unsupported Blood is refused before any output file is written, with
 `error: rust emit: unsupported ...` (or a link/malformed/io diagnostic). There is no
 partial source file and no fallback to native execution.
 
+## Optional process boundary (Linux/glibc)
+
+Two plain, non-variadic C signatures have fixed safe Rust bindings:
+`artery_sys_flush_stdio() -> void` calls C `fflush(stdout)` then `fflush(stderr)`,
+ignoring both results; `artery_sys_exit_now(i32) -> void` calls `_exit` without
+another flush, destructors or `atexit` handlers. Neither operation uses Rust's
+stream buffers or normal process exit. Other symbols and ABI variants, including
+errno capture, are refused. This does not grant general C linkage or Stdio support.
+
+For programs using these bindings, generate the trusted crate from the checkout
+(never from application input), review it, then link it separately:
+
+    blood run --offline tools/gen-rust-host.blood > "$WORK/host.rs"
+    rustc --edition 2021 --crate-name blood_rust_host --crate-type rlib \
+        "$WORK/host.rs" -o "$WORK/libblood_rust_host.rlib"
+    rustc -F unsafe-code --edition 2021 OUT.rs \
+        --extern blood_rust_host="$WORK/libblood_rust_host.rlib" -o program
+
+The host crate alone contains foreign declarations and unsafe calls. It requires
+glibc's live C standard streams: no native component may close or rebind them.
+Only libc sees its own stream pointers, and every `i32` is a valid Linux C exit
+status argument. The application cannot pass a pointer or choose a C symbol.
+
 ## Supported subset
 
 - **Entry and control flow:** a standalone `main` program with no parameters returning
   `u8` (process exit status) or unit `()`. `if`/`else`, `while`, stateful `loop` with
   `break`/`continue`, exhaustive `match` (including `match move`), direct and nested
-  calls, and static specialization of generic function instances.
+  calls, and static specialization of generic function instances. Masked `defer`
+  cleanup saves and saturating-increments the thread-local low 32-bit interrupt
+  depth, then restores it while retaining the current pending and shield bits.
+  This does not implement a scheduler or asynchronous interrupt delivery.
 - **Scalars:** `u8`, `u16`, `u32`, `u64`, `i8`, `i16`, `i32`, `i64`, `bool`;
   checked and wrapping integer arithmetic, bitwise operators, checked/wrapping shifts,
   comparisons, boolean operators, and integer casts.
@@ -48,7 +74,7 @@ partial source file and no fallback to native execution.
 
 - **No floats:** `f16`/`f32`/`f64` types, literals, arithmetic and casts are refused.
 - **Unsupported language features:** closures, tuple values/types, function values,
-  SIMD/lane operations, arenas, runtime cells, threads/tasks, FFI, `@budget`/contracts,
+  SIMD/lane operations, arenas, runtime cells, threads/tasks, general FFI, `@budget`/contracts,
   and host I/O or `std.sys` services (including `Stdio`) are outside the MVP. A rejected
   foreign call (`CCall`) reports the C symbol and the calling Blood item. The
   `unsupported` fixture group keeps closures, floats, `Map` lookups and tuples as required

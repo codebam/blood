@@ -1,0 +1,16 @@
+// diff: expect-exit 47
+// Calls in a defer require masked cleanup, including the early return path.
+priv fn record(mut n: u64, digit: u64) { n = n * 10 + digit }
+
+priv fn work(mut n: u64, early: bool) {
+    defer record(mut n, 2)
+    if early { return }
+    defer record(mut n, 1)
+}
+
+pub fn main() -> u8 {
+    let n: u64 = 0
+    work(mut n, true)
+    work(mut n, false)
+    if n == 212 { 47 } else { 0 }
+}

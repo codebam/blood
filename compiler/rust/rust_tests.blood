@@ -152,6 +152,55 @@ test "rust emit: text lends checked byte slices without cloning" {
     }
 }
 
+test "rust emit: process shims use only the trusted host API" {
+    provide { std.os.Libc } {
+        let src = "namespace rp;
+extern service Native {
+    fn flush() = \"artery_sys_flush_stdio\";
+    fn quit(code: i32) = \"artery_sys_exit_now\";
+}
+fn main() { provide { Native } { Native.flush(); Native.quit(47) } }
+"
+        let prog = close_sample([("src/main.blood", src)], "rp.main", blood.drive_core.host_target_triple())?
+        let text = emit_rust_source(prog)?
+        assert text.contains("#![forbid(unsafe_code)]")
+        assert text.contains("blood_rust_host::flush_stdio()")
+        assert text.contains("blood_rust_host::exit_now(")
+        assert !text.contains("unsafe {") && !text.contains("extern ")
+    }
+}
+
+test "rust emit: process shims reject mismatched signatures" {
+    provide { std.os.Libc } {
+        let src = "namespace rp;
+extern service Native { fn quit(code: u32) = \"artery_sys_exit_now\"; }
+fn main() { provide { Native } { Native.quit(47) } }
+"
+        let prog = close_sample([("src/main.blood", src)], "rp.main", blood.drive_core.host_target_triple())?
+        let rejected = try {
+            let _ = emit_rust_source(prog)?
+            false
+        } catch {
+            RustEmitError.Unsupported { message, .. } => message.contains("CCall (artery_sys_exit_now)")
+            _ => ?
+        }
+        assert rejected
+    }
+}
+
+test "rust emit: masked cleanup saves and restores the depth" {
+    provide { std.os.Libc } {
+        let src = "namespace rp;
+fn clean() {}
+fn main() { defer clean() }
+"
+        let prog = close_sample([("src/main.blood", src)], "rp.main", blood.drive_core.host_target_triple())?
+        let text = emit_rust_source(prog)?
+        assert text.contains(" = blood_rust_runtime::unwind_begin();")
+        assert text.contains("blood_rust_runtime::unwind_end(r")
+    }
+}
+
 test "rust emit: foreign call refusal names the symbol without writing output" {
     provide { std.os.Libc } {
         let src = "namespace rp;

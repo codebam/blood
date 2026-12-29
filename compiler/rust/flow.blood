@@ -336,6 +336,32 @@ priv fn owned_elem_value(m: compiler.BirModule, f: compiler.BirFunction, reg: u3
     }
 }
 
+/// Only these two complete, plain C signatures map to fixed safe host calls.
+/// Never interpolate a foreign symbol into generated Rust or discard errno.
+priv fn process_call(m: compiler.BirModule, f: compiler.BirFunction, sig: compiler.CSignature, args: Vec<compiler.BirCallArg>, item: str) -> Option<str> fails { RustEmitError } {
+    if !(sig.kind is .Plain && sig.ret is .Void) || sig.errno || sig.variadic_from is .Some
+        || sig.callbacks.len() != 0 || sig.ctx_params.len() != 0 || sig.target_mask != 255
+        || args.len() != sig.params.len() { return .None }
+    if sig.symbol == "artery_sys_flush_stdio" && args.len() == 0 {
+        return .Some("blood_rust_host::flush_stdio()")
+    }
+    if sig.symbol == "artery_sys_exit_now" && args.len() == 1 && sig.params[0] is .Int { scalar: .I32 } {
+        let code = match args[0] {
+            .ByValue { reg, convention: .Read } => {
+                if !(m.types[f.reg_types[reg.to_u64()].to_u64()] is .Scalar { scalar: .I32 }) { return .None }
+                reg_scalar_expr(f, reg, item)
+            },
+            .ByPlace { place, convention: .Read } => {
+                if !(m.types[compiler.place_ty(f, place).to_u64()] is .Scalar { scalar: .I32 }) { return .None }
+                place_read_scalar(m, f, place, item)?
+            },
+            _ => return .None,
+        }
+        return .Some("blood_rust_host::exit_now($code)")
+    }
+    .None
+}
+
 priv fn emit_inst(m: compiler.BirModule, item: str, f: compiler.BirFunction, bi: u64, ii: u64, mut out: str, mut pending: Vec<u32>) fails { RustEmitError } {
     let inst = f.blocks[bi].insts[ii]
     match inst.op {
@@ -515,7 +541,15 @@ priv fn emit_inst(m: compiler.BirModule, item: str, f: compiler.BirFunction, bi:
             let expr = direct_call(m, f, callee, args, bi, ii, item, mut pending)?
             write_reg_expr(f, m, dst, expr, mut out)
         },
-        .CCall { sig, .. } => fail RustEmitError.Unsupported { item: item.clone(), message: "operation CCall (${sig.symbol})" },
+        .CCall { dst, errno, sig, args } => {
+            if errno is .None && process_call(m, f, sig, args, item)? is .Some(expr) {
+                write_reg_expr(f, m, dst, expr, mut out)
+            } else {
+                fail RustEmitError.Unsupported { item: item.clone(), message: "operation CCall (${sig.symbol})" }
+            }
+        },
+        .UnwindBegin { dst } => write_reg_expr(f, m, dst, "blood_rust_runtime::unwind_begin()", mut out),
+        .UnwindEnd { prev } => out.push("    blood_rust_runtime::unwind_end(r$prev);\n"),
         .CheckBounds { place, index } => {
             let acc = place_access(m, f, place, false, item)?
             out.push("    assert!((r$index as usize) < (${acc.ro}).len(), \"bounds_check\");
@@ -660,7 +694,7 @@ priv fn emit_inst(m: compiler.BirModule, item: str, f: compiler.BirFunction, bi:
         .StrFromUtf8Unchecked { .. } | .BufPop { .. } | .BufTruncate { .. } | .BufCopyBytes { .. }
         | .BufGrowU8 { .. } | .LoadConstDef { .. } | .QuoteDef { .. } | .MathUnary { .. } | .BlackBox { .. }
         | .LaneBinary { .. } | .LaneSplat { .. } | .LaneGet { .. } | .LaneOp { .. } | .ContractBegin { .. }
-        | .ContractEnd { .. } | .UnwindBegin { .. } | .UnwindEnd { .. } | .TraceFail { .. } | .MonotonicNs { .. }
+        | .ContractEnd { .. } | .TraceFail { .. } | .MonotonicNs { .. }
         | .WallNs { .. } | .PerfCounter { .. } | .TestCheck { .. } | .TargetLinux { .. } | .SiteHere { .. } | .HostIo { .. }
         | .ConstructRec { .. } | .TakeRec { .. } | .ReadRecTag { .. } | .LoadLe { .. } | .StoreLe { .. }
         | .StrFromChar { .. } => fail RustEmitError.Unsupported { item: item.clone(), message: "operation ${compiler.bir_op_name(inst.op)}".clone() },

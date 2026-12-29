@@ -7,6 +7,29 @@ priv fn runtime_prelude() -> str {
     pub type Text = String;
     pub type Bytes = Vec<u8>;
 
+    // Only the low 32 bits are nesting depth. Pending and shield bits may
+    // change during cleanup, so unwind_end must read the current word.
+    std::thread_local! {
+        static MASK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    fn set_depth(word: u64, depth: u32) -> u64 {
+        (word & !u64::from(u32::MAX)) | u64::from(depth)
+    }
+
+    pub fn unwind_begin() -> i32 {
+        MASK.with(|mask| {
+            let word = mask.get();
+            let depth = word as u32;
+            mask.set(set_depth(word, depth.saturating_add(1)));
+            depth as i32
+        })
+    }
+
+    pub fn unwind_end(prev: i32) {
+        MASK.with(|mask| mask.set(set_depth(mask.get(), prev as u32)));
+    }
+
     fn offsets(from: u64, to: u64) -> Option<Range<usize>> {
         Some(usize::try_from(from).ok()?..usize::try_from(to).ok()?)
     }

@@ -1,0 +1,38 @@
+/// Emit the trusted Rust host crate separately from application code. Build it
+/// once with rustc and pass the rlib via --extern (see docs/rust-backend.md).
+namespace gen_rust_host;
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("//! Trusted process boundary for Linux/glibc. No caller-supplied pointers or symbols.
+#![deny(unsafe_op_in_unsafe_fn)]
+
+#[cfg(not(all(target_os = \"linux\", target_env = \"gnu\")))]
+compile_error!(\"blood_rust_host requires Linux/glibc\");
+
+use std::ffi::{c_int, c_void};
+
+unsafe extern \"C\" {
+    static mut stdout: *mut c_void;
+    static mut stderr: *mut c_void;
+    fn fflush(stream: *mut c_void) -> c_int;
+    fn _exit(status: c_int) -> !;
+}
+
+/// Flush C stdio in order, even when the first flush fails.
+pub fn flush_stdio() {
+    // SAFETY: glibc owns these live FILE pointers. The host must not close
+    // or rebind either stream; no generated operation can do so. We pass
+    // them straight back to glibc, which locks the streams in fflush.
+    unsafe {
+        fflush(stdout);
+        fflush(stderr);
+    }
+}
+
+/// Terminate without running atexit handlers, destructors or another flush.
+pub fn exit_now(code: i32) -> ! {
+    // SAFETY: Linux c_int is i32; _exit accepts every bit pattern and never returns.
+    unsafe { _exit(code) }
+}
+")?
+}
