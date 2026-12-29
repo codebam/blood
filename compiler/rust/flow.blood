@@ -515,6 +515,7 @@ priv fn emit_inst(m: compiler.BirModule, item: str, f: compiler.BirFunction, bi:
             let expr = direct_call(m, f, callee, args, bi, ii, item, mut pending)?
             write_reg_expr(f, m, dst, expr, mut out)
         },
+        .CCall { sig, .. } => fail RustEmitError.Unsupported { item: item.clone(), message: "operation CCall (${sig.symbol})" },
         .CheckBounds { place, index } => {
             let acc = place_access(m, f, place, false, item)?
             out.push("    assert!((r$index as usize) < (${acc.ro}).len(), \"bounds_check\");
@@ -625,9 +626,16 @@ priv fn emit_inst(m: compiler.BirModule, item: str, f: compiler.BirFunction, bi:
             let raw = "(${acc.ro}).len() as u64"
             write_reg_expr(f, m, dst, raw, mut out)
         },
-        .SliceSub { dst, src, start, end, .. } => {
-            let base = reg_slice_ref(m, f, src, item)?
-            let raw = "{ let __blood_lo = r$start as usize; let __blood_hi = r$end as usize; assert!(__blood_lo <= __blood_hi && __blood_hi <= (${base}).len(), \"bounds_check\"); &(${base})[__blood_lo..__blood_hi] }"
+        .SliceSub { dst, elem_ty, src, start, end, .. } => {
+            // A text lend lowers to SliceSub over str or view str, not an existing slice.
+            let ty = f.reg_types[src.to_u64()]
+            let raw = if is_u8_type(m, elem_ty) && (m.types[ty.to_u64()] is .Str || compiler.is_view_str(m, ty)) {
+                let text = reg_text_ref(m, f, src, item)?
+                "blood_rust_runtime::view_range(${text}.as_bytes(), r$start as u64, r$end as u64)"
+            } else {
+                let base = reg_slice_ref(m, f, src, item)?
+                "{ let __blood_lo = r$start as usize; let __blood_hi = r$end as usize; assert!(__blood_lo <= __blood_hi && __blood_hi <= (${base}).len(), \"bounds_check\"); &(${base})[__blood_lo..__blood_hi] }"
+            }
             write_reg_expr(f, m, dst, raw, mut out)
         },
         .MakeTuple { dst, ty, elems } => {

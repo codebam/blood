@@ -127,6 +127,52 @@ fn main() -> u8 {
     }
 }
 
+test "rust emit: text lends checked byte slices without cloning" {
+    let m = compiler.empty_module()
+    m.types = [.Str, .View { elem: 0 }, .Scalar { scalar: .U8 }, .Slice { elem: 2 }, .Scalar { scalar: .U64 }]
+    let inst = compiler.BirInst {
+        origin: .None, ownership: .None, body_start: 0, body_len: 0,
+        op: .SliceSub { dst: 3, elem_ty: 2, src: 0, start: 1, end: 2, bounds: .Checked },
+    }
+    let f = compiler.BirFunction {
+        def: 0, always_inline: false, budget: .None, overflow: .None,
+        params: [], return_type: 3, slots: [], reg_types: [0, 4, 4, 3], uses_arena: false,
+        fails: .None, wired: [], needs: [], call_caps: [],
+        blocks: [compiler.BirBlock { id: 0, label: "b", insts: [inst], term: .Return { value: 3, origin: .None }, loop_origin: .None }],
+    }
+    for ty in [0u32, 1u32] {
+        f.reg_types[0] = ty
+        let pending: Vec<u32> = []
+        let out = ""
+        emit_inst(m, "t", f, 0, 0, mut out, mut pending)?
+        assert out.contains("blood_rust_runtime::view_range(")
+        assert out.contains(".as_bytes(), r1 as u64, r2 as u64)")
+        assert !out.contains(".clone()")
+        assert !out.contains(".take()")
+    }
+}
+
+test "rust emit: foreign call refusal names the symbol without writing output" {
+    provide { std.os.Libc } {
+        let src = "namespace rp;
+extern service Native { fn flush() = \"rp_flush\"; }
+fn main() { provide { Native } { Native.flush() } }
+"
+        let target = blood.drive_core.host_target_triple()
+        let prog = close_sample([("src/main.blood", src)], "rp.main", target)?
+        let mem = blood.drive_core.mem_files()
+        let rejected = try {
+            let _ = emit_rust_export(mut mem, prog, "/out.rs")?
+            false
+        } catch {
+            RustEmitError.Unsupported { message, .. } => message.contains("CCall") && message.contains("rp_flush")
+            _ => ?
+        }
+        assert rejected
+        assert !mem.mem_contains("/out.rs")
+    }
+}
+
 test "rust emit: unsupported float refuses without writing output" {
     provide { std.os.Libc } {
         let src = "namespace rp;

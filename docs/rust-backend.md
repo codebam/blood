@@ -30,8 +30,10 @@ partial source file and no fallback to native execution.
   `Option<T>` uses the same enum lowering.
 - **Text, bytes and slices:** owned `str` (Rust `String`), literals, concatenation,
   equality, byte length, push, byte indexing, checked slicing with UTF-8 boundaries, and
-  `view str` borrows; `buf<u8>` (Rust `Vec<u8>`), `buf<T>`/`Vec<T>` and `[T; N]`/`[T]`
-  with scalar-like elements; length, indexing, mutation, growth, iteration and sub-slices.
+  `view str` borrows. Text can lend a read-only `[u8]` without copying. Byte sub-slices
+  check bounds but may split a UTF-8 character. The backend supports `buf<u8>` (Rust
+  `Vec<u8>`), `buf<T>`/`Vec<T>` and `[T; N]`/`[T]` with scalar-like elements, including
+  length, indexing, mutation, growth, iteration and sub-slices.
   The `runtime` fixtures cover `std.buf.slice_u8` / `std.buf.slice_u8_mut` and fixed
   arrays.
 - **Ownership and borrows:** read parameters lower to `&T` / `&str` / `&[T]`, mutable
@@ -47,7 +49,8 @@ partial source file and no fallback to native execution.
 - **No floats:** `f16`/`f32`/`f64` types, literals, arithmetic and casts are refused.
 - **Unsupported language features:** closures, tuple values/types, function values,
   SIMD/lane operations, arenas, runtime cells, threads/tasks, FFI, `@budget`/contracts,
-  and host I/O or `std.sys` services (including `Stdio`) are outside the MVP. The
+  and host I/O or `std.sys` services (including `Stdio`) are outside the MVP. A rejected
+  foreign call (`CCall`) reports the C symbol and the calling Blood item. The
   `unsupported` fixture group keeps closures, floats, `Map` lookups and tuples as required
   rejections; any BIR operation or type outside the implemented list fails emission with
   an explicit unsupported diagnostic.
@@ -98,8 +101,8 @@ library:
 `smoke/run.sh` emits and compares two scalar fixtures, requires distinct Rust sources and
 rustc `-F unsafe-code`, compares native and Rust exit status/stdout/stderr, and requires a
 floating-point fixture to be refused with no partial output. `diff/run.sh` runs all seven
-MVP groups (31 fixtures: 27 matched native runs plus 4 expected rejections) and fails on
-any missing output, mismatch, timeout, skip or accepted unsupported case. See the
+MVP groups (including expected rejections) and fails on any missing output, mismatch,
+timeout, skip or accepted unsupported case. See the
 [differential harness README](../tests/rust-backend/diff/README.md) for options and the
 adapter contract.
 
