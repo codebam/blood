@@ -52,9 +52,20 @@ priv fn default_home(m: compiler.BirModule, ty: u32, item: str) -> str fails { R
 
 priv fn emit_function(m: compiler.BirModule, f: compiler.BirFunction, mut types: Vec<u32>, mut pending: Vec<u32>, mut out: str) fails { RustEmitError } {
     let item = function_label(m, f)
-    if f.fails is .Some || f.needs.len() != 0u64 || f.uses_arena {
-        fail RustEmitError.Unsupported { item: item.clone(), message: "effects, failure or arena use" }
+    // Resolved static services arrive as direct calls; unresolved wiring and
+    // evidence need a runtime dictionary this value backend does not carry.
+    if f.needs.len() != 0u64 {
+        fail RustEmitError.Unsupported { item: item.clone(), message: "unresolved service needs" }
     }
+    if f.wired.len() != 0u64 || f.call_caps.len() != 0u64 {
+        fail RustEmitError.Unsupported { item: item.clone(), message: "unsupported service wiring" }
+    }
+    if f.uses_arena {
+        fail RustEmitError.Unsupported { item: item.clone(), message: "arena use" }
+    }
+    // The BIR verifier checks that a fails row agrees with the return enum.
+    // Emit it like any other nominal: tag 0 owns success, each other tag
+    // owns its specific error payload, including across forwarding calls.
     let ret = checked_type(m, f.return_type, item)?
     let name = function_name(m, f.def)
     let params = ""
@@ -99,6 +110,8 @@ priv fn emit_function(m: compiler.BirModule, f: compiler.BirFunction, mut types:
 }
 
 priv fn emit_functions(m: compiler.BirModule, mut out: str) fails { RustEmitError } {
+    // A linked def identifies one specialization, not the source declaration:
+    // distinct type arguments or service providers can share a source name.
     let pending: Vec<u32> = [m.entry]
     let rows = Map.new<u32, u64>()
     for i in 0..m.functions.len() { rows.insert(m.functions[i].def, i) }

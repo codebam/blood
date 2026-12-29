@@ -205,3 +205,103 @@ fn main() -> u8 {
         assert written.len() == report.bytes
     }
 }
+
+test "rust emit: failing functions return a typed result enum" {
+    provide { std.os.Libc } {
+        let src = "namespace rp;
+struct TooBig { pub n: u64 }
+fn checked(n: u64) -> u64 fails { TooBig } {
+    if n > 100 { fail TooBig { n } } else { n * 2 }
+}
+fn forward(n: u64) -> u64 fails { TooBig } {
+    let v = checked(n)?
+    v + 1
+}
+fn catch_it(n: u64) -> u64 {
+    forward(n) catch { TooBig { n } => n + 1 }
+}
+pub fn main() -> u8 {
+    let success = forward(10) ?? 0
+    let failed = catch_it(500)
+    if success == 21 && failed == 501 { 17 } else { 0 }
+}
+"
+        let target = blood.drive_core.host_target_triple()
+        let prog = close_sample([("src/main.blood", src)], "rp.main", target)?
+        let text = emit_rust_source(prog)?
+        assert text.contains(" -> E")
+        assert text.contains("enum E")
+        assert text.contains("V0 { f0: u64")
+        assert text.contains("V1 { f0: Option<S")
+    }
+}
+
+test "rust emit: generic instances and swapped services resolve statically" {
+    provide { std.os.Libc } {
+        let src = "namespace rp;
+struct Pair { pub a: u64, pub b: u64 }
+fn id<T>(move x: T) -> T { x }
+service Svc { fn value() -> u64 }
+layer Add: Svc { fn value() -> u64 { 10 } }
+layer Mul: Svc { fn value() -> u64 { 20 } }
+fn read() -> u64 needs { Svc } { Svc.value() }
+pub fn main() -> u8 {
+    let x = id<u64>(7)
+    let p = id<Pair>(Pair { a: 3, b: 4 })
+    let a = provide { Add } { read() }
+    let b = provide { Mul } { read() }
+    if x == 7 && p.a == 3 && p.b == 4 && a == 10 && b == 20 { 23 } else { 0 }
+}
+"
+        let target = blood.drive_core.host_target_triple()
+        let prog = close_sample([("src/main.blood", src)], "rp.main", target)?
+        let text = emit_rust_source(prog)?
+        assert text.contains("fn blood_fn_")
+        assert text.contains("(arg0: S")
+        assert text.contains("(arg0: u64, ) -> u64")
+        assert text.contains("10u64")
+        assert text.contains("20u64")
+    }
+}
+
+test "rust emit: unresolved needs and wired evidence are refused" {
+    let m = compiler.empty_module()
+    m.types = [compiler.BirTypeNode.Unit]
+    let f = compiler.BirFunction {
+        def: 0, always_inline: false, budget: Option.None, overflow: Option.None,
+        params: [], return_type: 0, slots: [], reg_types: [], blocks: [],
+        uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+    }
+    f.needs = [0u32]
+    let types: Vec<u32> = []
+    let pending: Vec<u32> = []
+    let out = ""
+    let rejected_needs = try {
+        emit_function(m, f, mut types, mut pending, mut out)?
+        false
+    } catch {
+        RustEmitError.Unsupported { message, .. } => message.contains("unresolved service needs")
+        _ => ?
+    }
+    assert rejected_needs
+    f.needs = []
+    f.wired = [compiler.BirWiredEntry { key: 0, wired: compiler.BirWired { callee: 0, levels: [] } }]
+    let rejected_wired = try {
+        emit_function(m, f, mut types, mut pending, mut out)?
+        false
+    } catch {
+        RustEmitError.Unsupported { message, .. } => message.contains("unsupported service wiring")
+        _ => ?
+    }
+    assert rejected_wired
+    f.wired = []
+    f.call_caps = [compiler.BirCallCapsEntry { site: 0, caps: compiler.BirCallCaps { provides: [], implements: Option.None } }]
+    let rejected_caps = try {
+        emit_function(m, f, mut types, mut pending, mut out)?
+        false
+    } catch {
+        RustEmitError.Unsupported { message, .. } => message.contains("unsupported service wiring")
+        _ => ?
+    }
+    assert rejected_caps
+}

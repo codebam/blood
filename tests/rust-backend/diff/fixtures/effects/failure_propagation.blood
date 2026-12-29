@@ -1,0 +1,30 @@
+// diff: expect-exit 17
+// Success and propagated typed failures share one fails row.
+pub struct TooSmall {
+  pub n: u64
+}
+pub struct TooBig {
+  pub n: u64
+}
+priv fn checked(n: u64) -> u64 fails { TooSmall, TooBig } {
+  if n < 10 { fail TooSmall { n } }
+  if n > 100 { fail TooBig { n } }
+  n * 2
+}
+priv fn forward(n: u64) -> u64 fails { TooSmall, TooBig } {
+  let v = checked(n)?
+  v + 1
+}
+priv fn catch_it(n: u64) -> u64 {
+  forward(n) catch {
+    TooSmall { n } => n + 2
+    TooBig { n } => n + 1
+  }
+}
+pub fn main() -> u8 {
+  let success = forward(10) ?? 0
+  let failed = catch_it(500)
+  let small = catch_it(3)
+  let direct = checked(25) ?? 0
+  if success == 21 && failed == 501 && small == 5 && direct == 50 { 17 } else { 0 }
+}

@@ -1,0 +1,17 @@
+// diff: expect-exit 37
+// Static needs/provide resolution swaps the layer under a shared helper.
+service Svc { fn value() -> u64 }
+layer Add: Svc { fn value() -> u64 { 10 } }
+layer Mul: Svc { fn value() -> u64 { 20 } }
+layer Base(n: u64): Svc { fn value() -> u64 { n } }
+layer Doubled: Svc needs { Svc } {
+  fn value() -> u64 { Svc.value() * 2 }
+}
+priv fn read() -> u64 needs { Svc } { Svc.value() }
+pub fn main() -> u8 {
+  let a = provide { Add, Doubled } { read() }
+  let b = provide { Mul, Doubled } { read() }
+  let c = provide { Base(5), Doubled } { read() }
+  let d = provide { Svc = Mul } { read() }
+  if a == 20 && b == 40 && c == 10 && d == 20 { 37 } else { 0 }
+}

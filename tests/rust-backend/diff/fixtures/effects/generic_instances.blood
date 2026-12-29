@@ -1,0 +1,17 @@
+// diff: expect-exit 23
+// Two generic instances of the same functions specialize independently.
+pub struct Pair {
+  pub a: u64
+  pub b: u64
+}
+priv fn id<T>(move x: T) -> T { x }
+priv fn choose<T>(move a: T, move b: T, take_b: bool) -> T {
+  if take_b { b } else { a }
+}
+pub fn main() -> u8 {
+  let x = id<u64>(7)
+  let p = id<Pair>(Pair { a: 3, b: 4 })
+  let q = choose<u64>(10, 20, true)
+  let r = choose<Pair>(Pair { a: 1, b: 2 }, Pair { a: 5, b: 6 }, false)
+  if x == 7 && p.a == 3 && p.b == 4 && q == 20 && r.a == 1 && r.b == 2 { 23 } else { 0 }
+}

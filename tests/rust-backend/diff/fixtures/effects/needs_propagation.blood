@@ -1,13 +1,21 @@
-// diff: expect-exit 0
-// Capability needs and failure rows propagate through helpers.
-fn report(label: str, value: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
-  std.sys.Stdio.write_out("$label=$value\n")?
+// diff: expect-exit 51
+// Propagate both a service requirement and its typed failure through helpers.
+pub struct Bad { pub code: u64 }
+service Source { fn get(n: u64) -> u64 fails { Bad } }
+layer Limited: Source {
+  fn get(n: u64) -> u64 fails { Bad } {
+    if n > 5 { fail Bad { code: n } } else { n + 1 }
+  }
 }
-fn report_twice(label: str, value: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
-  report(label, value)?
-  report(label, value + 1)?
+priv fn read(n: u64) -> u64 needs { Source } fails { Bad } { Source.get(n)? }
+priv fn twice(n: u64) -> u64 needs { Source } fails { Bad } {
+  let first = read(n)?
+  first + read(n + 1)?
 }
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-  report_twice("line", 10)?
-  std.sys.Stdio.eprintln("needs propagated")
+pub fn main() -> u8 {
+  provide { Limited } {
+    let good = twice(4) ?? 0
+    let bad = twice(5) catch { Bad { code } => code }
+    if good == 11 && bad == 6 { 51 } else { 0 }
+  }
 }
