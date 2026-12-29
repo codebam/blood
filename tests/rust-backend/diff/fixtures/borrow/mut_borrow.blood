@@ -1,14 +1,14 @@
-// diff: expect-exit 0
+// diff: expect-exit 17
 // Exclusive mut borrows mutate scalar and struct locals.
 pub struct Counter {
   pub n: u64
 }
 fn bump(mut n: u64) { n += 1 }
 fn increment(mut c: Counter) { c.n += 1 }
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+pub fn main() -> u8 {
   let n: u64 = 5
   bump(mut n)
   let c = Counter { n: 10 }
   increment(mut c)
-  std.sys.Stdio.write_out("n=$n c=${c.n}\n")?
+  if n == 6 && c.n == 11 { 17 } else { 0 }
 }

@@ -1,104 +1,481 @@
 namespace blood.rust;
 
-priv fn checked_type(m: compiler.BirModule, ty: u32, item: str) -> str fails { RustEmitError } {
-    type_name(m, ty) ?? fail RustEmitError.Unsupported { item: item.clone(), message: "type ${type_description(m, ty)}" }
+@derive(Copy)
+priv enum CellKind { Scalar, OwnedBox, SharedBox, MutBox, SharedDirect, MutDirect }
+
+priv struct PlaceAccess {
+    priv ty: u32,
+    priv kind: CellKind,
+    priv cell: str,
+    priv ro: str,
+    priv raw: str,
 }
 
-priv fn aggregate_type(m: compiler.BirModule, ty: u32) -> bool {
+priv struct ReturnLoan {
+    priv borrowed: bool,
+    priv lifetime: str,
+}
+
+priv const ORIGIN_LOCAL: u32 = 0xFFFF_FFFEu32
+priv const ORIGIN_STATIC: u32 = 0xFFFF_FFFDu32
+
+priv fn scalar_like(m: compiler.BirModule, ty: u32) -> bool {
+    if ty.to_u64() >= m.types.len() { return false }
     match m.types[ty.to_u64()] {
-        .Struct | .Enum => true,
+        .Unit | .Bool => true,
+        .Scalar { scalar } => !compiler.is_float(scalar),
         _ => false,
     }
 }
 
-// A CFG home (or an aggregate field) can be empty after a take. The supported
-// nominal types contain only values, with no identity, loans or custom drops.
-// A snapshot for a BIR read is independent; a BIR move empties its home.
-priv fn stored_type(m: compiler.BirModule, ty: u32, item: str) -> str fails { RustEmitError } {
-    let name = checked_type(m, ty, item)?
-    if aggregate_type(m, ty) { "Option<$name>" } else { name }
+priv fn is_u8_type(m: compiler.BirModule, ty: u32) -> bool {
+    if ty.to_u64() >= m.types.len() { return false }
+    match m.types[ty.to_u64()] { .Scalar { scalar } => scalar is compiler.BirScalar.U8, _ => false }
 }
 
-priv fn stored_expr(m: compiler.BirModule, ty: u32, expr: str) -> str {
-    if aggregate_type(m, ty) { "Some($expr)" } else { expr.clone() }
+priv fn basic_type(m: compiler.BirModule, ty: u32, item: str) -> str fails { RustEmitError } {
+    if ty.to_u64() >= m.types.len() { fail RustEmitError.Malformed { item: item.clone(), at: ty.to_u64() } }
+    match m.types[ty.to_u64()] {
+        .Unit => "()",
+        .Bool => "bool",
+        .Scalar { scalar } => scalar_type_name(scalar) ?? fail RustEmitError.Unsupported { item: item.clone(), message: "type ${compiler.scalar_spelling(scalar)}" },
+        .Struct { def } => "S$def",
+        .Enum { def } => "E$def",
+        .Str => "blood_rust_runtime::Text",
+        .Buf { elem } => if is_u8_type(m, elem) {
+            "blood_rust_runtime::Bytes"
+        } else {
+            "Vec<${basic_type(m, elem, item)?}>"
+        },
+        .Array { elem, len } => "[${basic_type(m, elem, item)?}; ${len}]",
+        .Tuple { .. } | .Slice { .. } | .View { .. } | .Mut { .. } | .Fn { .. } | .Closure { .. } | .Simd { .. } | .RuntimeCell { .. } =>
+            fail RustEmitError.Unsupported { item: item.clone(), message: "type ${type_description(m, ty)}" },
+    }
 }
 
-priv fn stored_ref(home: str, writable: bool) -> str {
-    if writable { "$home.as_mut().unwrap()" } else { "$home.as_ref().unwrap()" }
+priv fn shared_inner(m: compiler.BirModule, ty: u32, item: str) -> str fails { RustEmitError } {
+    match m.types[ty.to_u64()] {
+        .Str => "str",
+        .Slice { elem } => "[${basic_type(m, elem, item)?}]",
+        .View { elem } => match m.types[elem.to_u64()] {
+            .Str => "str",
+            _ => shared_inner(m, elem, item)?,
+        },
+        .Mut { elem } => shared_inner(m, elem, item)?,
+        _ => basic_type(m, ty, item)?,
+    }
 }
 
-priv fn read_expr(m: compiler.BirModule, ty: u32, home: str, take: bool) -> str {
-    if !aggregate_type(m, ty) { return home.clone() }
-    if take { "$home.take().unwrap()" } else { "$home.as_ref().unwrap().clone()" }
+priv fn mut_inner(m: compiler.BirModule, ty: u32, item: str) -> str fails { RustEmitError } {
+    match m.types[ty.to_u64()] {
+        .Str => basic_type(m, ty, item)?,
+        .Slice { elem } => "[${basic_type(m, elem, item)?}]",
+        .Mut { elem } => match m.types[elem.to_u64()] {
+            .Str => "str",
+            .Slice { .. } => shared_inner(m, elem, item)?,
+            _ => basic_type(m, elem, item)?,
+        },
+        _ => basic_type(m, ty, item)?,
+    }
 }
 
-priv fn write_register(m: compiler.BirModule, f: compiler.BirFunction, dst: u32, expr: str, mut out: str) {
-    let rhs = stored_expr(m, f.reg_types[dst.to_u64()], expr)
-    out.push("    r$dst = $rhs;\n")
+priv fn rust_ref(m: compiler.BirModule, ty: u32, lifetime: str, mutable: bool, item: str) -> str fails { RustEmitError } {
+    let lt = if lifetime == "" { "" } else { "${lifetime} " }
+    if mutable {
+        "&${lt}mut ${mut_inner(m, ty, item)?}"
+    } else {
+        "&${lt}${shared_inner(m, ty, item)?}"
+    }
 }
 
-priv fn value_expr(m: compiler.BirModule, f: compiler.BirFunction, reg: u32, take: bool) -> str {
-    read_expr(m, f.reg_types[reg.to_u64()], "r$reg", take)
+priv fn param_kind(m: compiler.BirModule, p: compiler.BirParam) -> CellKind {
+    match p.convention {
+        .Read => if scalar_like(m, p.ty) {
+            .Scalar
+        } else {
+            match m.types[p.ty.to_u64()] { .Mut { .. } => .MutDirect, _ => .SharedDirect }
+        },
+        .Inout => .MutDirect,
+        .Move => if scalar_like(m, p.ty) {
+            .Scalar
+        } else {
+            match m.types[p.ty.to_u64()] {
+                .Slice { .. } | .View { .. } => .SharedDirect,
+                .Mut { .. } => .MutDirect,
+                _ => .OwnedBox,
+            }
+        },
+    }
 }
 
+priv fn param_rust_type(m: compiler.BirModule, p: compiler.BirParam, lifetime: str, item: str) -> str fails { RustEmitError } {
+    match param_kind(m, p) {
+        .Scalar => basic_type(m, p.ty, item)?,
+        .SharedDirect => rust_ref(m, p.ty, lifetime, false, item)?,
+        .MutDirect => rust_ref(m, p.ty, lifetime, true, item)?,
+        .OwnedBox => basic_type(m, p.ty, item)?,
+        _ => fail RustEmitError.Unsupported { item: item.clone(), message: "parameter kind" },
+    }
+}
+
+priv fn param_is_ref(m: compiler.BirModule, p: compiler.BirParam) -> bool {
+    match param_kind(m, p) { .SharedDirect | .MutDirect => true, _ => false }
+}
+
+priv fn local_kind(m: compiler.BirModule, ty: u32) -> CellKind {
+    if scalar_like(m, ty) { return .Scalar }
+    match m.types[ty.to_u64()] {
+        .Mut { .. } => .MutBox,
+        .Slice { .. } | .View { .. } => .SharedBox,
+        _ => .OwnedBox,
+    }
+}
+
+priv fn reg_borrowed(f: compiler.BirFunction, reg: u32) -> bool {
+    f.counted is .Some(c) && reg.to_u64() < c.regs.len() && c.regs[reg.to_u64()].borrowed
+}
+
+priv fn reg_mut_defined(f: compiler.BirFunction, reg: u32) -> bool {
+    for block in f.blocks {
+        for inst in block.insts {
+            match inst.op {
+                .BufSlice { dst, writable, .. } => if writable && dst == reg { return true },
+                _ => ()
+            }
+        }
+    }
+    false
+}
+
+priv fn reg_kind(m: compiler.BirModule, f: compiler.BirFunction, reg: u32) -> CellKind {
+    let ty = f.reg_types[reg.to_u64()]
+    if scalar_like(m, ty) { return .Scalar }
+    match m.types[ty.to_u64()] {
+        .Mut { .. } => .MutBox,
+        .Slice { .. } | .View { .. } => if reg_mut_defined(f, reg) { .MutBox } else { .SharedBox },
+        _ => if reg_borrowed(f, reg) { .SharedBox } else { .OwnedBox },
+    }
+}
+
+priv fn slot_mut_used(f: compiler.BirFunction, slot: u32) -> bool {
+    for block in f.blocks {
+        for inst in block.insts {
+            match inst.op {
+                .Call { args, .. } => {
+                    for a in args {
+                        if a is .ByPlace { place, convention } {
+                            if convention is .Inout && place.root == slot { return true }
+                        }
+                    }
+                },
+                .BufSlice { place, writable, .. } => if writable && place.root == slot { return true },
+                .BufSet { place, .. } | .BufPush { place, .. } | .StrPush { place, .. } | .BufTruncate { place, .. } | .BufPop { place, .. } => if place.root == slot { return true },
+                .StorePlace { place, .. } => if place.root == slot && place.projections.len() != 0u64 { return true },
+                _ => ()
+            }
+        }
+    }
+    false
+}
+
+priv fn slot_kind(m: compiler.BirModule, f: compiler.BirFunction, slot: u32) -> CellKind {
+    for p in f.params {
+        if p.slot == slot { return param_kind(m, p) }
+    }
+    let k = local_kind(m, f.slots[slot.to_u64()].ty)
+    if k is .SharedBox && slot_mut_used(f, slot) { return .MutBox }
+    k
+}
+
+priv fn cell_storage_type(m: compiler.BirModule, kind: CellKind, ty: u32, lifetime: str, item: str) -> str fails { RustEmitError } {
+    match kind {
+        .Scalar => basic_type(m, ty, item)?,
+        .OwnedBox => "Option<${basic_type(m, ty, item)?}>",
+        .SharedBox => "Option<${rust_ref(m, ty, lifetime, false, item)?}>",
+        .MutBox => "Option<${rust_ref(m, ty, lifetime, true, item)?}>",
+        .SharedDirect => rust_ref(m, ty, lifetime, false, item)?,
+        .MutDirect => rust_ref(m, ty, lifetime, true, item)?,
+    }
+}
+
+priv fn default_cell(m: compiler.BirModule, kind: CellKind, ty: u32, item: str) -> str fails { RustEmitError } {
+    match kind {
+        .Scalar => zero_value(basic_type(m, ty, item)?),
+        _ => "None",
+    }
+}
+
+priv fn reg_storage_type(m: compiler.BirModule, f: compiler.BirFunction, reg: u32, item: str) -> str fails { RustEmitError } {
+    let ty = f.reg_types[reg.to_u64()]
+    cell_storage_type(m, reg_kind(m, f, reg), ty, "", item)?
+}
+
+priv fn slot_storage_type(m: compiler.BirModule, f: compiler.BirFunction, slot: u32, item: str) -> str fails { RustEmitError } {
+    let ty = f.slots[slot.to_u64()].ty
+    let kind = slot_kind(m, f, slot)
+    let lt =    match kind { .SharedDirect | .MutDirect => "'a", _ => "" }
+    cell_storage_type(m, kind, ty, lt, item)?
+}
+
+priv fn checked_type(m: compiler.BirModule, ty: u32, item: str) -> str fails { RustEmitError } {
+    basic_type(m, ty, item)?
+}
+
+priv fn root_access(m: compiler.BirModule, f: compiler.BirFunction, slot: u32, writable: bool, item: str) -> PlaceAccess {
+    let ty = f.slots[slot.to_u64()].ty
+    let kind = slot_kind(m, f, slot)
+    let cell = "slot${slot}"
+    if kind is .Scalar {
+        let ro = if writable { "(&mut $cell)" } else { "(&$cell)" }
+        return PlaceAccess { ty, kind: CellKind.Scalar, cell: cell.clone(), ro, raw: cell.clone() }
+    }
+    if kind is .OwnedBox {
+        let ro = if writable { "$cell.as_mut().unwrap()" } else { "$cell.as_ref().unwrap()" }
+        return PlaceAccess { ty, kind: CellKind.OwnedBox, cell: cell.clone(), ro, raw: "" }
+    }
+    if kind is .SharedBox {
+        let ro = "(*$cell.as_ref().unwrap())"
+        return PlaceAccess { ty, kind: CellKind.SharedBox, cell: cell.clone(), ro, raw: "" }
+    }
+    if kind is .MutBox {
+        let ro = if writable {
+            "(&mut **$cell.as_mut().unwrap())"
+        } else {
+            "(&**$cell.as_ref().unwrap())"
+        }
+        return PlaceAccess { ty, kind: CellKind.MutBox, cell: cell.clone(), ro, raw: "" }
+    }
+    if kind is .SharedDirect {
+        return PlaceAccess { ty, kind: CellKind.SharedDirect, cell: cell.clone(), ro: cell.clone(), raw: "" }
+    }
+    if scalar_like(m, ty) {
+        let raw = "*$cell"
+        let ro = if writable { "(&mut *$cell)" } else { "(&*$cell)" }
+        return PlaceAccess { ty, kind: CellKind.Scalar, cell: raw.clone(), ro, raw }
+    }
+    let ro = if writable { "(&mut *$cell)" } else { "(&*$cell)" }
+    PlaceAccess { ty, kind: CellKind.MutDirect, cell: cell.clone(), ro, raw: "" }
+}
+
+priv fn index_expr(m: compiler.BirModule, f: compiler.BirFunction, base: str, index: u32, bounds: compiler.Bounds, item: str) -> str {
+    let iv = "r$index"
+    match bounds {
+        .Proved => "(${iv} as usize)",
+        .Checked | .IndexMax { .. } => "{ let __blood_i = ${iv} as usize; assert!(__blood_i < (${base}).len(), \"bounds_check\"); __blood_i }",
+    }
+}
+
+priv fn access_field(m: compiler.BirModule, acc: PlaceAccess, field_idx: u64, field_ty: u32, writable: bool, item: str) -> PlaceAccess fails { RustEmitError } {
+    if acc.kind is .Scalar { fail RustEmitError.Unsupported { item: item.clone(), message: "field projection on a scalar" } }
+    if writable && (acc.kind is .SharedBox || acc.kind is .SharedDirect) {
+        fail RustEmitError.Unsupported { item: item.clone(), message: "mutation through a shared borrow" }
+    }
+    match m.types[acc.ty.to_u64()] { .Struct { .. } => (), _ => fail RustEmitError.Unsupported { item: item.clone(), message: "field projection on a non-struct place" } }
+    let base = acc.ro
+    let field_cell = "(${base}).f${field_idx}"
+    if scalar_like(m, field_ty) {
+        let ro = if writable { "(&mut ${field_cell})" } else { "(&${field_cell})" }
+        return PlaceAccess { ty: field_ty, kind: CellKind.Scalar, cell: field_cell.clone(), ro, raw: field_cell }
+    }
+    match m.types[field_ty.to_u64()] {
+        .Struct { .. } | .Enum { .. } | .Str | .Buf { .. } | .Array { .. } => {
+            let ro = if writable {
+                "(${field_cell}).as_mut().unwrap()"
+            } else {
+                "(${field_cell}).as_ref().unwrap()"
+            }
+            PlaceAccess { ty: field_ty, kind: CellKind.OwnedBox, cell: field_cell, ro, raw: "" }
+        },
+        _ => fail RustEmitError.Unsupported { item: item.clone(), message: "reference or tuple field" },
+    }
+}
+
+priv fn access_index(m: compiler.BirModule, f: compiler.BirFunction, acc: PlaceAccess, index: u32, elem_ty: u32, bounds: compiler.Bounds, writable: bool, item: str) -> PlaceAccess fails { RustEmitError } {
+    if acc.kind is .Scalar { fail RustEmitError.Unsupported { item: item.clone(), message: "index projection on a scalar" } }
+    if writable && (acc.kind is .SharedBox || acc.kind is .SharedDirect) {
+        fail RustEmitError.Unsupported { item: item.clone(), message: "mutation through a shared borrow" }
+    }
+    match m.types[acc.ty.to_u64()] {
+        .Slice { .. } | .Array { .. } | .Buf { .. } => (),
+        _ => fail RustEmitError.Unsupported { item: item.clone(), message: "index projection on a non-indexable place" },
+    }
+    if !scalar_like(m, elem_ty) {
+        fail RustEmitError.Unsupported { item: item.clone(), message: "index projection with an owned element" }
+    }
+    let base = acc.ro
+    let ie = index_expr(m, f, base, index, bounds, item)
+    let elem = "(${base})[${ie}]"
+    let ro = if writable { "(&mut ${elem})" } else { "(&${elem})" }
+    PlaceAccess { ty: elem_ty, kind: CellKind.Scalar, cell: elem.clone(), ro, raw: elem }
+}
+
+priv fn access_variant(m: compiler.BirModule, acc: PlaceAccess, variant_idx: u32, field_idx: u64, field_ty: u32, writable: bool, item: str) -> PlaceAccess fails { RustEmitError } {
+    if writable { fail RustEmitError.Unsupported { item: item.clone(), message: "mutable enum place projection" } }
+    if acc.kind is .Scalar { fail RustEmitError.Unsupported { item: item.clone(), message: "variant projection on a scalar" } }
+    let .Enum { def } = m.types[acc.ty.to_u64()] else {
+        fail RustEmitError.Unsupported { item: item.clone(), message: "variant projection on a non-enum place" }
+    }
+    let view = "match ${acc.ro} { E${def}::V${variant_idx} { f${field_idx}: field, .. } => field, _ => unreachable!(\"checked enum variant\") }"
+    if scalar_like(m, field_ty) {
+        let raw = "(*(${view}))"
+        return PlaceAccess { ty: field_ty, kind: CellKind.Scalar, cell: raw.clone(), ro: view, raw }
+    }
+    match m.types[field_ty.to_u64()] {
+        .Struct { .. } | .Enum { .. } | .Str | .Buf { .. } | .Array { .. } => {
+            let ro = "(${view}).as_ref().unwrap()"
+            PlaceAccess { ty: field_ty, kind: CellKind.SharedBox, cell: view, ro, raw: "" }
+        },
+        _ => fail RustEmitError.Unsupported { item: item.clone(), message: "reference enum field" },
+    }
+}
+
+priv fn place_access(m: compiler.BirModule, f: compiler.BirFunction, place: compiler.BirPlace, writable: bool, item: str) -> PlaceAccess fails { RustEmitError } {
+    let acc = root_access(m, f, place.root, writable, item)
+    for proj in place.projections {
+        acc = match proj {
+            .Field { field_idx, field_ty } => access_field(m, acc, field_idx, field_ty, writable, item)?,
+            .Index { index, elem_ty, bounds } => access_index(m, f, acc, index, elem_ty, bounds, writable, item)?,
+            .Variant { variant_idx, field_idx, field_ty } => access_variant(m, acc, variant_idx, field_idx, field_ty, writable, item)?,
+            .Deref { elem_ty, .. } => match m.types[acc.ty.to_u64()] {
+                .View { .. } | .Mut { .. } => PlaceAccess { ty: elem_ty, kind: acc.kind, cell: acc.cell, ro: acc.ro, raw: acc.raw },
+                _ => fail RustEmitError.Unsupported { item: item.clone(), message: "deref projection on a non-view place" },
+            },
+            .UnionField => fail RustEmitError.Unsupported { item: item.clone(), message: "union field projection" },
+        }
+    }
+    acc
+}
+
+priv fn place_read_ref(m: compiler.BirModule, f: compiler.BirFunction, place: compiler.BirPlace, item: str) -> str fails { RustEmitError } {
+    place_access(m, f, place, false, item)?.ro
+}
+
+priv fn place_read_scalar(m: compiler.BirModule, f: compiler.BirFunction, place: compiler.BirPlace, item: str) -> str fails { RustEmitError } {
+    let acc = place_access(m, f, place, false, item)?
+    if acc.kind is .Scalar { acc.raw } else { fail RustEmitError.Unsupported { item: item.clone(), message: "scalar load from a composite place" } }
+}
+
+priv fn reg_scalar_expr(f: compiler.BirFunction, reg: u32, item: str) -> str {
+    "r$reg"
+}
+
+priv fn reg_text_ref(m: compiler.BirModule, f: compiler.BirFunction, reg: u32, item: str) -> str fails { RustEmitError } {
+    let ty = f.reg_types[reg.to_u64()]
+    match reg_kind(m, f, reg) {
+        .OwnedBox => match m.types[ty.to_u64()] {
+            .Str => "r$reg.as_ref().unwrap().as_str()",
+            _ => fail RustEmitError.Unsupported { item: item.clone(), message: "owned text operand" },
+        },
+        .SharedBox => match m.types[ty.to_u64()] {
+            .Str | .View { .. } => "(*r$reg.as_ref().unwrap())",
+            _ => fail RustEmitError.Unsupported { item: item.clone(), message: "borrowed text operand" },
+        },
+        _ => fail RustEmitError.Unsupported { item: item.clone(), message: "text operand kind" },
+    }
+}
+
+priv fn reg_slice_ref(m: compiler.BirModule, f: compiler.BirFunction, reg: u32, item: str) -> str fails { RustEmitError } {
+    let ty = f.reg_types[reg.to_u64()]
+    match reg_kind(m, f, reg) {
+        .SharedBox => match m.types[ty.to_u64()] {
+            .Slice { .. } => "(*r$reg.as_ref().unwrap())",
+            _ => fail RustEmitError.Unsupported { item: item.clone(), message: "slice operand" },
+        },
+        _ => fail RustEmitError.Unsupported { item: item.clone(), message: "slice operand kind" },
+    }
+}
+
+priv fn write_reg_expr(f: compiler.BirFunction, m: compiler.BirModule, dst: u32, raw_expr: str, mut out: str) {
+    match reg_kind(m, f, dst) {
+        .Scalar => out.push("    r$dst = $raw_expr;
+"),
+        _ => out.push("    r$dst = Some($raw_expr);
+"),
+    }
+}
+
+priv fn reg_raw_copy(m: compiler.BirModule, f: compiler.BirFunction, reg: u32, take: bool, item: str) -> str fails { RustEmitError } {
+    match reg_kind(m, f, reg) {
+        .Scalar => "r$reg",
+        .OwnedBox => if take { "r$reg.take().unwrap()" } else { "r$reg.as_ref().unwrap().clone()" },
+        .SharedBox => if take { "r$reg.take().unwrap()" } else { "(*r$reg.as_ref().unwrap())" },
+        .MutBox => "r$reg.take().unwrap()",
+        _ => fail RustEmitError.Unsupported { item: item.clone(), message: "direct register copy" },
+    }
+}
+
+priv fn reg_take_raw(m: compiler.BirModule, f: compiler.BirFunction, reg: u32, item: str) -> str fails { RustEmitError } {
+    match reg_kind(m, f, reg) {
+        .Scalar => "r$reg",
+        .SharedBox => "(*r$reg.as_ref().unwrap())",
+        .OwnedBox | .MutBox => "r$reg.take().unwrap()",
+        _ => fail RustEmitError.Unsupported { item: item.clone(), message: "direct register take" },
+    }
+}
 priv fn dead_register(m: compiler.BirModule, f: compiler.BirFunction, bi: u64, ii: u64, reg: u32) -> bool {
-    if !aggregate_type(m, f.reg_types[reg.to_u64()]) { return false }
+    if scalar_like(m, f.reg_types[reg.to_u64()]) { return false }
     if f.counted is .Some(counted) && compiler.can_move_reg(counted, counted.blocks[bi].insts[ii], reg) { return true }
     compiler.can_take_plain_register(f, bi, ii, reg)
 }
 
-priv fn field_values(m: compiler.BirModule, f: compiler.BirFunction, fields: Vec<u32>, bi: u64, ii: u64) -> str {
-    let text = ""
-    for i in 0..fields.len() {
-        let reg = fields[i]
-        let expr = value_expr(m, f, reg, dead_register(m, f, bi, ii, reg))
-        let field = stored_expr(m, f.reg_types[reg.to_u64()], expr)
-        text.push("f$i: $field, ")
-    }
-    text
-}
-
-priv fn enum_field_expr(m: compiler.BirModule, def: u32, variant: u32, field: u64, from: str, ty: u32, take: bool) -> str {
-    let expr = read_expr(m, ty, "(*field)", take)
-    "match $from { E${def}::V$variant { f$field: field, .. } => $expr, _ => unreachable!(\"checked enum variant\") }"
-}
-
-priv fn place_home(m: compiler.BirModule, f: compiler.BirFunction, place: compiler.BirPlace, writable: bool, item: str) -> (str, u32) fails { RustEmitError } {
-    let root = place.root.to_u64()
-    let ty = f.slots[root].ty
-    let home = "slot${place.root}"
-    for proj in place.projections {
-        match proj {
-            .Field { field_idx, field_ty } => {
-                let from = stored_ref(home, writable)
-                home = "($from).f$field_idx"
-                ty = field_ty
+priv fn rust_string_literal(s: str) -> str {
+    let out = "\""
+    let start = 0u64
+    let i = 0u64
+    while i < s.len {
+        let b = s.byte(i)
+        if b == 34u8 || b == 92u8 || b == 10u8 || b == 13u8 || b == 9u8 || b == 0u8 || b < 32u8 || b == 127u8 {
+            if i > start { out.push(s[start..i]) }
+            if b == 34u8 { out.push("\"") }
+            else if b == 92u8 { out.push("\\") }
+            else if b == 10u8 { out.push("\n") }
+            else if b == 13u8 { out.push("\r") }
+            else if b == 9u8 { out.push("\t") }
+            else if b == 0u8 { out.push("\0") }
+            else {
+                let x = "\\x"
+                std.text.push_hex_u64(mut x, b.to_u64(), 2)
+                out.push(x)
             }
-            .Variant { variant_idx, field_idx, field_ty } => {
-                let .Enum { def } = m.types[ty.to_u64()] else {
-                    fail RustEmitError.Unsupported { item: item.clone(), message: "enum projection through a borrowed or wrapped place" }
-                }
-                let from = stored_ref(home, writable)
-                home = "(*(match $from { E${def}::V$variant_idx { f$field_idx: field, .. } => field, _ => unreachable!(\"checked enum variant\") }))"
-                ty = field_ty
-            }
-            .Index | .Deref | .UnionField => fail RustEmitError.Unsupported { item: item.clone(), message: "place projection other than a struct or enum field" },
+            start = i + 1u64
         }
+        i = i + 1u64
     }
-    (move home, ty)
+    if start < s.len { out.push(s[start..s.len]) }
+    out.push("\"")
+    out
 }
 
-priv fn place_read(m: compiler.BirModule, f: compiler.BirFunction, place: compiler.BirPlace, take: bool, item: str) -> str fails { RustEmitError } {
-    let (home, ty) = place_home(m, f, place, take, item)?
-    read_expr(m, ty, home, take)
+priv fn scalar_enum_type(m: compiler.BirModule, ty: u32) -> bool {
+    match m.types[ty.to_u64()] {
+        .Enum { def } => {
+            let row = compiler.enum_at(m, def) ?? return false
+            let e = m.enums[row.to_u64()]
+            for variant in e.variants {
+                for field in variant.fields {
+                    if !scalar_like(m, field.ty) { return false }
+                }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn field_storage_type(m: compiler.BirModule, ty: u32, item: str) -> str fails { RustEmitError } {
+    if scalar_like(m, ty) { return basic_type(m, ty, item)? }
+    match m.types[ty.to_u64()] {
+        .Struct { .. } | .Enum { .. } | .Str | .Buf { .. } | .Array { .. } => "Option<${basic_type(m, ty, item)?}>",
+        _ => fail RustEmitError.Unsupported { item: item.clone(), message: "reference or tuple field" },
+    }
 }
 
 priv fn emit_fields(m: compiler.BirModule, fields: Vec<compiler.BirField>, item: str, mut types: Vec<u32>, mut out: str) fails { RustEmitError } {
     for i in 0..fields.len() {
         let ty = fields[i].ty
-        let name = stored_type(m, ty, item)?
+        let name = field_storage_type(m, ty, item)?
         if !types.contains(ty) { types.push(ty) }
-        out.push("f$i: $name, ")
+        out.push("f${i}: $name, ")
     }
 }
 
@@ -115,10 +492,12 @@ priv fn emit_nominals(m: compiler.BirModule, mut types: Vec<u32>, mut out: str) 
                 if !(s.repr is .Default) || s.linear || s.interior_mut {
                     fail RustEmitError.Unsupported { item: item.clone(), message: "non-value struct" }
                 }
-                out.push("#[derive(Clone)]\nstruct S$def { ")
+                out.push("#[derive(Clone)]
+struct S$def { ")
                 emit_fields(m, s.fields, item, mut types, mut out)?
-                out.push("}\n")
-            }
+                out.push("}
+")
+            },
             .Enum { def } => {
                 let item = "enum#$def"
                 let row = compiler.enum_at(m, def) ?? fail RustEmitError.Malformed { item: item.clone(), at: def.to_u64() }
@@ -126,14 +505,20 @@ priv fn emit_nominals(m: compiler.BirModule, mut types: Vec<u32>, mut out: str) 
                 if !(e.repr is .Default) || e.linear || e.group.len() != 0u64 {
                     fail RustEmitError.Unsupported { item: item.clone(), message: "recursive, linear or repr enum" }
                 }
-                out.push("#[derive(Clone)]\nenum E$def {\n")
+                if scalar_enum_type(m, ty) { out.push("#[derive(Clone, Copy)]
+enum E$def {
+") } else { out.push("#[derive(Clone)]
+enum E$def {
+") }
                 for j in 0..e.variants.len() {
-                    out.push("    V$j { ")
+                    out.push("    V${j} { ")
                     emit_fields(m, e.variants[j].fields, item, mut types, mut out)?
-                    out.push("},\n")
+                    out.push("},
+")
                 }
-                out.push("}\n")
-            }
+                out.push("}
+")
+            },
             _ => (),
         }
     }

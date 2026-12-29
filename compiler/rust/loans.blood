@@ -1,0 +1,182 @@
+namespace blood.rust;
+
+priv fn find_function_row(m: compiler.BirModule, def: u32) -> Option<u64> {
+    for i in 0..m.functions.len() {
+        if m.functions[i].def == def { return .Some(i) }
+    }
+    .None
+}
+
+priv fn type_borrowed_return(m: compiler.BirModule, ty: u32) -> bool {
+    if ty.to_u64() >= m.types.len() { return false }
+    match m.types[ty.to_u64()] { .View { .. } | .Slice { .. } | .Mut { .. } => true, _ => false }
+}
+
+priv fn orig_union(a: Vec<u32>, b: Vec<u32>) -> (Vec<u32>, bool) {
+    let r = a.clone()
+    let changed = false
+    for x in b {
+        if !r.contains(x) {
+            r.push(x)
+            changed = true
+        }
+    }
+    (r, changed)
+}
+
+priv fn place_origin(m: compiler.BirModule, f: compiler.BirFunction, place: compiler.BirPlace, slot_orig: Map<u32, Vec<u32>>) -> Vec<u32> {
+    let root = place.root
+    let k = slot_kind(m, f, root)
+    if k is .SharedDirect || k is .MutDirect { return [root] }
+    if k is .SharedBox || k is .MutBox { return slot_orig.get_cloned(root) ?? [ORIGIN_LOCAL] }
+    [ORIGIN_LOCAL]
+}
+
+priv fn arg_origin(m: compiler.BirModule, f: compiler.BirFunction, arg: compiler.BirCallArg, slot_orig: Map<u32, Vec<u32>>, reg_orig: Map<u32, Vec<u32>>) -> Vec<u32> {
+    match arg {
+        .ByValue { reg, .. } => reg_orig.get_cloned(reg) ?? [],
+        .ByPlace { place, .. } => place_origin(m, f, place, slot_orig),
+    }
+}
+
+priv fn origins_for_inst(m: compiler.BirModule, f: compiler.BirFunction, op: compiler.BirOp, dst: u32, slot_orig: Map<u32, Vec<u32>>, reg_orig: Map<u32, Vec<u32>>, item: str) -> Vec<u32> {
+    let dk = reg_kind(m, f, dst)
+    match op {
+        .StrConst { .. } => [ORIGIN_STATIC],
+        .LoadPlace { place, .. } => {
+            if dk is .SharedBox || dk is .MutBox {
+                place_origin(m, f, place, slot_orig)
+            } else if dk is .OwnedBox { [ORIGIN_LOCAL] } else { [] }
+        },
+        .TakeSlot { slot, .. } => {
+            let sk = slot_kind(m, f, slot)
+            if sk is .SharedBox || sk is .MutBox {
+                slot_orig.get_cloned(slot) ?? [ORIGIN_LOCAL]
+            } else if sk is .SharedDirect || sk is .MutDirect { [slot] }
+            else if sk is .OwnedBox { [ORIGIN_LOCAL] } else { [] }
+        },
+        .Copy { src, .. } => {
+            let sk = reg_kind(m, f, src)
+            if dk is .SharedBox || dk is .MutBox {
+                if sk is .SharedBox || sk is .MutBox { reg_orig.get_cloned(src) ?? [ORIGIN_LOCAL] }
+                else if sk is .OwnedBox { [ORIGIN_LOCAL] } else { [] }
+            } else if dk is .OwnedBox { [ORIGIN_LOCAL] } else { [] }
+        },
+        .StrSlice { src, .. } | .SliceSub { src, .. } => reg_orig.get_cloned(src) ?? [ORIGIN_LOCAL],
+        .BufSlice { place, .. } => {
+            if dk is .SharedBox || dk is .MutBox { place_origin(m, f, place, slot_orig) }
+            else { [ORIGIN_LOCAL] }
+        },
+        .BufStrView { place, .. } => {
+            if dk is .SharedBox { place_origin(m, f, place, slot_orig) } else { [ORIGIN_LOCAL] }
+        },
+        .Call { callee, args, .. } => {
+            let row = find_function_row(m, callee)
+            let borrowed = match row {
+                .Some(r) => type_borrowed_return(m, m.functions[r].function.return_type),
+                .None => false,
+            }
+            if borrowed {
+                let acc: Vec<u32> = []
+                for arg in args {
+                    let a = arg_origin(m, f, arg, slot_orig, reg_orig)
+                    let (m2, _) = orig_union(acc, a)
+                    acc = m2
+                }
+                acc
+            } else if dk is .OwnedBox { [ORIGIN_LOCAL] } else { [] }
+        },
+        .ExtractField { base, .. } => {
+            if dk is .SharedBox || dk is .MutBox {
+                let o = reg_orig.get_cloned(base) ?? []
+                if o.len() != 0 { o } else { [ORIGIN_LOCAL] }
+            } else if dk is .OwnedBox { [ORIGIN_LOCAL] } else { [] }
+        },
+        .ExtractEnumField { src, .. } => {
+            if dk is .SharedBox || dk is .MutBox {
+                let o = reg_orig.get_cloned(src) ?? []
+                if o.len() != 0 { o } else { [ORIGIN_LOCAL] }
+            } else if dk is .OwnedBox { [ORIGIN_LOCAL] } else { [] }
+        },
+        _ => {
+            if dk is .OwnedBox { [ORIGIN_LOCAL] }
+            else if dk is .SharedBox || dk is .MutBox { [ORIGIN_LOCAL] }
+            else { [] }
+        },
+    }
+}
+
+priv fn analyze_return_loan(m: compiler.BirModule, f: compiler.BirFunction, item: str) -> ReturnLoan fails { RustEmitError } {
+    if !type_borrowed_return(m, f.return_type) {
+        return ReturnLoan { borrowed: false, lifetime: "" }
+    }
+    let slot_orig = Map.new<u32, Vec<u32>>()
+    let reg_orig = Map.new<u32, Vec<u32>>()
+    let changed = true
+    let iter = 0u64
+    while changed && iter < 64u64 {
+        changed = false
+        iter += 1u64
+        for block in f.blocks {
+            for inst in block.insts {
+                match inst.op {
+                    .StorePlace { place, src } => {
+                        if place.projections.len() == 0u64 {
+                            let sk = slot_kind(m, f, place.root)
+                            if sk is .SharedBox || sk is .MutBox {
+                                let so = reg_orig.get_cloned(src) ?? [ORIGIN_LOCAL]
+                                let cur = slot_orig.get_cloned(place.root) ?? []
+                                let (merged, ch) = orig_union(cur, so)
+                                if ch {
+                                    slot_orig.insert(place.root, merged)
+                                    changed = true
+                                }
+                            }
+                        }
+                    },
+                    _ => (),
+                }
+                let (dst_opt, _) = compiler.op_defs(inst.op)
+                if dst_opt is .Some(dst) {
+                    let o = origins_for_inst(m, f, inst.op, dst, slot_orig, reg_orig, item)
+                    let cur = reg_orig.get_cloned(dst) ?? []
+                    let (merged, ch) = orig_union(cur, o)
+                    if ch {
+                        reg_orig.insert(dst, merged)
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+    let origins: Vec<u32> = []
+    for block in f.blocks {
+        if block.term is .Return { value, .. } {
+            let o = reg_orig.get_cloned(value) ?? []
+            let (merged, _) = orig_union(origins, o)
+            origins = merged
+        }
+    }
+    if origins.len() == 0u64 {
+        fail RustEmitError.Unsupported { item: item.clone(), message: "borrowed return has no traceable origin" }
+    }
+    let has_param = false
+    let has_static = false
+    for x in origins {
+        if x == ORIGIN_LOCAL {
+            fail RustEmitError.Unsupported { item: item.clone(), message: "escaping borrowed view from local storage" }
+        }
+        if x == ORIGIN_STATIC {
+            has_static = true
+        } else {
+            let is_param = f.params.any { p => p.slot == x && param_is_ref(m, p) }
+            if !is_param {
+                fail RustEmitError.Unsupported { item: item.clone(), message: "unrepresentable borrowed return origin #${x}" }
+            }
+            has_param = true
+        }
+    }
+    if has_param { return ReturnLoan { borrowed: true, lifetime: "'a" } }
+    if has_static { return ReturnLoan { borrowed: true, lifetime: "'static" } }
+    fail RustEmitError.Unsupported { item: item.clone(), message: "borrowed return has no traceable origin" }
+}

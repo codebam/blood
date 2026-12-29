@@ -1,0 +1,9 @@
+// diff: expect-exit 43
+priv fn longer(a: str, b: str) -> view str {
+  if a.len() >= b.len() { a } else { b }
+}
+pub fn main() -> u8 {
+  let a = "abcd"
+  let b = "xy"
+  if longer(a, b) == a && longer(b, a) == a { 43 } else { 0 }
+}

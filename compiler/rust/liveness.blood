@@ -1,0 +1,160 @@
+namespace blood.rust;
+
+priv struct LiveInfo {
+    priv inst_before: Vec<Vec<Vec<u32>>>,
+    priv term_before: Vec<Vec<u32>>,
+}
+
+priv fn set_add(mut s: Vec<u32>, x: u32) {
+    if !s.contains(x) { s.push(x) }
+}
+
+priv fn set_union(a: Vec<u32>, b: Vec<u32>) -> Vec<u32> {
+    let r = a.clone()
+    for x in b { set_add(mut r, x) }
+    r
+}
+
+priv fn set_remove(a: Vec<u32>, b: Vec<u32>) -> Vec<u32> {
+    let r: Vec<u32> = []
+    for x in a { if !b.contains(x) { r.push(x) } }
+    r
+}
+
+priv fn set_same(a: Vec<u32>, b: Vec<u32>) -> bool {
+    if a.len() != b.len() { return false }
+    for x in a { if !b.contains(x) { return false } }
+    true
+}
+
+priv fn block_index(f: compiler.BirFunction, id: u32) -> u64 {
+    for i in 0..f.blocks.len() {
+        if f.blocks[i].id == id { return i }
+    }
+    0u64
+}
+
+priv fn op_uses_defs(f: compiler.BirFunction, op: compiler.BirOp) -> (Vec<u32>, Vec<u32>) {
+    let base = f.slots.len().to_u32()
+    let uses: Vec<u32> = []
+    let defs: Vec<u32> = []
+    let lo = compiler.local_operands(op)
+    for r in lo.reads { set_add(mut uses, base + r) }
+    let rr: Vec<u32> = []
+    compiler.op_push_reads(op, mut rr)
+    for r in rr { set_add(mut uses, base + r) }
+    let whole_write_only = match op { .StorePlace { .. } | .DropSlot { .. } => true, _ => false }
+    for place in lo.places {
+        let written = lo.writes.contains(place.root)
+        if !written || place.projections.len() != 0u64 || !whole_write_only { set_add(mut uses, place.root) }
+    }
+    for s in lo.slots {
+        if !lo.writes.contains(s) { set_add(mut uses, s) }
+    }
+    for s in lo.writes { set_add(mut defs, s) }
+    for r in lo.defs { set_add(mut defs, base + r) }
+    let (d0, d1) = compiler.op_defs(op)
+    if d0 is .Some(r) { set_add(mut defs, base + r) }
+    if d1 is .Some(r) { set_add(mut defs, base + r) }
+    (move uses, move defs)
+}
+
+priv fn term_uses(f: compiler.BirFunction, term: compiler.BirTerminator) -> Vec<u32> {
+    let base = f.slots.len().to_u32()
+    match term {
+        .Return { value, .. } => [base + value],
+        .Branch { cond, .. } => [base + cond],
+        .Switch { discr, .. } => [base + discr],
+        _ => [],
+    }
+}
+
+priv fn term_succs(f: compiler.BirFunction, term: compiler.BirTerminator) -> Vec<u32> {
+    match term {
+        .Jump { target } => [block_index(f, target).to_u32()],
+        .Branch { then_bb, else_bb, .. } => [block_index(f, then_bb).to_u32(), block_index(f, else_bb).to_u32()],
+        .Switch { cases, default_bb, .. } => {
+            let r: Vec<u32> = [block_index(f, default_bb).to_u32()]
+            for arm in cases { set_add(mut r, block_index(f, arm.block).to_u32()) }
+            r
+        },
+        _ => [],
+    }
+}
+
+priv fn compute_live(m: compiler.BirModule, f: compiler.BirFunction, item: str) -> LiveInfo {
+    let nb = f.blocks.len()
+    let block_in: Vec<Vec<u32>> = Vec.filled<Vec<u32>>(nb, [])
+    let block_out: Vec<Vec<u32>> = Vec.filled<Vec<u32>>(nb, [])
+    let changed = true
+    let iter = 0u64
+    while changed && iter < 128u64 {
+        changed = false
+        iter += 1u64
+        let bi = 0u64
+        while bi < nb {
+            let block = f.blocks[bi]
+            let out: Vec<u32> = []
+            for si in term_succs(f, block.term) {
+                let merged = set_union(out, block_in[si.to_u64()])
+                out = merged
+            }
+            let live = out.clone()
+            for u in term_uses(f, block.term) { set_add(mut live, u) }
+            let k = block.insts.len()
+            while k > 0u64 {
+                let ii = k - 1u64
+                let (uses, defs) = op_uses_defs(f, block.insts[ii].op)
+                let next = set_remove(live, defs)
+                let with_uses = set_union(next, uses)
+                live.clear()
+                for x in with_uses { live.push(x) }
+                k = ii
+            }
+            if !set_same(live, block_in[bi]) || !set_same(out, block_out[bi]) {
+                block_in[bi] = live
+                block_out[bi] = out
+                changed = true
+            }
+            bi += 1u64
+        }
+    }
+    let inst_before: Vec<Vec<Vec<u32>>> = []
+    let term_before: Vec<Vec<u32>> = []
+    for bi in 0..nb {
+        let block = f.blocks[bi]
+        let per: Vec<Vec<u32>> = Vec.filled<Vec<u32>>(block.insts.len(), [])
+        let live = block_out[bi].clone()
+        for u in term_uses(f, block.term) { set_add(mut live, u) }
+        term_before.push(live.clone())
+        let ii = block.insts.len()
+        while ii > 0u64 {
+            ii -= 1u64
+            let (uses, defs) = op_uses_defs(f, block.insts[ii].op)
+            let next = set_remove(live, defs)
+            let with_uses = set_union(next, uses)
+            per[ii] = with_uses.clone()
+            live = with_uses
+        }
+        inst_before.push(per)
+    }
+    LiveInfo { inst_before, term_before }
+}
+
+priv fn emit_borrow_clears(m: compiler.BirModule, f: compiler.BirFunction, live: Vec<u32>, mut out: str) {
+    let base = f.slots.len().to_u32()
+    for i in 0..f.slots.len() {
+        let k = slot_kind(m, f, i.to_u32())
+        if (k is .SharedBox || k is .MutBox) && !live.contains(i.to_u32()) {
+            out.push("    slot$i = None;
+")
+        }
+    }
+    for j in 0..f.reg_types.len() {
+        let k = reg_kind(m, f, j.to_u32())
+        if (k is .SharedBox || k is .MutBox) && !live.contains(base + j.to_u32()) {
+            out.push("    r$j = None;
+")
+        }
+    }
+}

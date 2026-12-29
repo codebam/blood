@@ -247,116 +247,6 @@ priv fn cast_expr(m: compiler.BirModule, src_ty: u32, dst_ty: u32, kind: compile
         },
     }
 }
-priv fn emit_inst(m: compiler.BirModule, item: str, f: compiler.BirFunction, bi: u64, ii: u64, mut out: str, mut pending: Vec<u32>) fails { RustEmitError } {
-    let inst = f.blocks[bi].insts[ii]
-    match inst.op {
-        .Const { dst, value } => {
-            let lit = literal_text(value, item)?
-            out.push("    r$dst = $lit;
-")
-        }
-        .Copy { dst, src } => {
-            write_register(m, f, dst, value_expr(m, f, src, inst.ownership is .Some(.CopyReg { src: .Consume, .. }) || dead_register(m, f, bi, ii, src)), mut out)
-        }
-        .Unary { dst, ty, op, src } => {
-            let expr = unary_expr(m, ty, op, src, item)?
-            out.push("    r$dst = $expr;
-")
-        }
-        .Binary { dst, operand_ty, op, lhs, rhs } => {
-            let expr = binary_expr(m, operand_ty, op, lhs, rhs, item)?
-            out.push("    r$dst = $expr;
-")
-        }
-        .Cast { dst, src_ty, dst_ty, kind, src } => {
-            let expr = cast_expr(m, src_ty, dst_ty, kind, src, item)?
-            out.push("    r$dst = $expr;
-")
-        }
-        .LoadPlace { dst, place } => {
-            let take = inst.ownership is .Some(.Take)
-            let expr = place_read(m, f, place, take, item)?
-            write_register(m, f, dst, expr, mut out)
-        }
-        .TakeSlot { dst, slot } => {
-            let at = compiler.BirPlace { root: slot, projections: [] }
-            write_register(m, f, dst, place_read(m, f, at, true, item)?, mut out)
-        }
-        .DropSlot { slot } => {
-            let ty = f.slots[slot.to_u64()].ty
-            if aggregate_type(m, ty) {
-                let at = match inst.ownership {
-                    .Some(.Drop { access, .. }) => compiler.access_place(access).clone(),
-                    _ => compiler.BirPlace { root: slot, projections: [] },
-                }
-                let (home, field_ty) = place_home(m, f, at, true, item)?
-                if aggregate_type(m, field_ty) { out.push("    $home = None;\n") }
-            }
-        }
-        .StorePlace { place, src } => {
-            let (home, ty) = place_home(m, f, place, true, item)?
-            let expr = value_expr(m, f, src, dead_register(m, f, bi, ii, src))
-            let rhs = stored_expr(m, ty, expr)
-            out.push("    $home = $rhs;\n")
-        }
-        .MakeStruct { dst, struct_hash, fields } => {
-            let name = "S$struct_hash"
-            let args = field_values(m, f, fields, bi, ii)
-            write_register(m, f, dst, "$name { $args }", mut out)
-        }
-        .MakeEnum { dst, enum_hash, variant_idx, fields } => {
-            let args = field_values(m, f, fields, bi, ii)
-            write_register(m, f, dst, "E${enum_hash}::V${variant_idx} { $args }", mut out)
-        }
-        .ExtractField { dst, base, field_idx, .. } => {
-            let take = dead_register(m, f, bi, ii, base)
-            let home = "r$base"
-            let root = stored_ref(home, take)
-            let expr = read_expr(m, f.reg_types[dst.to_u64()], "($root).f$field_idx", take)
-            write_register(m, f, dst, expr, mut out)
-        }
-        .ExtractEnumTag { dst, enum_hash, src } => {
-            let row = compiler.enum_at(m, enum_hash) ?? fail RustEmitError.Malformed { item: item.clone(), at: enum_hash.to_u64() }
-            let ty = checked_type(m, f.reg_types[dst.to_u64()], item)?
-            let arms = ""
-            for i in 0..m.enums[row.to_u64()].variants.len() {
-                arms.push("E${enum_hash}::V$i { .. } => ${i}$ty, ")
-            }
-            write_register(m, f, dst, "match r$src.as_ref().unwrap() { $arms }", mut out)
-        }
-        .ExtractEnumField { dst, enum_hash, variant_idx, field_idx, src } => {
-            let take = dead_register(m, f, bi, ii, src)
-            let from = stored_ref("r$src", take)
-            let ty = f.reg_types[dst.to_u64()]
-            let expr = enum_field_expr(m, enum_hash, variant_idx, field_idx, from, ty, take)
-            write_register(m, f, dst, expr, mut out)
-        }
-        .Call { dst, callee, args } => {
-            let expr = direct_call(m, f, callee, args, bi, ii, item, mut pending)?
-            write_register(m, f, dst, expr, mut out)
-        }
-        .LoadConstDef | .QuoteDef | .MathUnary | .BlackBox | .LaneBinary | .LaneSplat | .LaneGet
-        | .LaneOp | .ContractBegin | .ContractEnd | .UnwindBegin | .UnwindEnd | .TraceFail
-        | .MonotonicNs | .WallNs | .PerfCounter | .TestCheck | .TargetLinux | .SiteHere | .HostIo
-        | .MakeTuple | .MakeArrayRepeat
-        | .ConstructRec | .TakeRec | .ReadRecTag
-        | .CheckBounds | .StrConst | .StrLen | .StrSlice | .StrEq | .StrByte | .StrConcat | .StrPush
-        | .StrFromChar | .StrFromUtf8Unchecked | .LoadLe | .StoreLe | .SliceSub | .BufNew | .BufFilled
-        | .BufLen | .BufGet | .BufSet | .BufPush | .BufPushWithinCap | .BufPop | .BufTruncate
-        | .BufDropFrom | .BufCopyBytes | .BufGrowU8 | .BufSlice | .BufStrView | .SliceLen
-        | .ArenaSave | .ArenaRestore | .ArenaAllocSlice | .ArenaEmptySlice | .MakeFn
-        | .MakeStackFn | .CallFn | .CCall | .RtLoadU8 | .RtLoadU64 | .RtStoreU8 | .RtStoreU64
-        | .RtMemcpy | .RtMemmove | .RtMemcmp | .RtAlloc | .RtFree | .RtFreeGuarded
-        | .RtAtomicLoadU64 | .RtAtomicStoreU64 | .RtAtomicAddI64 | .RtStateGet | .RtStateSet
-        | .RtTrap | .RtStrParts | .RtStrFromParts | .RtSliceFromParts | .RtJobParts | .RtSlicePtr
-        | .RtBindBorrow | .RtBufFromParts | .RtCellAddr | .AtomicLoad | .AtomicStore | .AtomicRmw
-        | .AtomicCmpXchg | .AtomicFence | .AtomicAddr | .CellLoad | .CellStore | .Park | .SwapPlaces
-        | .LendPlace | .VolatileZero | .CryptoSha256Blocks | .CryptoAesCtrXor | .CryptoGhashBlocks
-        | .CryptoSha512Blocks | .CryptoSha1Blocks | .Crc32Ieee | .CarryArith | .InterruptTake
-        | .CpuHas | .TypeSize | .CurrentTid | .TargetOs | .Fork | .VolatileLoad | .VolatileStore
-        | .BufIntoStr => fail RustEmitError.Unsupported { item: item.clone(), message: "operation ${compiler.bir_op_name(inst.op)}".clone() },
-    }
-}
 
 priv fn entry_return_type(m: compiler.BirModule, f: compiler.BirFunction, item: str) -> str fails { RustEmitError } {
     if f.return_type.to_u64() >= m.types.len() { fail RustEmitError.Malformed { item: item.clone(), at: f.return_type.to_u64() } }
@@ -430,6 +320,7 @@ pub fn emit_rust_source(prog: blood.query.ClosedBundle) -> str fails { RustEmitE
     if f.params.len() != 0u64 {
         fail RustEmitError.Unsupported { item: item.clone(), message: "entry parameters" }
     }
+    out.push(runtime_prelude())
     emit_functions(m, mut out)?
     out.push("
 fn main() {

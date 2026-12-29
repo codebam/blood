@@ -1,0 +1,36 @@
+namespace blood.rust;
+
+priv fn runtime_prelude() -> str {
+    "mod blood_rust_runtime {
+    use std::ops::Range;
+
+    pub type Text = String;
+    pub type Bytes = Vec<u8>;
+
+    fn offsets(from: u64, to: u64) -> Option<Range<usize>> {
+        Some(usize::try_from(from).ok()?..usize::try_from(to).ok()?)
+    }
+
+    pub fn get_view(text: &str, from: u64, to: u64) -> Option<&str> {
+        text.get(offsets(from, to)?)
+    }
+
+    pub fn text_slice(text: &str, from: u64, to: u64) -> &str {
+        assert!(from <= to && to <= text.len() as u64, \"bounds_check\");
+        get_view(text, from, to).expect(\"utf8_boundary\")
+    }
+
+    pub fn view_range(bytes: &[u8], from: u64, to: u64) -> &[u8] {
+        offsets(from, to)
+            .and_then(|range| bytes.get(range))
+            .expect(\"bounds_check\")
+    }
+
+    pub fn slice_mut(bytes: &mut [u8], from: u64, to: u64) -> &mut [u8] {
+        offsets(from, to)
+            .and_then(|range| bytes.get_mut(range))
+            .expect(\"bounds_check\")
+    }
+}
+"
+}

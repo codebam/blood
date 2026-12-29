@@ -1,0 +1,14 @@
+// diff: expect-exit 57
+// Read and mutable byte slices go through the safe Rust runtime.
+priv fn bump(mut xs: [u8]) { xs[0] = xs[0] + 1u8 }
+pub fn main() -> u8 {
+  let xs: buf<u8> = std.buf.filled<u8>(3, 0u8)
+  xs.set(0, 1u8)
+  xs.set(1, 2u8)
+  xs.set(2, 3u8)
+  let view: [u8] = std.buf.slice_u8(xs, 1, 3)
+  let ok = view.len == 2 && view[0] == 2u8 && view[1] == 3u8
+  let part: [u8] = std.buf.slice_u8_mut(mut xs, 1, 3)
+  bump(mut part)
+  if ok && xs.get(0) == 1u8 && xs.get(1) == 3u8 && xs.get(2) == 3u8 { 57 } else { 0 }
+}

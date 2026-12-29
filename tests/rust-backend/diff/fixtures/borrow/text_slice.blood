@@ -1,0 +1,8 @@
+// diff: expect-exit 45
+priv fn part(s: str, other: str) -> view str { s[1..other.len()] }
+pub fn main() -> u8 {
+  let a = "aü!"
+  let b = "xyz"
+  let part = part(a, b)
+  if part == "ü" && part.len() == 2 { 45 } else { 0 }
+}

@@ -167,7 +167,8 @@ fn main() -> u8 { take(.Present(Payload { value: 42u8 })) }
         let target = blood.drive_core.host_target_triple()
         let prog = close_sample([("src/main.blood", src)], "rp.main", target)?
         let text = emit_rust_source(prog)?
-        assert text.contains("(*field).take().unwrap()")
+        assert text.contains("field.take().unwrap()")
+        assert text.contains("Some(")
     }
 }
 
@@ -304,4 +305,118 @@ test "rust emit: unresolved needs and wired evidence are refused" {
         _ => ?
     }
     assert rejected_caps
+    }
+
+    test "rust emit: runtime prelude is wired into emitted source" {
+    let src = "namespace rp;
+    pub fn main() -> u8 {
+    7u8
+    }
+    "
+    provide { std.os.Libc } {
+    let target = blood.drive_core.host_target_triple()
+    let prog = close_sample([("src/main.blood", src)], "rp.main", target)?
+    let text = emit_rust_source(prog)?
+    assert text.contains("#![forbid(unsafe_code)]")
+    assert text.contains("mod blood_rust_runtime {")
+    assert text.contains("pub type Text = String;")
+    assert text.contains("pub type Bytes = Vec<u8>;")
+    assert text.contains("pub fn get_view(")
+    assert text.contains("pub fn text_slice(")
+    assert text.contains("pub fn view_range(")
+    assert text.contains("pub fn slice_mut(")
+    }
+    }
+
+    test "rust emit: returned views have explicit lifetimes from origins" {
+    let src = "namespace rp;
+    fn idv(a: [u64]) -> [u64] { a }
+    fn main() -> u8 {
+    let arr: [u64; 2] = [1u64, 2u64]
+    let s = idv(arr)
+    if s[0] == 1u64 { 43u8 } else { 0u8 }
+    }
+    "
+    provide { std.os.Libc } {
+    let target = blood.drive_core.host_target_triple()
+    let prog = close_sample([("src/main.blood", src)], "rp.main", target)?
+    let text = emit_rust_source(prog)?
+    assert text.contains("<'a>")
+    assert text.contains("arg0: &'a [u64]")
+    assert text.contains("-> &'a [u64]")
+    }
+    }
+
+    test "rust emit: borrowed reads do not clone owners and moves consume" {
+    let src = "namespace rp;
+    struct Payload { a: u64, b: u64 }
+    fn peek(p: Payload) -> u64 { p.a + p.b }
+    fn consume(move p: Payload) -> u64 { p.a * 10 + p.b }
+    fn main() -> u8 {
+    let p = Payload { a: 2, b: 5 }
+    let x = peek(p)
+    let y = consume(move p)
+    if x == 7 && y == 25 { 39u8 } else { 0u8 }
+    }
+    "
+    provide { std.os.Libc } {
+    let target = blood.drive_core.host_target_triple()
+    let prog = close_sample([("src/main.blood", src)], "rp.main", target)?
+    let text = emit_rust_source(prog)?
+    assert text.contains("arg0: &'a S")
+    assert text.contains("take().unwrap()")
+    assert !text.contains(".clone()")
+    }
+    }
+
+    test "rust emit: escaping borrowed views are refused before output" {
+    let m = compiler.empty_module()
+    m.types = [compiler.BirTypeNode.Unit, compiler.BirTypeNode.Str, compiler.BirTypeNode.View { elem: 1u32 }]
+    let place = compiler.BirPlace { root: 0u32, projections: [] }
+    let inst = compiler.BirInst {
+    origin: Option.None,
+    ownership: Option.None,
+    op: compiler.BirOp.LoadPlace { dst: 0u32, place },
+    body_start: 0u64, body_len: 0u64,
+    }
+    let f = compiler.BirFunction {
+    def: 0, always_inline: false, budget: Option.None, overflow: Option.None,
+    params: [], return_type: 2u32, slots: [compiler.BirSlot { id: 0u32, name: "s", ty: 1u32, kind: compiler.BirSlotKind.Local }],
+    reg_types: [2u32], uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+    blocks: [compiler.BirBlock { id: 0u32, label: "b", insts: [inst], term: compiler.BirTerminator.Return { value: 0u32, origin: Option.None }, loop_origin: Option.None }],
+    }
+    let types: Vec<u32> = []
+    let pending: Vec<u32> = []
+    let out = ""
+    let rejected = try {
+    emit_function(m, f, mut types, mut pending, mut out)?
+    false
+    } catch {
+    RustEmitError.Unsupported { message, .. } => message.contains("escaping borrowed view from local storage")
+    _ => ?
+    }
+    assert rejected
+    assert out.len() == 0u64
+    }
+
+test "rust emit: Blood rejects escaping views before BIR" {
+    provide { std.os.Libc } {
+        let src = "namespace rp;
+fn bad() -> view u64 {
+    let n: u64 = 1
+    n
+}
+fn main() -> u8 {
+    if bad() == 1 { 1u8 } else { 0u8 }
+}
+"
+        let target = blood.drive_core.host_target_triple()
+        let rejected = try {
+            let _ = close_sample([("src/main.blood", src)], "rp.main", target)?
+            false
+        } catch {
+            compiler.BodyGap { .. } => true
+        }
+        assert rejected
+    }
 }
