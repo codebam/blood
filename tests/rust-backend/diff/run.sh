@@ -17,6 +17,7 @@ KEEP_WORK=0
 VERBOSE=0
 FIXTURES_ARG="$SCRIPT_DIR/fixtures"
 BLOOD_ARG=""
+EMIT_RUST=0
 CLANG_ARG=""
 RUSTC_ARG=""
 ADAPTER_ARG=""
@@ -51,6 +52,7 @@ Tool paths and adapter:
                            then an installed nix-store clang wrapper).
   --rustc PATH             rustc for emitted Rust (default: $RUSTC, PATH, then
                            an installed nix-store rustc).
+  --emit-rust              Use --blood with build --emit=rust for the Rust side.
   --emit-adapter PATH      Executable invoked as PATH <fixture.blood> <out.rs>.
                            Required in differential mode. It receives
                            DIFF_BLOOD, DIFF_FIXTURE, DIFF_OUT, DIFF_GROUP,
@@ -495,6 +497,10 @@ while [ "$#" -gt 0 ]; do
       RUSTC_ARG="$2"
       shift 2
       ;;
+    --emit-rust)
+      EMIT_RUST=1
+      shift
+      ;;
     --emit-adapter)
       [ "$#" -ge 2 ] || die '--emit-adapter needs a value'
       ADAPTER_ARG="$2"
@@ -669,11 +675,15 @@ fi
 
 ADAPTER_BIN=""
 if [ "$MODE" = "diff" ]; then
-  if [ -z "$ADAPTER_ARG" ]; then
-    die 'differential mode requires --emit-adapter PATH (or use --native-only); refusing to pass without a real Rust emitter'
+  if [ "$EMIT_RUST" -eq 1 ] && [ -n "$ADAPTER_ARG" ]; then
+    die 'choose either --emit-rust or --emit-adapter, not both'
+  elif [ "$EMIT_RUST" -eq 0 ]; then
+    if [ -z "$ADAPTER_ARG" ]; then
+      die 'differential mode requires --emit-adapter PATH or --emit-rust (or use --native-only); refusing to pass without a real Rust emitter'
+    fi
+    adapter_abs="$(abs_tool_path "$ADAPTER_ARG")" || die "emit adapter not found: $ADAPTER_ARG"
+    ADAPTER_BIN="$(resolve_executable "$adapter_abs")" || die "emit adapter is not executable: $ADAPTER_ARG"
   fi
-  adapter_abs="$(abs_tool_path "$ADAPTER_ARG")" || die "emit adapter not found: $ADAPTER_ARG"
-  ADAPTER_BIN="$(resolve_executable "$adapter_abs")" || die "emit adapter is not executable: $ADAPTER_ARG"
 fi
 
 BLOOD_BIN="$(discover_blood)" || die 'blood compiler not found or not executable (use --blood PATH or set BLOOD)'
@@ -803,7 +813,11 @@ echo
 printf '  clang:    %s' "$CLANG_BIN"
 echo
 if [ "$MODE" = "diff" ]; then
-  printf '  adapter:  %s' "$ADAPTER_BIN"
+  if [ "$EMIT_RUST" -eq 1 ]; then
+    printf '  emitter:  %s' 'blood build --emit=rust'
+  else
+    printf '  adapter:  %s' "$ADAPTER_BIN"
+  fi
   echo
   printf '  rustc:    %s' "$RUSTC_BIN"
   echo
@@ -871,7 +885,16 @@ for idx in "${!SEL_NAMES[@]}"; do
   rs="$rdir/emitted.rs"
   emit_out="$rdir/emit.out"
   emit_err="$rdir/emit.err"
-  run_capture "$COMPILE_TIMEOUT" "$emit_out" "$emit_err" "$REPO_ROOT" env DIFF_BLOOD="$BLOOD_BIN" DIFF_FIXTURE="$fixture" DIFF_OUT="$rs" DIFF_GROUP="$group" DIFF_NAME="$name" DIFF_REPO_ROOT="$REPO_ROOT" "$ADAPTER_BIN" "$fixture" "$rs"
+  if [ "$EMIT_RUST" -eq 1 ]; then
+    # build selects a qualified entry, whereas run accepts a standalone script.
+    pkg="$rdir/pkg"
+    mkdir -p "$pkg" || die "cannot stage Rust fixture $fixture"
+    printf 'Package { name: "rust_diff", entry: "rust_diff.main" }\n' > "$pkg/package.blood"
+    { printf 'namespace rust_diff;\n'; cat "$fixture"; } > "$pkg/main.blood"
+    run_capture "$COMPILE_TIMEOUT" "$emit_out" "$emit_err" "$pkg" "$BLOOD_BIN" build --dev --offline --emit=rust rust_diff.main -o "$rs"
+  else
+    run_capture "$COMPILE_TIMEOUT" "$emit_out" "$emit_err" "$REPO_ROOT" env DIFF_BLOOD="$BLOOD_BIN" DIFF_FIXTURE="$fixture" DIFF_OUT="$rs" DIFF_GROUP="$group" DIFF_NAME="$name" DIFF_REPO_ROOT="$REPO_ROOT" "$ADAPTER_BIN" "$fixture" "$rs"
+  fi
   est=$?
 
   if [ "$rust_unsupported" -eq 1 ]; then

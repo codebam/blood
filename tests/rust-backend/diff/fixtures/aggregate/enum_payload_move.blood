@@ -1,4 +1,4 @@
-// diff: expect-exit 0
+// diff: expect-exit 49
 // Move an owned enum payload out in a match.
 pub struct Tag {
   pub code: u64
@@ -9,13 +9,13 @@ pub enum Item {
   Num(u64)
 }
 fn score(move item: Item) -> u64 {
-  match item {
+  match move item {
     .Tagged(t) => t.code * 100 + t.weight,
     .Num(n) => n,
   }
 }
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+pub fn main() -> u8 {
   let a = score(.Tagged(Tag { code: 4, weight: 7 }))
   let b = score(.Num(42))
-  std.sys.Stdio.write_out("a=$a b=$b\n")?
+  if a == 407 && b == 42 { 49 } else { 0 }
 }

@@ -1,0 +1,114 @@
+namespace blood.rust;
+
+priv fn function_name(m: compiler.BirModule, def: u32) -> str {
+    if m.entry == def { "__blood_entry" } else { "blood_fn_$def" }
+}
+
+priv fn direct_call(m: compiler.BirModule, f: compiler.BirFunction, callee: u32, args: Vec<compiler.BirCallArg>, bi: u64, ii: u64, item: str, mut pending: Vec<u32>) -> str fails { RustEmitError } {
+    if !pending.contains(callee) { pending.push(callee) }
+    let name = function_name(m, callee)
+    let text = "$name("
+    for arg in args {
+        let expr = match arg {
+            .ByValue { reg, convention } => {
+                if convention is .Inout { fail RustEmitError.Unsupported { item: item.clone(), message: "inout call" } }
+                value_expr(m, f, reg, dead_register(m, f, bi, ii, reg))
+            }
+            .ByPlace { place, convention } => {
+                if convention is .Inout { fail RustEmitError.Unsupported { item: item.clone(), message: "inout call" } }
+                place_read(m, f, place, convention is .Move, item)?
+            }
+        }
+        text.push("$expr, ")
+    }
+    text.push(")")
+    text
+}
+
+priv fn emit_term(m: compiler.BirModule, f: compiler.BirFunction, term: compiler.BirTerminator, item: str, mut out: str) fails { RustEmitError } {
+    match term {
+        .Return { value, .. } => {
+            let expr = value_expr(m, f, value, true)
+            out.push("    return $expr;\n")
+        }
+        .Jump { target } => out.push("    pc = $target;\n"),
+        .Branch { cond, then_bb, else_bb, .. } => out.push("    pc = if r$cond { $then_bb } else { $else_bb };\n"),
+        .Switch { discr, discr_ty, cases, default_bb } => {
+            out.push("    pc = match r$discr {\n")
+            for arm in cases {
+                let case_value = scalar_literal(discr_ty, arm.case, item)?
+                out.push("      x if x == $case_value => ${arm.block},\n")
+            }
+            out.push("      _ => $default_bb,\n    };\n")
+        }
+        .Trap { kind, .. } => out.push("    panic!(\"${compiler.trap_name(kind)}\");\n"),
+        .Interrupt => fail RustEmitError.Unsupported { item: item.clone(), message: "Interrupt terminator" },
+    }
+}
+
+priv fn default_home(m: compiler.BirModule, ty: u32, item: str) -> str fails { RustEmitError } {
+    if aggregate_type(m, ty) { "None" } else { zero_value(checked_type(m, ty, item)?) }
+}
+
+priv fn emit_function(m: compiler.BirModule, f: compiler.BirFunction, mut types: Vec<u32>, mut pending: Vec<u32>, mut out: str) fails { RustEmitError } {
+    let item = function_label(m, f)
+    if f.fails is .Some || f.needs.len() != 0u64 || f.uses_arena {
+        fail RustEmitError.Unsupported { item: item.clone(), message: "effects, failure or arena use" }
+    }
+    let ret = checked_type(m, f.return_type, item)?
+    let name = function_name(m, f.def)
+    let params = ""
+    for p in f.params {
+        if p.convention is .Inout { fail RustEmitError.Unsupported { item: item.clone(), message: "inout parameter" } }
+        let param = checked_type(m, p.ty, item)?
+        params.push("arg${p.slot}: $param, ")
+    }
+    out.push("fn $name($params) -> $ret {\n")
+    for s in f.slots {
+        let tn = stored_type(m, s.ty, item)?
+        let init = if (f.params.any { p => p.slot == s.id }) {
+            stored_expr(m, s.ty, "arg${s.id}")
+        } else {
+            default_home(m, s.ty, item)?
+        }
+        if !types.contains(s.ty) { types.push(s.ty) }
+        out.push("    let mut slot${s.id}: $tn = $init;\n")
+    }
+    for i in 0..f.reg_types.len() {
+        let ty = f.reg_types[i]
+        let tn = stored_type(m, ty, item)?
+        let init = default_home(m, ty, item)?
+        if !types.contains(ty) { types.push(ty) }
+        out.push("    let mut r$i: $tn = $init;\n")
+    }
+    if !types.contains(f.return_type) { types.push(f.return_type) }
+    if f.blocks.len() == 0u64 { fail RustEmitError.Malformed { item: item.clone(), at: 0u64 } }
+    // Each arm executes one BIR block, in order, and chooses the next block.
+    // Slots and registers live outside the dispatch loop, including on backedges.
+    out.push("    let mut pc: u32 = ${f.blocks[0].id};\n    loop { match pc {\n")
+    for bi in 0..f.blocks.len() {
+        let block = f.blocks[bi]
+        out.push("  ${block.id} => {\n")
+        for ii in 0..block.insts.len() {
+            emit_inst(m, item, f, bi, ii, mut out, mut pending)?
+        }
+        emit_term(m, f, block.term, item, mut out)?
+        out.push("  }\n")
+    }
+    out.push("  _ => unreachable!(\"checked BIR block\"),\n    } }\n}\n")
+}
+
+priv fn emit_functions(m: compiler.BirModule, mut out: str) fails { RustEmitError } {
+    let pending: Vec<u32> = [m.entry]
+    let rows = Map.new<u32, u64>()
+    for i in 0..m.functions.len() { rows.insert(m.functions[i].def, i) }
+    let types: Vec<u32> = []
+    let i = 0u64
+    while i < pending.len() {
+        let def = pending[i]
+        i += 1
+        let row = rows.get_cloned(def) ?? fail RustEmitError.Link { item: "def#$def", message: "missing direct callee" }
+        emit_function(m, m.functions[row].function, mut types, mut pending, mut out)?
+    }
+    emit_nominals(m, mut types, mut out)?
+}

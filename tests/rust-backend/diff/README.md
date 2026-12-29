@@ -11,11 +11,17 @@ for the Rust side.
     bash tests/rust-backend/diff/run.sh --self-test
     bash tests/rust-backend/diff/run.sh --list
 
-Differential mode is opt-in and requires a real emit adapter:
+Differential mode is opt-in. Point it at a compiler that supports `build --emit=rust`:
+
+    bash tests/rust-backend/diff/run.sh --blood /path/to/blood --rustc /path/to/rustc --emit-rust --groups scalar,control,aggregate
+
+`--emit-rust` stages each standalone fixture as a temporary one-file package for the
+build command. The native reference still runs the original script. To exercise a
+different CLI adapter, use:
 
     bash tests/rust-backend/diff/run.sh --blood /path/to/blood --rustc /path/to/rustc --emit-adapter /path/to/emit_adapter.sh --groups scalar,control,aggregate
 
-Without --emit-adapter, differential mode exits 2 instead of pretending the backend ran;
+Without either emitter option, differential mode exits 2 instead of pretending the backend ran;
 --native-only only proves the native reference fixtures run.
 
 ## Fixtures and groups
@@ -26,7 +32,7 @@ Fixtures are standalone .blood scripts under fixtures/, one directory per group:
 |---|---|
 | scalar | u64 and i64 arithmetic, comparisons, booleans, entry exit status |
 | control | if/else arms, stateful loops, while loops, direct/nested calls |
-| aggregate | owned structs, enum payloads and moves, tuple fields/destructuring |
+| aggregate | owned structs, enum payloads and consuming matches |
 | effects | fails sets, fail, catch, ?? defaults, needs propagation |
 | borrow | slice read borrows, mut borrows, move and clone |
 | runtime | Vec growth/iteration, string interpolation, Option, fixed arrays |
@@ -34,7 +40,9 @@ Fixtures are standalone .blood scripts under fixtures/, one directory per group:
 
 Current examples: closures, floats, Map lookups and tuples.
 
-Each fixture writes deterministic stdout/stderr and exits with a declared status. Header
+Scalar, control and aggregate fixtures use exit statuses as result oracles so they do
+not require Stdio, typed failures or string formatting. All fixtures must have
+deterministic stdout/stderr (which may be empty) and exit with a declared status. Header
 metadata in the fixture sets the expected native status (default 0):
 
     // diff: expect-exit 7
@@ -83,14 +91,8 @@ missing tool or native timeout is a failure, not a skip.
     PATH <fixture.blood> <out.rs>
 
 with DIFF_BLOOD, DIFF_FIXTURE, DIFF_OUT, DIFF_GROUP, DIFF_NAME and DIFF_REPO_ROOT in the
-environment and the repository root as working directory. The adapter isolates the actual
-compiler CLI from the harness. For example, once the compiler has --emit=rust:
-
-    #!/usr/bin/env bash
-    set -euo pipefail
-    fixture="$1"
-    out="$2"
-    exec "$DIFF_BLOOD" build --emit=rust "$fixture" -o "$out"
+environment and the repository root as working directory. The adapter isolates a custom
+compiler CLI from the harness. Use `--emit-rust` rather than an adapter for the standard CLI.
 
 Supported fixture groups:
 

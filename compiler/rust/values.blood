@@ -1,0 +1,140 @@
+namespace blood.rust;
+
+priv fn checked_type(m: compiler.BirModule, ty: u32, item: str) -> str fails { RustEmitError } {
+    type_name(m, ty) ?? fail RustEmitError.Unsupported { item: item.clone(), message: "type ${type_description(m, ty)}" }
+}
+
+priv fn aggregate_type(m: compiler.BirModule, ty: u32) -> bool {
+    match m.types[ty.to_u64()] {
+        .Struct | .Enum => true,
+        _ => false,
+    }
+}
+
+// A CFG home (or an aggregate field) can be empty after a take. The supported
+// nominal types contain only values, with no identity, loans or custom drops.
+// A snapshot for a BIR read is independent; a BIR move empties its home.
+priv fn stored_type(m: compiler.BirModule, ty: u32, item: str) -> str fails { RustEmitError } {
+    let name = checked_type(m, ty, item)?
+    if aggregate_type(m, ty) { "Option<$name>" } else { name }
+}
+
+priv fn stored_expr(m: compiler.BirModule, ty: u32, expr: str) -> str {
+    if aggregate_type(m, ty) { "Some($expr)" } else { expr.clone() }
+}
+
+priv fn stored_ref(home: str, writable: bool) -> str {
+    if writable { "$home.as_mut().unwrap()" } else { "$home.as_ref().unwrap()" }
+}
+
+priv fn read_expr(m: compiler.BirModule, ty: u32, home: str, take: bool) -> str {
+    if !aggregate_type(m, ty) { return home.clone() }
+    if take { "$home.take().unwrap()" } else { "$home.as_ref().unwrap().clone()" }
+}
+
+priv fn write_register(m: compiler.BirModule, f: compiler.BirFunction, dst: u32, expr: str, mut out: str) {
+    let rhs = stored_expr(m, f.reg_types[dst.to_u64()], expr)
+    out.push("    r$dst = $rhs;\n")
+}
+
+priv fn value_expr(m: compiler.BirModule, f: compiler.BirFunction, reg: u32, take: bool) -> str {
+    read_expr(m, f.reg_types[reg.to_u64()], "r$reg", take)
+}
+
+priv fn dead_register(m: compiler.BirModule, f: compiler.BirFunction, bi: u64, ii: u64, reg: u32) -> bool {
+    if !aggregate_type(m, f.reg_types[reg.to_u64()]) { return false }
+    if f.counted is .Some(counted) && compiler.can_move_reg(counted, counted.blocks[bi].insts[ii], reg) { return true }
+    compiler.can_take_plain_register(f, bi, ii, reg)
+}
+
+priv fn field_values(m: compiler.BirModule, f: compiler.BirFunction, fields: Vec<u32>, bi: u64, ii: u64) -> str {
+    let text = ""
+    for i in 0..fields.len() {
+        let reg = fields[i]
+        let expr = value_expr(m, f, reg, dead_register(m, f, bi, ii, reg))
+        let field = stored_expr(m, f.reg_types[reg.to_u64()], expr)
+        text.push("f$i: $field, ")
+    }
+    text
+}
+
+priv fn enum_field_expr(m: compiler.BirModule, def: u32, variant: u32, field: u64, from: str, ty: u32, take: bool) -> str {
+    let expr = read_expr(m, ty, "(*field)", take)
+    "match $from { E${def}::V$variant { f$field: field, .. } => $expr, _ => unreachable!(\"checked enum variant\") }"
+}
+
+priv fn place_home(m: compiler.BirModule, f: compiler.BirFunction, place: compiler.BirPlace, writable: bool, item: str) -> (str, u32) fails { RustEmitError } {
+    let root = place.root.to_u64()
+    let ty = f.slots[root].ty
+    let home = "slot${place.root}"
+    for proj in place.projections {
+        match proj {
+            .Field { field_idx, field_ty } => {
+                let from = stored_ref(home, writable)
+                home = "($from).f$field_idx"
+                ty = field_ty
+            }
+            .Variant { variant_idx, field_idx, field_ty } => {
+                let .Enum { def } = m.types[ty.to_u64()] else {
+                    fail RustEmitError.Unsupported { item: item.clone(), message: "enum projection through a borrowed or wrapped place" }
+                }
+                let from = stored_ref(home, writable)
+                home = "(*(match $from { E${def}::V$variant_idx { f$field_idx: field, .. } => field, _ => unreachable!(\"checked enum variant\") }))"
+                ty = field_ty
+            }
+            .Index | .Deref | .UnionField => fail RustEmitError.Unsupported { item: item.clone(), message: "place projection other than a struct or enum field" },
+        }
+    }
+    (move home, ty)
+}
+
+priv fn place_read(m: compiler.BirModule, f: compiler.BirFunction, place: compiler.BirPlace, take: bool, item: str) -> str fails { RustEmitError } {
+    let (home, ty) = place_home(m, f, place, take, item)?
+    read_expr(m, ty, home, take)
+}
+
+priv fn emit_fields(m: compiler.BirModule, fields: Vec<compiler.BirField>, item: str, mut types: Vec<u32>, mut out: str) fails { RustEmitError } {
+    for i in 0..fields.len() {
+        let ty = fields[i].ty
+        let name = stored_type(m, ty, item)?
+        if !types.contains(ty) { types.push(ty) }
+        out.push("f$i: $name, ")
+    }
+}
+
+priv fn emit_nominals(m: compiler.BirModule, mut types: Vec<u32>, mut out: str) fails { RustEmitError } {
+    let i = 0u64
+    while i < types.len() {
+        let ty = types[i]
+        i += 1
+        match m.types[ty.to_u64()] {
+            .Struct { def } => {
+                let item = "struct#$def"
+                let row = compiler.struct_at(m, def) ?? fail RustEmitError.Malformed { item: item.clone(), at: def.to_u64() }
+                let s = m.structs[row.to_u64()]
+                if !(s.repr is .Default) || s.linear || s.interior_mut {
+                    fail RustEmitError.Unsupported { item: item.clone(), message: "non-value struct" }
+                }
+                out.push("#[derive(Clone)]\nstruct S$def { ")
+                emit_fields(m, s.fields, item, mut types, mut out)?
+                out.push("}\n")
+            }
+            .Enum { def } => {
+                let item = "enum#$def"
+                let row = compiler.enum_at(m, def) ?? fail RustEmitError.Malformed { item: item.clone(), at: def.to_u64() }
+                let e = m.enums[row.to_u64()]
+                if !(e.repr is .Default) || e.linear || e.group.len() != 0u64 {
+                    fail RustEmitError.Unsupported { item: item.clone(), message: "recursive, linear or repr enum" }
+                }
+                out.push("#[derive(Clone)]\nenum E$def {\n")
+                for j in 0..e.variants.len() {
+                    out.push("    V$j { ")
+                    emit_fields(m, e.variants[j].fields, item, mut types, mut out)?
+                    out.push("},\n")
+                }
+                out.push("}\n")
+            }
+            _ => (),
+        }
+    }
+}

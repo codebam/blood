@@ -121,18 +121,18 @@ fn main() -> u8 {
         let target = blood.drive_core.host_target_triple()
         let prog = close_sample([("src/main.blood", src)], "rp.main", target)?
         let text = emit_rust_source(prog)?
-        assert text.contains(": bool = true;")
-        assert text.contains(": bool = false;")
+        assert text.contains(" = true;")
+        assert text.contains(" = false;")
         assert text.contains(" == ")
     }
 }
 
-test "rust emit: unsupported control flow refuses without writing output" {
+test "rust emit: unsupported float refuses without writing output" {
     provide { std.os.Libc } {
         let src = "namespace rp;
 fn main() -> u8 {
-    let x: u8 = 3u8
-    if x < 5u8 { 1u8 } else { 0u8 }
+    let x: f64 = 3.5
+    if x < 5.5 { 1u8 } else { 0u8 }
 }
 "
         let target = blood.drive_core.host_target_triple()
@@ -142,12 +142,50 @@ fn main() -> u8 {
             let _ = emit_rust_export(mut mem, prog, "/out.rs")?
             false
         } catch {
-            RustEmitError.Unsupported { message, .. } => message.contains("control flow") || message.contains("Branch")
+            RustEmitError.Unsupported { message, .. } => message.contains("f64")
             _ => ?
         }
         assert rejected
         assert !mem.mem_contains("/out.rs")
     }
+}
+
+
+test "rust emit: consuming a scalar-backed enum moves its nominal payload" {
+    provide { std.os.Libc } {
+        let src = "namespace rp;
+struct Payload { value: u8 }
+enum Item { Present(Payload), Other }
+fn take(move item: Item) -> u8 {
+    match move item {
+        .Present(p) => p.value,
+        .Other => 0u8,
+    }
+}
+fn main() -> u8 { take(.Present(Payload { value: 42u8 })) }
+"
+        let target = blood.drive_core.host_target_triple()
+        let prog = close_sample([("src/main.blood", src)], "rp.main", target)?
+        let text = emit_rust_source(prog)?
+        assert text.contains("(*field).take().unwrap()")
+    }
+}
+
+test "rust emit: a backedge cannot take a register read again before redefinition" {
+    let load = compiler.BirInst { op: .Const { dst: 0, value: .Bool { value: true } }, ownership: .None, origin: .None, body_start: 0, body_len: 0 }
+    let read = compiler.BirInst { op: .Copy { dst: 1, src: 0 }, ownership: .None, origin: .None, body_start: 0, body_len: 0 }
+    let f = compiler.BirFunction {
+        def: 0, always_inline: false, budget: .None, overflow: .None,
+        params: [], return_type: 0, slots: [], reg_types: [0, 0], uses_arena: false,
+        fails: .None, wired: [], needs: [], call_caps: [],
+        blocks: [
+            compiler.BirBlock { id: 0, label: "define", insts: [load], term: .Jump { target: 1 }, loop_origin: .None },
+            compiler.BirBlock { id: 1, label: "read", insts: [read], term: .Jump { target: 1 }, loop_origin: .None },
+        ],
+    }
+    assert !compiler.can_take_plain_register(f, 1, 0, 0)
+    f.blocks[1].term = .Jump { target: 0 }
+    assert compiler.can_take_plain_register(f, 1, 0, 0)
 }
 
 test "rust emit: successful export writes the complete source to disk" {

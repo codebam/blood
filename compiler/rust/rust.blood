@@ -42,7 +42,9 @@ priv fn type_name(m: compiler.BirModule, ty: u32) -> Option<str> {
         .Unit => .Some("()"),
         .Bool => .Some("bool"),
         .Scalar { scalar } => scalar_type_name(scalar),
-        .Struct { .. } | .Enum { .. } | .Tuple { .. } | .Array { .. } | .Slice { .. }
+        .Struct { def } => .Some("S$def"),
+        .Enum { def } => .Some("E$def"),
+        .Tuple { .. } | .Array { .. } | .Slice { .. }
         | .Str | .Buf { .. } | .Fn { .. } | .Closure { .. } | .Simd { .. } | .View { .. }
         | .Mut { .. } | .RuntimeCell { .. } => Option<str>.None,
     }
@@ -245,79 +247,104 @@ priv fn cast_expr(m: compiler.BirModule, src_ty: u32, dst_ty: u32, kind: compile
         },
     }
 }
-
-priv fn reg_type_name(m: compiler.BirModule, f: compiler.BirFunction, reg: u32, item: str) -> str fails { RustEmitError } {
-    if reg.to_u64() >= f.reg_types.len() { fail RustEmitError.Malformed { item: item.clone(), at: reg.to_u64() } }
-    let ty = f.reg_types[reg.to_u64()]
-    type_name(m, ty) ?? fail RustEmitError.Unsupported { item: item.clone(), message: "register type ${type_description(m, ty)}".clone() }
-}
-
-priv fn slot_name(f: compiler.BirFunction, slot: u32, item: str) -> str fails { RustEmitError } {
-    if slot.to_u64() >= f.slots.len() || f.slots[slot.to_u64()].id != slot {
-        fail RustEmitError.Malformed { item: item.clone(), at: slot.to_u64() }
-    }
-    "slot$slot"
-}
-
-priv fn emit_inst(m: compiler.BirModule, item: str, f: compiler.BirFunction, inst: compiler.BirInst, mut out: str) fails { RustEmitError } {
-    let op_name = compiler.bir_op_name(inst.op)
+priv fn emit_inst(m: compiler.BirModule, item: str, f: compiler.BirFunction, bi: u64, ii: u64, mut out: str, mut pending: Vec<u32>) fails { RustEmitError } {
+    let inst = f.blocks[bi].insts[ii]
     match inst.op {
         .Const { dst, value } => {
-            let tn = reg_type_name(m, f, dst, item)?
             let lit = literal_text(value, item)?
-            out.push("    let r$dst: $tn = $lit;
+            out.push("    r$dst = $lit;
 ")
         }
         .Copy { dst, src } => {
-            let tn = reg_type_name(m, f, dst, item)?
-            out.push("    let r$dst: $tn = r$src;
-")
+            write_register(m, f, dst, value_expr(m, f, src, inst.ownership is .Some(.CopyReg { src: .Consume, .. }) || dead_register(m, f, bi, ii, src)), mut out)
         }
         .Unary { dst, ty, op, src } => {
-            let tn = reg_type_name(m, f, dst, item)?
             let expr = unary_expr(m, ty, op, src, item)?
-            out.push("    let r$dst: $tn = $expr;
+            out.push("    r$dst = $expr;
 ")
         }
         .Binary { dst, operand_ty, op, lhs, rhs } => {
-            let tn = reg_type_name(m, f, dst, item)?
             let expr = binary_expr(m, operand_ty, op, lhs, rhs, item)?
-            out.push("    let r$dst: $tn = $expr;
+            out.push("    r$dst = $expr;
 ")
         }
         .Cast { dst, src_ty, dst_ty, kind, src } => {
-            let tn = reg_type_name(m, f, dst, item)?
             let expr = cast_expr(m, src_ty, dst_ty, kind, src, item)?
-            out.push("    let r$dst: $tn = $expr;
+            out.push("    r$dst = $expr;
 ")
         }
         .LoadPlace { dst, place } => {
-            if place.projections.len() != 0u64 {
-                fail RustEmitError.Unsupported { item: item.clone(), message: "LoadPlace projection" }
+            let take = inst.ownership is .Some(.Take)
+            let expr = place_read(m, f, place, take, item)?
+            write_register(m, f, dst, expr, mut out)
+        }
+        .TakeSlot { dst, slot } => {
+            let at = compiler.BirPlace { root: slot, projections: [] }
+            write_register(m, f, dst, place_read(m, f, at, true, item)?, mut out)
+        }
+        .DropSlot { slot } => {
+            let ty = f.slots[slot.to_u64()].ty
+            if aggregate_type(m, ty) {
+                let at = match inst.ownership {
+                    .Some(.Drop { access, .. }) => compiler.access_place(access).clone(),
+                    _ => compiler.BirPlace { root: slot, projections: [] },
+                }
+                let (home, field_ty) = place_home(m, f, at, true, item)?
+                if aggregate_type(m, field_ty) { out.push("    $home = None;\n") }
             }
-            let slot = slot_name(f, place.root, item)?
-            let tn = reg_type_name(m, f, dst, item)?
-            out.push("    let r$dst: $tn = $slot;
-")
         }
         .StorePlace { place, src } => {
-            if place.projections.len() != 0u64 {
-                fail RustEmitError.Unsupported { item: item.clone(), message: "StorePlace projection" }
+            let (home, ty) = place_home(m, f, place, true, item)?
+            let expr = value_expr(m, f, src, dead_register(m, f, bi, ii, src))
+            let rhs = stored_expr(m, ty, expr)
+            out.push("    $home = $rhs;\n")
+        }
+        .MakeStruct { dst, struct_hash, fields } => {
+            let name = "S$struct_hash"
+            let args = field_values(m, f, fields, bi, ii)
+            write_register(m, f, dst, "$name { $args }", mut out)
+        }
+        .MakeEnum { dst, enum_hash, variant_idx, fields } => {
+            let args = field_values(m, f, fields, bi, ii)
+            write_register(m, f, dst, "E${enum_hash}::V${variant_idx} { $args }", mut out)
+        }
+        .ExtractField { dst, base, field_idx, .. } => {
+            let take = dead_register(m, f, bi, ii, base)
+            let home = "r$base"
+            let root = stored_ref(home, take)
+            let expr = read_expr(m, f.reg_types[dst.to_u64()], "($root).f$field_idx", take)
+            write_register(m, f, dst, expr, mut out)
+        }
+        .ExtractEnumTag { dst, enum_hash, src } => {
+            let row = compiler.enum_at(m, enum_hash) ?? fail RustEmitError.Malformed { item: item.clone(), at: enum_hash.to_u64() }
+            let ty = checked_type(m, f.reg_types[dst.to_u64()], item)?
+            let arms = ""
+            for i in 0..m.enums[row.to_u64()].variants.len() {
+                arms.push("E${enum_hash}::V$i { .. } => ${i}$ty, ")
             }
-            let slot = slot_name(f, place.root, item)?
-            out.push("    $slot = r$src;
-")
+            write_register(m, f, dst, "match r$src.as_ref().unwrap() { $arms }", mut out)
+        }
+        .ExtractEnumField { dst, enum_hash, variant_idx, field_idx, src } => {
+            let take = dead_register(m, f, bi, ii, src)
+            let from = stored_ref("r$src", take)
+            let ty = f.reg_types[dst.to_u64()]
+            let expr = enum_field_expr(m, enum_hash, variant_idx, field_idx, from, ty, take)
+            write_register(m, f, dst, expr, mut out)
+        }
+        .Call { dst, callee, args } => {
+            let expr = direct_call(m, f, callee, args, bi, ii, item, mut pending)?
+            write_register(m, f, dst, expr, mut out)
         }
         .LoadConstDef | .QuoteDef | .MathUnary | .BlackBox | .LaneBinary | .LaneSplat | .LaneGet
         | .LaneOp | .ContractBegin | .ContractEnd | .UnwindBegin | .UnwindEnd | .TraceFail
         | .MonotonicNs | .WallNs | .PerfCounter | .TestCheck | .TargetLinux | .SiteHere | .HostIo
-        | .MakeStruct | .MakeTuple | .MakeArrayRepeat | .ExtractField | .MakeEnum | .ExtractEnumTag
-        | .ExtractEnumField | .ConstructRec | .TakeRec | .ReadRecTag | .DropSlot | .TakeSlot
+        | .MakeTuple | .MakeArrayRepeat
+        | .ConstructRec | .TakeRec | .ReadRecTag
         | .CheckBounds | .StrConst | .StrLen | .StrSlice | .StrEq | .StrByte | .StrConcat | .StrPush
         | .StrFromChar | .StrFromUtf8Unchecked | .LoadLe | .StoreLe | .SliceSub | .BufNew | .BufFilled
         | .BufLen | .BufGet | .BufSet | .BufPush | .BufPushWithinCap | .BufPop | .BufTruncate
         | .BufDropFrom | .BufCopyBytes | .BufGrowU8 | .BufSlice | .BufStrView | .SliceLen
-        | .ArenaSave | .ArenaRestore | .ArenaAllocSlice | .ArenaEmptySlice | .Call | .MakeFn
+        | .ArenaSave | .ArenaRestore | .ArenaAllocSlice | .ArenaEmptySlice | .MakeFn
         | .MakeStackFn | .CallFn | .CCall | .RtLoadU8 | .RtLoadU64 | .RtStoreU8 | .RtStoreU64
         | .RtMemcpy | .RtMemmove | .RtMemcmp | .RtAlloc | .RtFree | .RtFreeGuarded
         | .RtAtomicLoadU64 | .RtAtomicStoreU64 | .RtAtomicAddI64 | .RtStateGet | .RtStateSet
@@ -327,7 +354,7 @@ priv fn emit_inst(m: compiler.BirModule, item: str, f: compiler.BirFunction, ins
         | .LendPlace | .VolatileZero | .CryptoSha256Blocks | .CryptoAesCtrXor | .CryptoGhashBlocks
         | .CryptoSha512Blocks | .CryptoSha1Blocks | .Crc32Ieee | .CarryArith | .InterruptTake
         | .CpuHas | .TypeSize | .CurrentTid | .TargetOs | .Fork | .VolatileLoad | .VolatileStore
-        | .BufIntoStr => fail RustEmitError.Unsupported { item: item.clone(), message: "operation ${op_name}".clone() },
+        | .BufIntoStr => fail RustEmitError.Unsupported { item: item.clone(), message: "operation ${compiler.bir_op_name(inst.op)}".clone() },
     }
 }
 
@@ -342,45 +369,6 @@ priv fn entry_return_type(m: compiler.BirModule, f: compiler.BirFunction, item: 
         },
         _ => fail RustEmitError.Unsupported { item: item.clone(), message: "entry return type ${type_description(m, f.return_type)}".clone() },
     }
-}
-
-priv fn emit_entry(m: compiler.BirModule, item: str, f: compiler.BirFunction, ret_ty: str, mut out: str) fails { RustEmitError } {
-    if f.params.len() != 0u64 {
-        fail RustEmitError.Unsupported { item: item.clone(), message: "entry parameters" }
-    }
-    if f.fails is .Some {
-        fail RustEmitError.Unsupported { item: item.clone(), message: "fallible entry" }
-    }
-    if f.blocks.len() != 1u64 {
-        fail RustEmitError.Unsupported { item: item.clone(), message: "control flow (${f.blocks.len()} blocks)".clone() }
-    }
-    out.push("fn __blood_entry() -> $ret_ty {
-")
-    for s in f.slots {
-        let tn = type_name(m, s.ty) ?? fail RustEmitError.Unsupported { item: item.clone(), message: "slot type ${type_description(m, s.ty)}".clone() }
-        out.push("    let mut slot${s.id}: $tn = ${zero_value(tn)};
-")
-    }
-    let block = f.blocks[0]
-    for inst in block.insts {
-        emit_inst(m, item, f, inst, mut out)?
-    }
-    match block.term {
-        .Return { value, .. } => {
-            if value.to_u64() >= f.reg_types.len() {
-                fail RustEmitError.Malformed { item: item.clone(), at: value.to_u64() }
-            }
-            out.push("    return r$value;
-")
-        }
-        .Jump { .. } => fail RustEmitError.Unsupported { item: item.clone(), message: "Jump terminator" },
-        .Branch { .. } => fail RustEmitError.Unsupported { item: item.clone(), message: "Branch terminator" },
-        .Switch { .. } => fail RustEmitError.Unsupported { item: item.clone(), message: "Switch terminator" },
-        .Trap { .. } => fail RustEmitError.Unsupported { item: item.clone(), message: "Trap terminator" },
-        .Interrupt { .. } => fail RustEmitError.Unsupported { item: item.clone(), message: "Interrupt terminator" },
-    }
-    out.push("}
-")
 }
 
 priv fn function_label(m: compiler.BirModule, f: compiler.BirFunction) -> str {
@@ -439,7 +427,10 @@ pub fn emit_rust_source(prog: blood.query.ClosedBundle) -> str fails { RustEmitE
     out.push("// Entry: $item
 
 ")
-    emit_entry(m, item, f, ret_ty, mut out)?
+    if f.params.len() != 0u64 {
+        fail RustEmitError.Unsupported { item: item.clone(), message: "entry parameters" }
+    }
+    emit_functions(m, mut out)?
     out.push("
 fn main() {
 ")

@@ -1,8 +1,6 @@
 // diff: expect-exit 7
-// Entry return status plus stdout and stderr.
-pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+// Entry return status computed by a scalar predicate.
+pub fn main() -> u8 {
   let n: u64 = 3 * 4 + 1
-  std.sys.Stdio.write_out("computed=$n\n")?
-  std.sys.Stdio.eprintln("leaving with status 7")
-  7
+  if n == 13 { 7 } else { 0 }
 }

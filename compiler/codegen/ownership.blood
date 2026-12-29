@@ -7,6 +7,47 @@ pub fn dropped_at_return(s: BirSlot) -> bool {
     !(s.ownership is BirSlotOwn.Lexical) && !(s.kind is BirSlotKind.ParamBorrow || s.kind is BirSlotKind.ParamInout)
 }
 
+/// Rust gives even plain BIR aggregates owning register homes. Prove that a read is
+/// single and final before emptying such a home; counted death rows omit plain
+/// values. This only follows the current value, stopping each path at a redefinition.
+pub fn can_take_plain_register(f: BirFunction, block: u64, inst: u64, reg: u32) -> bool {
+    let reads: Vec<u32> = []
+    op_push_reads(f.blocks[block].insts[inst].op, mut reads)
+    let uses = 0u64
+    for r in reads { if r == reg { uses += 1u64 } }
+    if uses != 1u64 { return false }
+
+    let pending: Vec<u32> = [block.to_u32()]
+    let visited: Vec<bool> = Vec.filled(f.blocks.len(), false)
+    let i = 0u64
+    while i < pending.len() {
+        let bi = pending[i].to_u64()
+        let first = i == 0u64
+        i += 1u64
+        if !first {
+            if visited[bi] { continue }
+            visited[bi] = true
+        }
+        let b = f.blocks[bi]
+        let start = if first { inst + 1u64 } else { 0u64 }
+        let overwritten = for j in start..b.insts.len() {
+            let op = b.insts[j].op
+            reads.clear()
+            op_push_reads(op, mut reads)
+            if reads.contains(reg) { return false }
+            let (dst, other) = op_defs(op)
+            if dst is .Some(d) && d == reg { break true }
+            if other is .Some(d) && d == reg { break true }
+        } else { false }
+        if overwritten { continue }
+        reads.clear()
+        BirIds.push_reads(b.term, mut reads)
+        if reads.contains(reg) { return false }
+        term_push_succs(b.term, mut pending)
+    }
+    true
+}
+
 /// Whether every argument that names `reg` passes it by value to a `Read` parameter.
 pub fn only_lent_by_value(args: Vec<BirCallArg>, reg: u32) -> bool {
     let lent = false

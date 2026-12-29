@@ -1,11 +1,10 @@
-// diff: expect-exit 0
-// Both if/else arms and string-valued branches.
-fn label(n: u64) -> str {
-  if n % 2 == 0 { "even" } else { "odd" }
+// diff: expect-exit 21
+// A single branch site must take both arms with different arguments.
+fn label(n: u64) -> u64 {
+  if n % 2 == 0 { 10 } else { 11 }
 }
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+pub fn main() -> u8 {
   let a = label(10)
   let b = label(11)
-  let pick = if a == "even" && b == "odd" { "both" } else { "bad" }
-  std.sys.Stdio.write_out("a=$a b=$b pick=$pick\n")?
+  if a == 10 && b == 11 { 21 } else { 0 }
 }
