@@ -1,0 +1,160 @@
+# Rust backend MVP
+
+The Rust backend is an opt-in source emitter for a verified MVP subset of Blood. Passing
+`--emit=rust` to `blood build` lowers the linked Blood BIR of one executable program to a
+single standalone Rust 2021 source file. The default `blood build` and `blood run` paths
+still use the native backend; nothing changes unless `--emit=rust` is passed.
+
+Emitted Rust starts with `#![forbid(unsafe_code)]`, inlines the small dependency-free
+`blood_rust_runtime` prelude (owned text/byte views and bounds/UTF-8 checked slices), and is
+compiled and run in verification with:
+
+    rustc -F unsafe-code --edition 2021 OUT.rs -o program
+
+Unsupported Blood is refused before any output file is written, with
+`error: rust emit: unsupported ...` (or a link/malformed/io diagnostic). There is no
+partial source file and no fallback to native execution.
+
+## Supported subset
+
+- **Entry and control flow:** a standalone `main` program with no parameters returning
+  `u8` (process exit status) or unit `()`. `if`/`else`, `while`, stateful `loop` with
+  `break`/`continue`, exhaustive `match` (including `match move`), direct and nested
+  calls, and static specialization of generic function instances.
+- **Scalars:** `u8`, `u16`, `u32`, `u64`, `i8`, `i16`, `i32`, `i64`, `bool`;
+  checked and wrapping integer arithmetic, bitwise operators, checked/wrapping shifts,
+  comparisons, boolean operators, and integer casts.
+- **Owned aggregates:** value `struct`s and `enum`s (default representation, non-linear,
+  no interior mutability, non-recursive, no enum groups) with positional, named and unit
+  payloads; construction, field reads/writes, consuming matches, explicit clone and move.
+  `Option<T>` uses the same enum lowering.
+- **Text, bytes and slices:** owned `str` (Rust `String`), literals, concatenation,
+  equality, byte length, push, byte indexing, checked slicing with UTF-8 boundaries, and
+  `view str` borrows; `buf<u8>` (Rust `Vec<u8>`), `buf<T>`/`Vec<T>` and `[T; N]`/`[T]`
+  with scalar-like elements; length, indexing, mutation, growth, iteration and sub-slices.
+  The `runtime` fixtures cover `std.buf.slice_u8` / `std.buf.slice_u8_mut` and fixed
+  arrays.
+- **Ownership and borrows:** read parameters lower to `&T` / `&str` / `&[T]`, mutable
+  parameters to `&mut`, and `move` parameters own their value. Explicit `.clone()` copies
+  owners. Returned views and borrowed returns get explicit `<'a>` lifetimes derived from
+  BIR return origins; returns that escape local storage are refused.
+- **Typed failures and static services:** `fails { ... }` rows lower to generated Rust
+  error enums with `fail`, `?`, `try`/`catch` and `??`; `needs` calls resolved statically
+  through `provide` and layers are specialized, including layer swaps and nested needs.
+
+## Limitations
+
+- **No floats:** `f16`/`f32`/`f64` types, literals, arithmetic and casts are refused.
+- **Unsupported language features:** closures, tuple values/types, function values,
+  SIMD/lane operations, arenas, runtime cells, threads/tasks, FFI, `@budget`/contracts,
+  and host I/O or `std.sys` services (including `Stdio`) are outside the MVP. The
+  `unsupported` fixture group keeps closures, floats, `Map` lookups and tuples as required
+  rejections; any BIR operation or type outside the implemented list fails emission with
+  an explicit unsupported diagnostic.
+- **Entry command shape:** `main` must take no parameters and return `u8` or `()`. An
+  entry that declares `fails`/`needs` returns a result/service shape and is refused; exit
+  status (or unit) is the MVP observation channel, so programs do not print.
+- **Owned elements in containers:** array, slice and buffer indexing/fill/repeat
+  operations require scalar-like elements. Containers/fills of owned elements, owned
+  elements projected through indexes, and const buffer sources are refused.
+- **Nominal restrictions:** structs with explicit `@repr`, linear resources or interior
+  mutability, and recursive, linear, repr or grouped enums, are refused.
+- **Strict ownership lowering:** implicit copies of owned values, moves from borrowed
+  places, mutation through shared borrows, and owned stores from arbitrary borrowed views
+  are refused rather than silently cloned. Use explicit `.clone()` (or pass the owner by
+  `move`). Static string literals can initialize owned `str`.
+- **No std library beyond lowered operations:** only operations the MVP lowers are
+  available; ordinary std functions that do not reduce to these BIR operations are
+  rejected. Generated Rust may emit harmless `rustc` warnings (unused helpers, unreachable
+  match arms); compilation still succeeds under `-F unsafe-code`.
+- **Build flag combinations:** `--emit=rust` requires `-o OUT`, emits one executable
+  program source, and refuses incompatible flags (`--emit-ir`, `--lto`, `--pgo`,
+  `--opt`, `--strip-blame`, `--no-fallback`, sanitizers, `--symbols`,
+  `--state-type`, `--emit-header`, `--wasm-stack-size`). It is not a Cargo crate
+  generator and emits no unsafe code.
+
+## Offline build
+
+Choose a scratch directory and build a fresh compiler from this checkout (Clang 16+ must be
+on `PATH` or in `BLOOD_CC`):
+
+    export WORK=$(mktemp -d)
+    blood build --dev --offline blood.drive.main -o "$WORK/blood-new"
+
+To compile programs outside the checkout without network access, seal the local `std/`
+once into a K2 sysroot, then set `BLOOD_STD_STORE` for later commands:
+
+    BLOOD_STD_STORE=0 "$WORK/blood-new" build --std-store "$WORK/std"
+    export BLOOD_STD_STORE="$WORK/std"
+
+The harness commands below use that sysroot and an explicit rustc with a host std
+library:
+
+    export RUSTC=/path/to/rustc
+    bash tests/rust-backend/smoke/run.sh "$WORK/blood-new"
+    bash tests/rust-backend/diff/run.sh --blood "$WORK/blood-new" --rustc "$RUSTC" \
+      --emit-rust --groups scalar,control,aggregate,effects,borrow,runtime,unsupported
+
+`smoke/run.sh` emits and compares two scalar fixtures, requires distinct Rust sources and
+rustc `-F unsafe-code`, compares native and Rust exit status/stdout/stderr, and requires a
+floating-point fixture to be refused with no partial output. `diff/run.sh` runs all seven
+MVP groups (31 fixtures: 27 matched native runs plus 4 expected rejections) and fails on
+any missing output, mismatch, timeout, skip or accepted unsupported case. See the
+[differential harness README](../tests/rust-backend/diff/README.md) for options and the
+adapter contract.
+
+## Reproducible example
+
+Create a package and source file under the same scratch directory:
+
+    mkdir -p "$WORK/app"
+    cat > "$WORK/app/package.blood" <<'EOF'
+    Package { name: "app", entry: "app.main" }
+    EOF
+    cat > "$WORK/app/main.blood" <<'EOF'
+    namespace app;
+
+    pub struct Pair {
+      pub a: u64
+      pub b: u64
+    }
+
+    priv struct TooBig {
+      pub got: u64
+    }
+
+    priv fn add(a: u64, b: u64) -> u64 fails { TooBig } {
+      let sum = a + b
+      if sum > 100 { fail TooBig { got: sum } } else { sum }
+    }
+
+    priv fn swap_sum(p: Pair) -> u64 { p.a * 10 + p.b }
+
+    pub fn main() -> u8 {
+      let p = Pair { a: 3, b: 4 }
+      let xs: Vec<u64> = [p.a, p.b]
+      let total = 0
+      for x in xs { total += x }
+      let ok = add(total, 2) ?? 0
+      let caught = add(200, 1) catch { TooBig { got } => got }
+      if ok == 9 && caught == 201 && swap_sum(p) == 34 { 42 } else { 0 }
+    }
+    EOF
+
+Emit Rust, compile with `-F unsafe-code`, and run (repeat the run to observe deterministic
+output):
+
+    cd "$WORK/app"
+    "$WORK/blood-new" build --dev --offline --emit=rust app.main -o app.rs
+    rustc -F unsafe-code --edition 2021 app.rs -o app
+    ./app; echo "exit=$?"
+    ./app; echo "exit=$?"
+
+Both runs exit with status 42 (`exit=42`). For comparison, the unchanged native backend
+produces the same status:
+
+    "$WORK/blood-new" build --dev --offline app.main -o app-native
+    ./app-native; echo "exit=$?"
+
+`app.rs` contains no unsafe code, and the generated program has no stdout or stderr of
+its own. (The compiler prints `emit-rust: ... bytes -> ...`; `rustc` may print warnings.)

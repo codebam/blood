@@ -1,0 +1,7 @@
+namespace smoke_float;
+
+/// Floats are outside the MVP Rust backend: emission must refuse before writing output.
+pub fn main() -> u8 {
+    let x: f64 = 1.5
+    if x > 0.0 { 1u8 } else { 0u8 }
+}

@@ -3,7 +3,8 @@
 tests/rust-backend/diff/run.sh is a fixture-driven harness that compares the native Blood
 reference with Rust emitted for the same fixture. It lives entirely under
 tests/rust-backend/diff/ and never edits the compiler or falls back to native execution
-for the Rust side.
+for the Rust side. See [docs/rust-backend.md](../../../docs/rust-backend.md) for the
+supported MVP subset, limitations and a worked example.
 
 ## Quick start
 
@@ -40,10 +41,10 @@ Fixtures are standalone .blood scripts under fixtures/, one directory per group:
 
 Current examples: closures, floats, Map lookups and tuples.
 
-Scalar, control and aggregate fixtures use exit statuses as result oracles so they do
-not require Stdio, typed failures or string formatting. All fixtures must have
-deterministic stdout/stderr (which may be empty) and exit with a declared status. Header
-metadata in the fixture sets the expected native status (default 0):
+All supported fixtures use exit statuses as result oracles so they do not require Stdio
+or string formatting. All fixtures must have deterministic stdout/stderr (which may be
+empty) and exit with a declared status. Header metadata in the fixture sets the expected
+native status (default 0):
 
     // diff: expect-exit 7
 
@@ -78,7 +79,8 @@ builds need Clang 16+. Tool discovery order:
 - Clang: --clang, $BLOOD_CC, clang on PATH, then an installed
   /nix/store/*-clang-wrapper-*/bin/clang.
 - rustc: --rustc, $RUSTC, rustc on PATH, then an installed
-  /nix/store/*-rustc-[0-9]*/bin/rustc.
+  /nix/store/*rustc-wrapper*/bin/rustc or /nix/store/*-rustc-[0-9]*/bin/rustc. Automatic
+  discovery skips installations without a host std library.
 
 Native stdout, stderr and exit status are captured separately; the native exit status is
 checked against the declared expect-exit value. A native compile failure, unexpected status,

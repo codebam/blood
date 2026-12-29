@@ -27,11 +27,23 @@ if [ -z "${BLOOD:-}" ] || [ ! -x "$BLOOD" ]; then
   exit 1
 fi
 
+rustc_works() {
+  local cand="$1" sysroot=""
+  [ -n "$cand" ] && [ -x "$cand" ] || return 1
+  sysroot=$("$cand" --print sysroot 2>/dev/null || true)
+  [ -n "$sysroot" ] && ls "$sysroot"/lib/rustlib/*/lib/libstd-*.rlib >/dev/null 2>&1
+}
+
 if [ -z "${RUSTC:-}" ]; then
-  if command -v rustc >/dev/null 2>&1; then
+  if command -v rustc >/dev/null 2>&1 && rustc_works "$(command -v rustc)"; then
     RUSTC=$(command -v rustc)
   else
-    RUSTC=$(ls -1 /nix/store/*rustc-wrapper*/bin/rustc /nix/store/*-rustc*/bin/rustc 2>/dev/null | sort -V | tail -n 1 || true)
+    for cand in $(ls -1 /nix/store/*rustc-wrapper*/bin/rustc /nix/store/*-rustc-[0-9]*/bin/rustc 2>/dev/null | sort -V); do
+      if rustc_works "$cand"; then
+        RUSTC="$cand"
+        break
+      fi
+    done
   fi
 fi
 if [ -z "${RUSTC:-}" ] || [ ! -x "$RUSTC" ]; then
@@ -54,13 +66,13 @@ stage_pkg() {
 emit_rust() {
   local dir="$1"
   local entry="$2"
-  (cd "$dir" && "$BLOOD" build --emit=rust "$entry" -o "$dir/out.rs") >"$dir/rust.build.log" 2>&1
+  (cd "$dir" && "$BLOOD" build --dev --offline --emit=rust "$entry" -o "$dir/out.rs") >"$dir/rust.build.log" 2>&1
 }
 
 build_native() {
   local dir="$1"
   local entry="$2"
-  (cd "$dir" && "$BLOOD" build --dev "$entry" -o "$dir/native") >"$dir/native.build.log" 2>&1
+  (cd "$dir" && "$BLOOD" build --dev --offline "$entry" -o "$dir/native") >"$dir/native.build.log" 2>&1
 }
 
 run_case() {
@@ -132,11 +144,11 @@ if cmp -s "$work/scalar_arith/out.rs" "$work/scalar_bits/out.rs"; then
 fi
 echo "PASS distinct: scalar_arith and scalar_bits emitted different Rust sources"
 
-udir="$work/unsupported_branch"
-stage_pkg unsupported_branch smoke_branch "$udir"
-echo "== unsupported_branch (must fail cleanly)"
+udir="$work/unsupported_float"
+stage_pkg unsupported_float smoke_float "$udir"
+echo "== unsupported_float (must fail cleanly)"
 set +e
-(cd "$udir" && "$BLOOD" build --emit=rust smoke_branch.main -o "$udir/out.rs") >"$udir/unsupported.log" 2>&1
+(cd "$udir" && "$BLOOD" build --dev --offline --emit=rust smoke_float.main -o "$udir/out.rs") >"$udir/unsupported.log" 2>&1
 u_rc=$?
 set -e
 if [ "$u_rc" -eq 0 ]; then
@@ -148,12 +160,12 @@ if [ -e "$udir/out.rs" ]; then
   echo "FAIL: unsupported fixture wrote partial output"
   exit 1
 fi
-if ! grep -q 'unsupported' "$udir/unsupported.log"; then
+if ! grep -q 'rust emit: unsupported' "$udir/unsupported.log"; then
   echo "FAIL: unsupported refusal did not name an unsupported operation"
   sed 's/^/  /' "$udir/unsupported.log"
   exit 1
 fi
-echo "PASS unsupported_branch: rc=$u_rc, no output written"
+echo "PASS unsupported_float: rc=$u_rc, no output written"
 sed 's/^/  /' "$udir/unsupported.log"
 
 echo "ok: rust backend smoke (2 fixtures + 1 refusal)"

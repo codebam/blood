@@ -191,6 +191,13 @@ discover_clang() {
   return 1
 }
 
+rustc_has_std() {
+  local cand="$1" sysroot=""
+  [ -n "$cand" ] && [ -x "$cand" ] || return 1
+  sysroot="$("$cand" --print sysroot 2>/dev/null || true)"
+  [ -n "$sysroot" ] && ls "$sysroot"/lib/rustlib/*/lib/libstd-*.rlib >/dev/null 2>&1
+}
+
 discover_rustc() {
   local raw p cand
   raw="$RUSTC_ARG"
@@ -203,15 +210,20 @@ discover_rustc() {
     return 0
   fi
   if command -v rustc >/dev/null 2>&1; then
-    command -v rustc
-    return 0
+    p="$(command -v rustc)"
+    if rustc_has_std "$p"; then
+      printf '%s' "$p"
+      echo
+      return 0
+    fi
   fi
-  cand="$(ls -d /nix/store/*-rustc-[0-9]*/bin/rustc 2>/dev/null | sort -V | tail -n 1 || true)"
-  if [ -n "$cand" ] && [ -x "$cand" ]; then
-    printf '%s' "$cand"
-    echo
-    return 0
-  fi
+  for cand in $(ls -d /nix/store/*rustc-wrapper*/bin/rustc /nix/store/*-rustc-[0-9]*/bin/rustc 2>/dev/null | sort -V); do
+    if rustc_has_std "$cand"; then
+      printf '%s' "$cand"
+      echo
+      return 0
+    fi
+  done
   return 1
 }
 
