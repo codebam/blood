@@ -1,0 +1,13 @@
+// diff: expect-exit 0
+// Read-only slice borrow keeps the Vec usable after the call.
+fn total(xs: [u64]) -> u64 {
+  let acc: u64 = 0
+  for x in xs { acc += x }
+  acc
+}
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+  let xs: Vec<u64> = [1, 2, 3, 4]
+  let t = total(xs)
+  let n = xs.len()
+  std.sys.Stdio.write_out("total=$t len=$n\n")?
+}

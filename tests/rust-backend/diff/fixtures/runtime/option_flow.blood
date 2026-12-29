@@ -1,0 +1,18 @@
+// diff: expect-exit 0
+// Option returns, ?? defaulting and match arms.
+fn find(xs: [u64], want: u64) -> Option<u64> {
+  for i in 0..xs.len() {
+    if xs[i] == want { return .Some(i) }
+  }
+  .None
+}
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+  let xs: Vec<u64> = [4, 8, 15, 16]
+  let hit = find(xs, 15) ?? 99
+  let miss = find(xs, 23) ?? 99
+  let present = match find(xs, 8) {
+    .Some(i) => i == 1,
+    .None => false,
+  }
+  std.sys.Stdio.write_out("hit=$hit miss=$miss present=$present\n")?
+}

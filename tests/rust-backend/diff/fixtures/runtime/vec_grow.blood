@@ -1,0 +1,10 @@
+// diff: expect-exit 0
+// Heap Vec growth, indexing and iteration.
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+  let xs: Vec<u64> = []
+  for i in 1..=5 { xs.push(i) }
+  xs.push(100)
+  let sum = 0
+  for x in xs { sum += x }
+  std.sys.Stdio.write_out("len=${xs.len()} first=${xs[0]} last=${xs[5]} sum=$sum\n")?
+}

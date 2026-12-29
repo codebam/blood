@@ -1,0 +1,14 @@
+// diff: expect-exit 0
+// try/catch with payload extraction from a custom error struct.
+pub struct Bad {
+  pub code: u64
+  pub detail: u64
+}
+fn emit(code: u64) -> u64 fails { Bad } {
+  if code > 10 { fail Bad { code, detail: code - 10 } } else { code }
+}
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+  let a = try { emit(4)? } catch { Bad { code, .. } => code + 100 }
+  let b = try { emit(25)? } catch { Bad { code, detail } => code + detail }
+  std.sys.Stdio.write_out("a=$a b=$b\n")?
+}

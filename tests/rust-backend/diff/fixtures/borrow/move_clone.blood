@@ -1,0 +1,16 @@
+// diff: expect-exit 0
+// Read borrow, explicit clone, then a move consumes the original.
+pub struct Payload {
+  pub a: u64
+  pub b: u64
+}
+fn peek(p: Payload) -> u64 { p.a + p.b }
+fn consume(move p: Payload) -> u64 { p.a * 10 + p.b }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+  let p = Payload { a: 2, b: 5 }
+  let via_peek = peek(p)
+  let copy = p.clone()
+  let via_move = consume(move p)
+  let after = peek(copy)
+  std.sys.Stdio.write_out("peek=$via_peek moved=$via_move clone=$after\n")?
+}

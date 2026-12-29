@@ -1,0 +1,10 @@
+// diff: expect-exit 0
+// Valid Blood using Map; the Rust backend should reject it explicitly.
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+  let m: Map<str, u64> = Map.new()
+  m.insert("alpha", 1)
+  m.insert("beta", 2)
+  let a = m.get_cloned("alpha") ?? 0
+  let missing = m.lookup("gamma") ?? 0
+  std.sys.Stdio.write_out("len=${m.len()} a=$a missing=$missing\n")?
+}

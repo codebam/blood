@@ -1,0 +1,7 @@
+// diff: expect-exit 0
+// Valid Blood using a closure; the Rust backend should reject it explicitly.
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+  let xs: Vec<u64> = [1, 2, 3, 4, 5, 6]
+  xs.retain { x => x % 2 == 0 }
+  std.sys.Stdio.write_out("count=${xs.len()}\n")?
+}

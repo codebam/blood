@@ -1,0 +1,13 @@
+// diff: expect-exit 0
+// Capability needs and failure rows propagate through helpers.
+fn report(label: str, value: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+  std.sys.Stdio.write_out("$label=$value\n")?
+}
+fn report_twice(label: str, value: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+  report(label, value)?
+  report(label, value + 1)?
+}
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+  report_twice("line", 10)?
+  std.sys.Stdio.eprintln("needs propagated")
+}

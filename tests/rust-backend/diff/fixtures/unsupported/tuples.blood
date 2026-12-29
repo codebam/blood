@@ -1,0 +1,9 @@
+// diff: expect-exit 0
+// Valid Blood using tuples; the Rust backend should reject it explicitly.
+fn swap(p: (u64, u64)) -> (u64, u64) { (p.1, p.0) }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+  let pair: (u64, u64) = (3, 9)
+  let flipped = swap(pair)
+  let (x, y) = flipped
+  std.sys.Stdio.write_out("flipped=${flipped.0},${flipped.1} destructured=$x,$y\n")?
+}

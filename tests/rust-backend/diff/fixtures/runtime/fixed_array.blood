@@ -1,0 +1,12 @@
+// diff: expect-exit 0
+// Fixed array literal auto-borrows to a slice parameter.
+fn sum(xs: [u64]) -> u64 {
+  let acc: u64 = 0
+  for x in xs { acc += x }
+  acc
+}
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+  let arr: [u64; 4] = [2, 4, 6, 8]
+  let total = sum(arr)
+  std.sys.Stdio.write_out("total=$total len=${arr.len()}\n")?
+}

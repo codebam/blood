@@ -1,0 +1,11 @@
+// diff: expect-exit 0
+// Interpolation, string methods and byte lengths.
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+  let name: str = "blood"
+  let n: u64 = 3
+  let ok: bool = n * 2 == 6
+  let line = "hi $name n=$n doubled=${n * 2} ok=$ok"
+  let len = line.len()
+  let prefix = line.starts_with("hi blood")
+  std.sys.Stdio.write_out("$line\nlen=$len prefix=$prefix\n")?
+}

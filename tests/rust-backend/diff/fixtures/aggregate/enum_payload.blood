@@ -1,0 +1,20 @@
+// diff: expect-exit 0
+// Sum type variants with positional, named and unit payloads.
+pub enum Shape {
+  Circle(u64)
+  Rect { w: u64, h: u64 }
+  Empty
+}
+fn area(s: Shape) -> u64 {
+  match s {
+    .Circle(r) => 3 * r * r,
+    .Rect { w, h } => w * h,
+    .Empty => 0,
+  }
+}
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+  let a = area(.Rect { w: 4, h: 5 })
+  let b = area(.Circle(3))
+  let c = area(.Empty)
+  std.sys.Stdio.write_out("rect=$a circle=$b empty=$c\n")?
+}

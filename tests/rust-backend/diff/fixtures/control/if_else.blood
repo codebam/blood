@@ -1,0 +1,11 @@
+// diff: expect-exit 0
+// Both if/else arms and string-valued branches.
+fn label(n: u64) -> str {
+  if n % 2 == 0 { "even" } else { "odd" }
+}
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+  let a = label(10)
+  let b = label(11)
+  let pick = if a == "even" && b == "odd" { "both" } else { "bad" }
+  std.sys.Stdio.write_out("a=$a b=$b pick=$pick\n")?
+}

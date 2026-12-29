@@ -1,0 +1,15 @@
+// diff: expect-exit 0
+// Stateful loop with continue/break and accumulator.
+fn sum_to(n: u64) -> u64 {
+  loop (i: u64 = 1, acc: u64 = 0) {
+    if i > n {
+      break acc
+    } else {
+      continue(i + 1, acc + i)
+    }
+  }
+}
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+  let total = sum_to(10)
+  std.sys.Stdio.write_out("total=$total\n")?
+}

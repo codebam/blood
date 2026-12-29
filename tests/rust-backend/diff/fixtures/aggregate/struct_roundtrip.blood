@@ -1,0 +1,15 @@
+// diff: expect-exit 0
+// Owned struct construction, field reads and return by value.
+pub struct Pair {
+  pub a: u64
+  pub b: u64
+}
+fn make(x: u64, y: u64) -> Pair { Pair { a: x, b: y } }
+fn swap(p: Pair) -> Pair { Pair { a: p.b, b: p.a } }
+fn sum(p: Pair) -> u64 { p.a + p.b }
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+  let p = make(6, 7)
+  let q = swap(p)
+  let s = sum(q)
+  std.sys.Stdio.write_out("a=${q.a} b=${q.b} s=$s\n")?
+}

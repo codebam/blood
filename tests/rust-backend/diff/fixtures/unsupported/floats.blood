@@ -1,0 +1,9 @@
+// diff: expect-exit 0
+// Valid Blood using f64 math; the Rust backend should reject it explicitly.
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+  let a: f64 = 1.5
+  let b: f64 = 2.25
+  let sum = a + b
+  let prod = a * b
+  std.sys.Stdio.write_out("sum=$sum prod=$prod\n")?
+}

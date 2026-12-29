@@ -1,0 +1,15 @@
+// diff: expect-exit 0
+// Scalar comparisons, boolean operators and stderr output.
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+  let a: u64 = 9
+  let b: u64 = 4
+  let lt: bool = a < b
+  let ge: bool = a >= b
+  let eq: bool = a == b
+  let ne: bool = a != b
+  let both: bool = lt && ne
+  let either: bool = lt || ge
+  let negated: bool = !lt
+  std.sys.Stdio.write_out("lt=$lt ge=$ge eq=$eq ne=$ne both=$both either=$either negated=$negated\n")?
+  std.sys.Stdio.eprintln("bool-check done")
+}

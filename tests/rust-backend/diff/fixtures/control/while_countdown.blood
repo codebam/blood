@@ -1,0 +1,11 @@
+// diff: expect-exit 0
+// While loop with mutable local state.
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+  let n: u64 = 5
+  let acc: u64 = 0
+  while n > 0 {
+    acc += n
+    n -= 1
+  }
+  std.sys.Stdio.write_out("acc=$acc n=$n\n")?
+}
