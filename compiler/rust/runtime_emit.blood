@@ -13,6 +13,61 @@ priv fn runtime_prelude() -> str {
         static MASK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     }
 
+    // A Blood CStr is Copy. Give it a non-reusable key, never a pointer or a
+    // reusable vector index. Only a scoped callback can borrow the allocation.
+    struct Frame {
+        mark: u64,
+        strings: Vec<(u64, std::ffi::CString)>,
+    }
+    std::thread_local! {
+        static FRAMES: std::cell::RefCell<Vec<Frame>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    fn arena_key() -> u64 {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        NEXT.fetch_update(Relaxed, Relaxed, |n| n.checked_add(1)).expect(\"arena_out_of_memory\")
+    }
+
+    // A callee can allocate in its caller's frame, but cannot rewind past it.
+    // Dropping the scope also reclaims outstanding frames on Rust unwinding.
+    pub struct ArenaScope(usize, std::marker::PhantomData<std::rc::Rc<()>>);
+    impl ArenaScope {
+        pub fn new() -> Self {
+            Self(FRAMES.with_borrow(Vec::len), std::marker::PhantomData)
+        }
+        pub fn save(&mut self) -> u64 {
+            let mark = arena_key();
+            FRAMES.with_borrow_mut(|frames| frames.push(Frame { mark, strings: Vec::new() }));
+            mark
+        }
+        pub fn restore(&mut self, mark: u64) {
+            FRAMES.with_borrow_mut(|frames| {
+                assert!(frames.len() > self.0 && frames.last().unwrap().mark == mark, \"arena_order\");
+                frames.pop();
+            });
+        }
+    }
+    impl Drop for ArenaScope {
+        fn drop(&mut self) {
+            FRAMES.with_borrow_mut(|frames| frames.truncate(self.0));
+        }
+    }
+    pub fn arena_cstr(text: &str) -> u64 {
+        let string = std::ffi::CString::new(text).expect(\"interior_nul\");
+        let key = arena_key();
+        FRAMES.with_borrow_mut(|frames| {
+            frames.last_mut().expect(\"missing_arena\").strings.push((key, string));
+        });
+        key
+    }
+    pub fn with_cstr<T>(key: u64, use_string: impl FnOnce(&std::ffi::CStr) -> T) -> T {
+        FRAMES.with_borrow(|frames| {
+            let (_, string) = frames.iter().rev().flat_map(|frame| frame.strings.iter().rev())
+                .find(|(id, _)| *id == key).expect(\"use_after_free\");
+            use_string(string)
+        })
+    }
+
     fn set_depth(word: u64, depth: u32) -> u64 {
         (word & !u64::from(u32::MAX)) | u64::from(depth)
     }
@@ -47,6 +102,12 @@ priv fn runtime_prelude() -> str {
         offsets(from, to)
             .and_then(|range| bytes.get(range))
             .expect(\"bounds_check\")
+    }
+
+    // Same half-open range, precondition and end sentinel as std.bytes.find_byte.
+    pub fn find_byte(bytes: &[u8], from: u64, to: u64, needle: u8) -> u64 {
+        let part = offsets(from, to).and_then(|r| bytes.get(r)).expect(\"requires_violation\");
+        part.iter().position(|&b| b == needle).map_or(to, |i| from + i as u64)
     }
 
     pub fn slice_mut(bytes: &mut [u8], from: u64, to: u64) -> &mut [u8] {

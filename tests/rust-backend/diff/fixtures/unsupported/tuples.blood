@@ -1,5 +1,5 @@
 // diff: expect-exit 0
-// Valid Blood using tuples; the Rust backend should reject it explicitly.
+// Tuple operations are supported, but this entry needs Stdio and fails with IoError.
 fn swap(p: (u64, u64)) -> (u64, u64) { (p.1, p.0) }
 pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
   let pair: (u64, u64) = (3, 9)

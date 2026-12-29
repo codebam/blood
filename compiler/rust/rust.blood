@@ -321,7 +321,7 @@ pub fn emit_rust_source(prog: blood.query.ClosedBundle) -> str fails { RustEmitE
         fail RustEmitError.Unsupported { item: item.clone(), message: "entry parameters" }
     }
     out.push(runtime_prelude())
-    emit_functions(m, mut out)?
+    emit_functions(m, linked.wire.target, mut out)?
     out.push("
 fn main() {
 ")

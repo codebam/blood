@@ -1,0 +1,10 @@
+// diff: expect-exit 53
+// Destructuring an owned string must leave the following flag readable.
+priv fn choose(flag: bool) -> (str, bool) {
+    if flag { ("local".clone(), true) } else { ("other".clone(), false) }
+}
+
+pub fn main() -> u8 {
+    let (name, selected) = choose(true)
+    if selected && name == "local" { 53 } else { 0 }
+}

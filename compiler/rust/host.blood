@@ -1,0 +1,143 @@
+namespace blood.rust;
+
+priv fn i32_call_arg(m: compiler.BirModule, f: compiler.BirFunction, arg: compiler.BirCallArg, item: str) -> Option<str> fails { RustEmitError } {
+    match arg {
+        .ByValue { reg, convention: .Read } => {
+            if !(m.types[f.reg_types[reg.to_u64()].to_u64()] is .Scalar { scalar: .I32 }) { return .None }
+            .Some(reg_scalar_expr(f, reg, item))
+        },
+        .ByPlace { place, convention: .Read } => {
+            if !(m.types[compiler.place_ty(f, place).to_u64()] is .Scalar { scalar: .I32 }) { return .None }
+            .Some(place_read_scalar(m, f, place, item)?)
+        },
+        _ => .None,
+    }
+}
+
+/// Only these complete, plain C signatures map to fixed safe host calls.
+/// Never interpolate a foreign symbol into generated Rust or discard errno.
+priv fn host_call(m: compiler.BirModule, f: compiler.BirFunction, sig: compiler.CSignature, args: Vec<compiler.BirCallArg>, item: str) -> Option<str> fails { RustEmitError } {
+    if !(sig.kind is .Plain) || sig.variadic_from is .Some || sig.callbacks.len() != 0
+        || sig.ctx_params.len() != 0 || args.len() != sig.params.len() { return .None }
+    if sig.errno || sig.target_mask != 255 { return stdio_call(m, f, sig, args, item)? }
+    if sig.ret is .Void && sig.symbol == "artery_sys_flush_stdio" && args.len() == 0 {
+        return .Some("blood_rust_host::flush_stdio()")
+    }
+    if sig.ret is .Void && sig.symbol == "artery_sys_exit_now" && args.len() == 1 && sig.params[0] is .Int { scalar: .I32 } {
+        let .Some(code) = i32_call_arg(m, f, args[0], item)? else { return .None }
+        return .Some("blood_rust_host::exit_now($code)")
+    }
+    if sig.ret is .Int { scalar: .I32 } && sig.symbol == "artery_sys_unix_connect" && args.len() == 2
+        && sig.params[0] is .Handle { nullable: false } && sig.params[1] is .Int { scalar: .I32 } {
+        let .ByPlace { place, convention: .Read } = args[0] else { return .None }
+        let acc = place_access(m, f, place, false, item)?
+        let .Enum { def } = m.types[acc.ty.to_u64()] else { return .None }
+        let row = compiler.enum_at(m, def) ?? return .None
+        let e = m.enums[row.to_u64()]
+        if e.variants.len() != 1 || e.variants[0].name != "Raw" || e.variants[0].fields.len() != 1
+            || e.variants[0].fields[0].name != "addr" || !e.copy
+            || !(m.types[e.variants[0].fields[0].ty.to_u64()] is .Scalar { scalar: .U64 }) { return .None }
+        let .Some(flags) = i32_call_arg(m, f, args[1], item)? else { return .None }
+        return .Some("{ let E${def}::V0 { f0: key } = ${acc.ro}; blood_rust_runtime::with_cstr(*key, |path| blood_rust_host::unix_connect(path, $flags)) }")
+    }
+    if sig.ret is .Int { scalar: .I32 } && sig.symbol == "artery_sys_fd_close" && args.len() == 1 && sig.params[0] is .Int { scalar: .I32 } {
+        let .Some(fd) = i32_call_arg(m, f, args[0], item)? else { return .None }
+        return .Some("blood_rust_host::fd_close($fd)")
+    }
+    .None
+}
+
+
+// This backend cannot start a Blood task pool. std.rt.enter_blocking returns
+// block_token_none() outside a pool, and exit_blocking ignores that token.
+// Restrict this specialization to stdio's paired calls; never swallow a live
+// token, or try to invoke the native scheduler's raw function pointer.
+priv fn stdio_blocking(m: compiler.BirModule, f: compiler.BirFunction, cf: compiler.BirFunction, arg: compiler.BirCallArg, item: str) -> Option<str> fails { RustEmitError } {
+    if !(cf.params[0].convention is .Read) { return .None }
+    let enter = item == "std.stdio_enter_blocking" && function_label(m, cf) == "std.rt.enter_blocking"
+    let leave = (item == "std.write_stdio" || item == "std.linux_write_fd_no_sigpipe") && function_label(m, cf) == "std.rt.exit_blocking"
+    if !enter && !leave { return .None }
+    let token = if enter { cf.return_type } else { cf.params[0].ty }
+    let .Struct { def } = m.types[token.to_u64()] else { return .None }
+    let row = compiler.struct_at(m, def) ?? return .None
+    let s = m.structs[row.to_u64()]
+    if !s.copy || s.fields.len() != 3 || s.fields[0].name != "page_id" || s.fields[1].name != "slot" || s.fields[2].name != "gen" { return .None }
+    for field in s.fields {
+        if !(m.types[field.ty.to_u64()] is .Scalar { scalar: .U64 }) { return .None }
+    }
+    let expr = arg_expr_for_param(m, f, arg, cf.params[0], item)?
+    if enter && m.types[cf.params[0].ty.to_u64()] is .Enum {
+        return .Some("{ let _kind = $expr; S$def { f0: 0, f1: 0, f2: 0 } }")
+    }
+    if leave && m.types[cf.return_type.to_u64()] is .Unit {
+        return .Some("{ let tok = $expr; assert_eq!((tok.f0, tok.f1, tok.f2), (0, 0, 0)); }")
+    }
+    .None
+}
+
+// Rust structs never cross the ABI. Marshal just the fixed words used by
+// std's Linux SIGPIPE code; the trusted host owns all native layout.
+priv fn signal_set_shape(m: compiler.BirModule, s: compiler.BirStructDef) -> bool {
+    if !(s.repr is .C) || s.fields.len() != 1 || s.fields[0].name != "words" { return false }
+    let .Array { elem, len: 16 } = m.types[s.fields[0].ty.to_u64()] else { return false }
+    m.types[elem.to_u64()] is .Scalar { scalar: .U64 }
+}
+
+priv fn timespec_shape(m: compiler.BirModule, s: compiler.BirStructDef) -> bool {
+    s.repr is .C && s.fields.len() == 2 && s.fields[0].name == "sec" && s.fields[1].name == "nsec"
+        && m.types[s.fields[0].ty.to_u64()] is .Scalar { scalar: .I64 }
+        && m.types[s.fields[1].ty.to_u64()] is .Scalar { scalar: .I64 }
+}
+
+priv fn signal_words(m: compiler.BirModule, f: compiler.BirFunction, arg: compiler.BirCallArg, writable: bool, item: str) -> Option<str> fails { RustEmitError } {
+    let .ByPlace { place, convention } = arg else { return .None }
+    if (writable && !(convention is .Inout)) || (!writable && !(convention is .Read)) { return .None }
+    let acc = place_access(m, f, place, writable, item)?
+    let .Struct { def } = m.types[acc.ty.to_u64()] else { return .None }
+    let row = compiler.struct_at(m, def) ?? return .None
+    if !signal_set_shape(m, m.structs[row.to_u64()]) { return .None }
+    if writable { .Some("(${acc.ro}).f0.as_mut().unwrap()") } else { .Some("(${acc.ro}).f0.as_ref().unwrap()") }
+}
+
+priv fn stdio_call(m: compiler.BirModule, f: compiler.BirFunction, sig: compiler.CSignature, args: Vec<compiler.BirCallArg>, item: str) -> Option<str> fails { RustEmitError } {
+    if sig.symbol == "write" && item == "std.write_posix_all" && sig.errno && sig.ret is .Int { scalar: .I64 }
+        && args.len() == 2 && sig.params[0] is .Int { scalar: .I32 } && sig.params[1] is .Slice { writable: false } {
+        let fd = i32_call_arg(m, f, args[0], item)? ?? return .None
+        let .ByPlace { place, convention: .Read } = args[1] else { return .None }
+        let acc = place_access(m, f, place, false, item)?
+        let .Slice { elem } = m.types[acc.ty.to_u64()] else { return .None }
+        if !is_u8_type(m, elem) { return .None }
+        return .Some("blood_rust_host::write_once($fd, ${acc.ro})")
+    }
+    if !(sig.ret is .Int { scalar: .I32 }) || sig.target_mask != 1 { return .None }
+    if item == "std.tty_sigpipe_pending" && sig.symbol == "sigpending" && sig.errno && args.len() == 1
+        && sig.params[0] is .StructPtr { writable: true, nullable: false } {
+        let set = signal_words(m, f, args[0], true, item)? ?? return .None
+        return .Some("blood_rust_host::pending($set)")
+    }
+    if item != "std.linux_write_fd_no_sigpipe" || args.len() != 3 { return .None }
+    if sig.symbol == "pthread_sigmask" && !sig.errno && sig.params[0] is .Int { scalar: .I32 }
+        && sig.params[1] is .StructPtr { writable: false, nullable: false }
+        && sig.params[2] is .StructPtr { writable: true, nullable: false } {
+        let how = i32_call_arg(m, f, args[0], item)? ?? return .None
+        let set = signal_words(m, f, args[1], false, item)? ?? return .None
+        let old = signal_words(m, f, args[2], true, item)? ?? return .None
+        return .Some("blood_rust_host::pipe_mask($how, $set, $old)")
+    }
+    if sig.symbol == "sigtimedwait" && sig.errno && sig.params[0] is .StructPtr { writable: false, nullable: false }
+        && sig.params[1] is .Int { scalar: .U64 } && sig.params[2] is .StructPtr { writable: false, nullable: false } {
+        let set = signal_words(m, f, args[0], false, item)? ?? return .None
+        let info = match args[1] {
+            .ByValue { reg, convention: .Read } => reg_scalar_expr(f, reg, item),
+            .ByPlace { place, convention: .Read } => place_read_scalar(m, f, place, item)?,
+            _ => return .None,
+        }
+        let .ByPlace { place, convention: .Read } = args[2] else { return .None }
+        let acc = place_access(m, f, place, false, item)?
+        let .Struct { def } = m.types[acc.ty.to_u64()] else { return .None }
+        let row = compiler.struct_at(m, def) ?? return .None
+        if !timespec_shape(m, m.structs[row.to_u64()]) { return .None }
+        return .Some("{ let ts = ${acc.ro}; blood_rust_host::drain_pipe($set, $info, ts.f0, ts.f1) }")
+    }
+    .None
+}

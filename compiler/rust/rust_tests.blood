@@ -157,17 +157,130 @@ test "rust emit: process shims use only the trusted host API" {
         let src = "namespace rp;
 extern service Native {
     fn flush() = \"artery_sys_flush_stdio\";
+    fn close_fd(fd: i32) -> i32 = \"artery_sys_fd_close\";
     fn quit(code: i32) = \"artery_sys_exit_now\";
 }
-fn main() { provide { Native } { Native.flush(); Native.quit(47) } }
+fn main() { provide { Native } { Native.flush(); let _ = Native.close_fd(-1); Native.quit(47) } }
 "
         let prog = close_sample([("src/main.blood", src)], "rp.main", blood.drive_core.host_target_triple())?
         let text = emit_rust_source(prog)?
         assert text.contains("#![forbid(unsafe_code)]")
         assert text.contains("blood_rust_host::flush_stdio()")
+        assert text.contains("blood_rust_host::fd_close(")
         assert text.contains("blood_rust_host::exit_now(")
         assert !text.contains("unsafe {") && !text.contains("extern ")
     }
+}
+
+test "rust emit: target folding eliminates unreachable operations before emission" {
+    let m = compiler.empty_module()
+    m.types = [.Bool, .Scalar { scalar: .U8 }]
+    let linux = compiler.BirInst { op: .TargetLinux { dst: 0 }, ownership: .None, origin: .None, body_start: 0, body_len: 0 }
+    let os = compiler.BirInst { op: .TargetOs { dst: 1 }, ownership: .None, origin: .None, body_start: 0, body_len: 0 }
+    let unknown = compiler.BirInst { op: .LoadConstDef { dst: 1, def_hash: 77 }, ownership: .None, origin: .None, body_start: 0, body_len: 0 }
+    let f = compiler.BirFunction {
+        def: 0, always_inline: false, budget: .None, overflow: .None,
+        params: [], return_type: 1, slots: [], reg_types: [0, 1], uses_arena: false,
+        fails: .None, wired: [], needs: [], call_caps: [],
+        blocks: [
+            compiler.BirBlock { id: 0, label: "test", insts: [linux], term: .Branch { cond: 0, then_bb: 1, else_bb: 2, weights: .None }, loop_origin: .None },
+            compiler.BirBlock { id: 1, label: "linux", insts: [os], term: .Return { value: 1, origin: .None }, loop_origin: .None },
+            compiler.BirBlock { id: 2, label: "other", insts: [unknown], term: .Return { value: 1, origin: .None }, loop_origin: .None },
+        ],
+    }
+    m.functions = [compiler.BirFunctionEntry { def: 0, function: f }]
+    let out = ""
+    emit_functions(m, "x86_64-unknown-linux-gnu", mut out)?
+    assert out.contains("r0 = true;")
+    assert out.contains("r1 = 0u8;")
+    assert !out.contains("pc = if")
+    let refused = try {
+        emit_functions(m, "aarch64-apple-darwin", mut out)?
+        false
+    } catch {
+        RustEmitError.Unsupported { message, .. } => message.contains("const definition")
+        _ => ?
+    }
+    assert refused
+}
+
+test "rust emit: baked constant definitions use the scalar literal path" {
+    provide { std.os.Libc } {
+        let src = "namespace rp;
+const MAGIC: u8 = 46
+fn main() -> u8 { MAGIC }
+"
+        let prog = close_sample([("src/main.blood", src)], "rp.main", blood.drive_core.host_target_triple())?
+        assert emit_rust_source(prog)?.contains("46u8")
+    }
+}
+
+test "rust emit: only exclusive enum projections can take an owned payload" {
+    let m = compiler.empty_module()
+    m.types = [.Enum { def: 9 }, .Str]
+    let a = PlaceAccess { ty: 0, kind: .OwnedBox, cell: "slot0", ro: "slot0.as_mut().unwrap()", raw: "", indexed_owned: false }
+    let field = access_variant(m, a, 1, 0, 1, true, "projection")?
+    assert field.kind is .OwnedBox
+    assert field.cell.contains("match slot0.as_mut().unwrap()")
+    assert field.ro.contains(".as_mut().unwrap()")
+    a.kind = .SharedBox
+    let rejected = try {
+        let _ = access_variant(m, a, 1, 0, 1, true, "projection")?
+        false
+    } catch {
+        RustEmitError.Unsupported { message, .. } => message.contains("shared borrow")
+        _ => ?
+    }
+    assert rejected
+}
+
+test "rust emit: an arena restore uses the saved watermark" {
+    let m = compiler.empty_module()
+    m.types = [.Scalar { scalar: .U64 }]
+    let save = compiler.BirInst { op: .ArenaSave { dst: 0 }, ownership: .None, origin: .None, body_start: 0, body_len: 0 }
+    let restore = compiler.BirInst { op: .ArenaRestore { watermark: 0 }, ownership: .None, origin: .None, body_start: 0, body_len: 0 }
+    let f = compiler.BirFunction {
+        def: 0, always_inline: false, budget: .None, overflow: .None,
+        params: [], return_type: 0, slots: [], reg_types: [0], uses_arena: true,
+        fails: .None, wired: [], needs: [], call_caps: [],
+        blocks: [compiler.BirBlock { id: 0, label: "scope", insts: [save, restore], term: .Return { value: 0, origin: .None }, loop_origin: .None }],
+    }
+    let types: Vec<u32> = []
+    let pending: Vec<u32> = []
+    let out = ""
+    emit_function(m, f, mut types, mut pending, mut out)?
+    assert out.contains("blood_rust_runtime::ArenaScope::new()")
+    assert out.contains("r0 = arena.save();")
+    assert out.contains("arena.restore(r0);")
+}
+
+test "rust emit: stdio write preserves both result registers and refuses unrelated callers" {
+    let m = compiler.empty_module()
+    m.types = [.Scalar { scalar: .I32 }, .Scalar { scalar: .U8 }, .Slice { elem: 1 }, .Scalar { scalar: .I64 }]
+    let sig = compiler.CSignature {
+        symbol: "write", kind: .Plain, errno: true, ret: .Int { scalar: .I64 },
+        params: [.Int { scalar: .I32 }, .Slice { writable: false }],
+        variadic_from: .None, callbacks: [], target_mask: 11,
+    }
+    let args: Vec<compiler.BirCallArg> = [
+        .ByValue { reg: 0, convention: .Read },
+        .ByPlace { place: compiler.BirPlace { root: 0, projections: [] }, convention: .Read },
+    ]
+    let inst = compiler.BirInst { op: .CCall { dst: 1, errno: .Some(2), sig: sig.clone(), args: args.clone() }, ownership: .None, origin: .None, body_start: 0, body_len: 0 }
+    let f = compiler.BirFunction {
+        def: 0, always_inline: false, budget: .None, overflow: .None,
+        params: [], return_type: 3, reg_types: [0, 3, 0], uses_arena: false,
+        slots: [compiler.BirSlot { id: 0, name: "tail", ty: 2, kind: .Local }],
+        fails: .None, wired: [], needs: [], call_caps: [],
+        blocks: [compiler.BirBlock { id: 0, label: "stdio", insts: [inst], term: .Return { value: 1, origin: .None }, loop_origin: .None }],
+    }
+    let pending: Vec<u32> = []
+    let out = ""
+    emit_inst(m, "std.write_posix_all", f, 0, 0, mut out, mut pending)?
+    assert out.contains("(r1, r2) = blood_rust_host::write_once(r0,")
+    assert host_call(m, f, sig, args, "user.write")? is .None
+    sig.params[1] = .Slice { writable: true }
+    assert host_call(m, f, sig, args, "std.write_posix_all")? is .None
 }
 
 test "rust emit: process shims reject mismatched signatures" {

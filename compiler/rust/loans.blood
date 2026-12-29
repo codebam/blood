@@ -43,7 +43,7 @@ priv fn origins_for_inst(m: compiler.BirModule, f: compiler.BirFunction, op: com
     let dk = reg_kind(m, f, dst)
     match op {
         .StrConst { .. } => [ORIGIN_STATIC],
-        .LoadPlace { place, .. } => {
+        .LoadPlace { place, .. } | .LendPlace { place, .. } => {
             if dk is .SharedBox || dk is .MutBox {
                 place_origin(m, f, place, slot_orig)
             } else if dk is .OwnedBox { [ORIGIN_LOCAL] } else { [] }

@@ -92,13 +92,30 @@ priv fn arg_expr_for_param(m: compiler.BirModule, f: compiler.BirFunction, arg: 
 }
 
 priv fn direct_call(m: compiler.BirModule, f: compiler.BirFunction, callee: u32, args: Vec<compiler.BirCallArg>, bi: u64, ii: u64, item: str, mut pending: Vec<u32>) -> str fails { RustEmitError } {
-    if !pending.contains(callee) { pending.push(callee) }
     let row = find_function_row(m, callee) ?? fail RustEmitError.Link { item: "def#$callee", message: "missing direct callee" }
     let cf = m.functions[row].function
     if args.len() != cf.params.len() {
         fail RustEmitError.Malformed { item: item.clone(), at: 0u64 }
     }
-    let name = function_name(m, callee)
+    if args.len() == 1 && stdio_blocking(m, f, cf, args[0], item)? is .Some(expr) { return expr }
+    // Only the linked standard runtime constructor can mint an arena key.
+    // Keep CStr.from_str's NUL check and Malformed result in Blood.
+    let name = if args.len() == 1 && cf.params[0].convention is .Read
+        && m.types[cf.params[0].ty.to_u64()] is .Str
+        && m.types[cf.return_type.to_u64()] is .Scalar { scalar: .U64 }
+        && function_label(m, cf) == "std.rt.ffi_cstr_arena" {
+        "blood_rust_runtime::arena_cstr"
+    } else if args.len() == 4 && function_label(m, cf) == "std.bytes.find_byte"
+        && cf.params.all({ p => p.convention is .Read })
+        && m.types[cf.params[0].ty.to_u64()] is .Slice { elem } && is_u8_type(m, elem)
+        && m.types[cf.params[1].ty.to_u64()] is .Scalar { scalar: .U64 }
+        && m.types[cf.params[2].ty.to_u64()] is .Scalar { scalar: .U64 }
+        && is_u8_type(m, cf.params[3].ty) && m.types[cf.return_type.to_u64()] is .Scalar { scalar: .U64 } {
+        "blood_rust_runtime::find_byte"
+    } else {
+        if !pending.contains(callee) { pending.push(callee) }
+        function_name(m, callee)
+    }
     let text = "$name("
     for i in 0..args.len() {
         let expr = arg_expr_for_param(m, f, args[i], cf.params[i], item)?
@@ -148,9 +165,6 @@ priv fn emit_function(m: compiler.BirModule, f: compiler.BirFunction, mut types:
     if f.wired.len() != 0u64 || f.call_caps.len() != 0u64 {
         fail RustEmitError.Unsupported { item: item.clone(), message: "unsupported service wiring" }
     }
-    if f.uses_arena {
-        fail RustEmitError.Unsupported { item: item.clone(), message: "arena use" }
-    }
     let loan = analyze_return_loan(m, f, item)?
     let ret = if loan.borrowed {
         let mutable = m.types[f.return_type.to_u64()] is .Mut { .. }
@@ -168,6 +182,9 @@ priv fn emit_function(m: compiler.BirModule, f: compiler.BirFunction, mut types:
     }
     out.push("fn $name$generics($params) -> $ret {
 ")
+    if f.uses_arena {
+        out.push("    let mut arena = blood_rust_runtime::ArenaScope::new();\n")
+    }
     for s in f.slots {
         let pk = f.params.any { p => p.slot == s.id }
         let tn = ""
@@ -224,7 +241,7 @@ priv fn emit_function(m: compiler.BirModule, f: compiler.BirFunction, mut types:
 ")
 }
 
-priv fn emit_functions(m: compiler.BirModule, mut out: str) fails { RustEmitError } {
+priv fn emit_functions(m: compiler.BirModule, target: str, mut out: str) fails { RustEmitError } {
     let pending: Vec<u32> = [m.entry]
     let rows = Map.new<u32, u64>()
     for i in 0..m.functions.len() { rows.insert(m.functions[i].def, i) }
@@ -234,7 +251,18 @@ priv fn emit_functions(m: compiler.BirModule, mut out: str) fails { RustEmitErro
         let def = pending[i]
         i += 1
         let row = rows.get_cloned(def) ?? fail RustEmitError.Link { item: "def#$def", message: "missing direct callee" }
-        emit_function(m, m.functions[row].function, mut types, mut pending, mut out)?
+        let f = m.functions[row].function
+        if compiler.needs_target_prune(f) {
+            let spec = compiler.target_from_name_or_triple(target) ?? fail RustEmitError.Unsupported { item: function_label(m, f), message: "unknown target $target" }
+            // Fold before following calls, using the same CFG and ownership cuts as native.
+            let folded = f.clone()
+            compiler.prune_target_blocks(mut folded, m.types, spec.llvm_target(), target) catch {
+                compiler.BodyGap { reason } => fail RustEmitError.Unsupported { item: function_label(m, f), message: reason },
+            }
+            emit_function(m, folded, mut types, mut pending, mut out)?
+        } else {
+            emit_function(m, f, mut types, mut pending, mut out)?
+        }
     }
     emit_nominals(m, mut types, mut out)?
 }
@@ -279,9 +307,13 @@ priv fn load_place_expr(m: compiler.BirModule, f: compiler.BirFunction, place: c
         let acc = place_access(m, f, place, false, item)?
         if acc.indexed_owned { return "(*(${acc.ro})).clone()" }
         match acc.kind {
-            .OwnedBox => if scalar_enum_type(m, acc.ty) { return "*(${acc.ro})" } else { return "(${acc.ro}).clone()" },
-            .SharedBox => return acc.ro,
-            .SharedDirect => if scalar_enum_type(m, acc.ty) { return "*(${acc.ro})" } else { return "(${acc.ro}).clone()" },
+            .OwnedBox | .SharedBox | .SharedDirect => {
+                // Copy is explicit in the ownership plan. Clone the referent,
+                // not the reference; cloning &str would not produce a String.
+                if m.types[acc.ty.to_u64()] is .Str { return "blood_rust_runtime::Text::from(${acc.ro})" }
+                if scalar_enum_type(m, acc.ty) { return "*(${acc.ro})" }
+                return "(*(${acc.ro})).clone()"
+            },
             .Scalar => return acc.raw,
             _ => fail RustEmitError.Unsupported { item: item.clone(), message: "copy from a borrowed parameter" },
         }
@@ -302,10 +334,7 @@ priv fn field_values(m: compiler.BirModule, f: compiler.BirFunction, fields: Vec
         if scalar_like(m, ty) {
             text.push("f${i}: r${reg}, ")
         } else {
-            let raw = match reg_kind(m, f, reg) {
-                .OwnedBox => if dead_register(m, f, bi, ii, reg) { "r${reg}.take().unwrap()" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "implicit copy of an owned field" } },
-                _ => fail RustEmitError.Unsupported { item: item.clone(), message: "borrowed aggregate field" },
-            }
+            let raw = owned_elem_value(m, f, reg, ty, dead_register(m, f, bi, ii, reg), item)?
             text.push("f${i}: Some($raw), ")
         }
     }
@@ -336,32 +365,6 @@ priv fn owned_elem_value(m: compiler.BirModule, f: compiler.BirFunction, reg: u3
     }
 }
 
-/// Only these two complete, plain C signatures map to fixed safe host calls.
-/// Never interpolate a foreign symbol into generated Rust or discard errno.
-priv fn process_call(m: compiler.BirModule, f: compiler.BirFunction, sig: compiler.CSignature, args: Vec<compiler.BirCallArg>, item: str) -> Option<str> fails { RustEmitError } {
-    if !(sig.kind is .Plain && sig.ret is .Void) || sig.errno || sig.variadic_from is .Some
-        || sig.callbacks.len() != 0 || sig.ctx_params.len() != 0 || sig.target_mask != 255
-        || args.len() != sig.params.len() { return .None }
-    if sig.symbol == "artery_sys_flush_stdio" && args.len() == 0 {
-        return .Some("blood_rust_host::flush_stdio()")
-    }
-    if sig.symbol == "artery_sys_exit_now" && args.len() == 1 && sig.params[0] is .Int { scalar: .I32 } {
-        let code = match args[0] {
-            .ByValue { reg, convention: .Read } => {
-                if !(m.types[f.reg_types[reg.to_u64()].to_u64()] is .Scalar { scalar: .I32 }) { return .None }
-                reg_scalar_expr(f, reg, item)
-            },
-            .ByPlace { place, convention: .Read } => {
-                if !(m.types[compiler.place_ty(f, place).to_u64()] is .Scalar { scalar: .I32 }) { return .None }
-                place_read_scalar(m, f, place, item)?
-            },
-            _ => return .None,
-        }
-        return .Some("blood_rust_host::exit_now($code)")
-    }
-    .None
-}
-
 priv fn emit_inst(m: compiler.BirModule, item: str, f: compiler.BirFunction, bi: u64, ii: u64, mut out: str, mut pending: Vec<u32>) fails { RustEmitError } {
     let inst = f.blocks[bi].insts[ii]
     match inst.op {
@@ -373,6 +376,18 @@ priv fn emit_inst(m: compiler.BirModule, item: str, f: compiler.BirFunction, bi:
         .StrConst { dst, value } => {
             let lit = rust_string_literal(value)
             write_reg_expr(f, m, dst, lit, mut out)
+        },
+        .LoadConstDef { dst, def_hash } => {
+            let ty = f.reg_types[dst.to_u64()]
+            let expr = if compiler.baked_const_literal(m, def_hash, ty) is .Some(lit) {
+                literal_text(lit, item)?
+            } else if compiler.static_const_text(m, def_hash) is .Some(text) {
+                let lit = rust_string_literal(text)
+                if reg_kind(m, f, dst) is .OwnedBox { "blood_rust_runtime::Text::from($lit)" } else { lit }
+            } else {
+                fail RustEmitError.Unsupported { item: item.clone(), message: "const definition without a baked text or scalar value" }
+            }
+            write_reg_expr(f, m, dst, expr, mut out)
         },
         .Copy { dst, src } => {
             let take = (inst.ownership is .Some(.CopyReg { src: .Consume, .. })) || dead_register(m, f, bi, ii, src)
@@ -393,6 +408,10 @@ priv fn emit_inst(m: compiler.BirModule, item: str, f: compiler.BirFunction, bi:
             let expr = cast_expr(m, src_ty, dst_ty, kind, src, item)?
             out.push("    r$dst = $expr;
 ")
+        },
+        .LendPlace { dst, place } => {
+            let expr = place_ref_for_param(m, f, place, f.reg_types[dst.to_u64()], item)?
+            write_reg_expr(f, m, dst, expr, mut out)
         },
         .LoadPlace { dst, place } => {
             let expr = load_place_expr(m, f, place, dst, inst.ownership, item)?
@@ -463,12 +482,16 @@ priv fn emit_inst(m: compiler.BirModule, item: str, f: compiler.BirFunction, bi:
                 out.push("    *(${acc.ro}) = $raw;
 ")
             } else if acc.kind is .SharedBox {
-                if !(sk is .SharedBox) { fail RustEmitError.Unsupported { item: item.clone(), message: "borrowed store operand" } }
                 let dest_ty = acc.ty
-                let expr = match m.types[dest_ty.to_u64()] {
-                    .Str | .View { .. } => reg_text_ref(m, f, src, item)?,
-                    .Slice { .. } => reg_slice_ref(m, f, src, item)?,
-                    _ => fail RustEmitError.Unsupported { item: item.clone(), message: "borrowed store destination" },
+                let expr = if sk is .OwnedBox && scalar_enum_type(m, dest_ty) && dest_ty == f.reg_types[src.to_u64()] {
+                    "r$src.as_ref().unwrap()"
+                } else if !(sk is .SharedBox) {
+                    fail RustEmitError.Unsupported { item: item.clone(), message: "borrowed store operand" }
+                } else if shared_inner(m, dest_ty, item)? == shared_inner(m, f.reg_types[src.to_u64()], item)? {
+                    // Both cells hold the same kind of shared loan. Copy only the reference.
+                    reg_raw_copy(m, f, src, false, item)?
+                } else {
+                    fail RustEmitError.Unsupported { item: item.clone(), message: "borrowed store destination" }
                 }
                 out.push("    ${acc.cell} = Some($expr);
 ")
@@ -498,7 +521,7 @@ priv fn emit_inst(m: compiler.BirModule, item: str, f: compiler.BirFunction, bi:
                 "(${base_ref}).f${field_idx}.as_ref().unwrap()"
             } else if dk is .OwnedBox {
                 if !(bk is .OwnedBox) { fail RustEmitError.Unsupported { item: item.clone(), message: "owned extract from a borrowed struct" } }
-                "{ let mut __blood_b = r$base.take().unwrap(); __blood_b.f${field_idx}.take().unwrap() }"
+                "r$base.as_mut().unwrap().f${field_idx}.take().unwrap()"
             } else {
                 fail RustEmitError.Unsupported { item: item.clone(), message: "field extract destination" }
             }
@@ -542,12 +565,20 @@ priv fn emit_inst(m: compiler.BirModule, item: str, f: compiler.BirFunction, bi:
             write_reg_expr(f, m, dst, expr, mut out)
         },
         .CCall { dst, errno, sig, args } => {
-            if errno is .None && process_call(m, f, sig, args, item)? is .Some(expr) {
-                write_reg_expr(f, m, dst, expr, mut out)
+            if sig.errno == (errno is .Some) && host_call(m, f, sig, args, item)? is .Some(expr) {
+                if errno is .Some(err) {
+                    out.push("    (r$dst, r$err) = $expr;\n")
+                } else {
+                    write_reg_expr(f, m, dst, expr, mut out)
+                }
             } else {
                 fail RustEmitError.Unsupported { item: item.clone(), message: "operation CCall (${sig.symbol})" }
             }
         },
+        // Like native code, there is no VM step counter in a Rust binary.
+        .PerfCounter { dst, counter: .Steps } => write_reg_expr(f, m, dst, "0u64", mut out),
+        .ArenaSave { dst } => write_reg_expr(f, m, dst, "arena.save()", mut out),
+        .ArenaRestore { watermark } => out.push("    arena.restore(r$watermark);\n"),
         .UnwindBegin { dst } => write_reg_expr(f, m, dst, "blood_rust_runtime::unwind_begin()", mut out),
         .UnwindEnd { prev } => out.push("    blood_rust_runtime::unwind_end(r$prev);\n"),
         .CheckBounds { place, index } => {
@@ -683,6 +714,10 @@ priv fn emit_inst(m: compiler.BirModule, item: str, f: compiler.BirFunction, bi:
                     raw.push("]")
                     write_reg_expr(f, m, dst, raw, mut out)
                 },
+                .Tuple { .. } => {
+                    let fields = field_values(m, f, elems, bi, ii, item)?
+                    write_reg_expr(f, m, dst, "Tuple$ty { $fields }", mut out)
+                },
                 _ => fail RustEmitError.Unsupported { item: item.clone(), message: "tuple value" },
             }
         },
@@ -692,10 +727,10 @@ priv fn emit_inst(m: compiler.BirModule, item: str, f: compiler.BirFunction, bi:
             write_reg_expr(f, m, dst, raw, mut out)
         },
         .StrFromUtf8Unchecked { .. } | .BufPop { .. } | .BufTruncate { .. } | .BufCopyBytes { .. }
-        | .BufGrowU8 { .. } | .LoadConstDef { .. } | .QuoteDef { .. } | .MathUnary { .. } | .BlackBox { .. }
+        | .BufGrowU8 { .. } | .QuoteDef { .. } | .MathUnary { .. } | .BlackBox { .. }
         | .LaneBinary { .. } | .LaneSplat { .. } | .LaneGet { .. } | .LaneOp { .. } | .ContractBegin { .. }
         | .ContractEnd { .. } | .TraceFail { .. } | .MonotonicNs { .. }
-        | .WallNs { .. } | .PerfCounter { .. } | .TestCheck { .. } | .TargetLinux { .. } | .SiteHere { .. } | .HostIo { .. }
+        | .WallNs { .. } | .PerfCounter { .. } | .TestCheck { .. } | .SiteHere { .. } | .HostIo { .. }
         | .ConstructRec { .. } | .TakeRec { .. } | .ReadRecTag { .. } | .LoadLe { .. } | .StoreLe { .. }
         | .StrFromChar { .. } => fail RustEmitError.Unsupported { item: item.clone(), message: "operation ${compiler.bir_op_name(inst.op)}".clone() },
         _ => fail RustEmitError.Unsupported { item: item.clone(), message: "operation ${compiler.bir_op_name(inst.op)}".clone() },

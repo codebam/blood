@@ -1,0 +1,10 @@
+// diff: expect-exit 50
+// The scanner writes quoted includes and escaped C string literals.
+priv fn check(text: str) -> bool {
+    text.len == 6 && text.byte(0) == 34 && text.byte(1) == 92 && text.byte(2) == 13
+        && text.byte(3) == 10 && text.byte(4) == 9 && text.byte(5) == 0
+}
+
+pub fn main() -> u8 {
+    if check("\"\\\r\n\t\0") { 50 } else { 0 }
+}

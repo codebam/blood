@@ -7,7 +7,7 @@ still use the native backend; nothing changes unless `--emit=rust` is passed.
 
 Emitted Rust starts with `#![forbid(unsafe_code)]`, inlines the small dependency-free
 `blood_rust_runtime` prelude (owned text/byte views and bounds/UTF-8 checked slices), and is
-standalone unless it uses the optional process boundary below. For standalone programs:
+standalone unless it uses the optional host boundary below. For standalone programs:
 
     rustc -F unsafe-code --edition 2021 OUT.rs -o program
 
@@ -15,19 +15,35 @@ Unsupported Blood is refused before any output file is written, with
 `error: rust emit: unsupported ...` (or a link/malformed/io diagnostic). There is no
 partial source file and no fallback to native execution.
 
-## Optional process boundary (Linux/glibc)
+## Optional host boundary (Linux/glibc, x86-64 or AArch64)
 
-Two plain, non-variadic C signatures have fixed safe Rust bindings:
+The emitter recognizes fixed non-variadic signatures, not arbitrary foreign symbols.
 `artery_sys_flush_stdio() -> void` calls C `fflush(stdout)` then `fflush(stderr)`,
 ignoring both results; `artery_sys_exit_now(i32) -> void` calls `_exit` without
 another flush, destructors or `atexit` handlers. Neither operation uses Rust's
-stream buffers or normal process exit. Other symbols and ABI variants, including
-errno capture, are refused. This does not grant general C linkage or Stdio support.
+stream buffers or normal process exit.
+
+For Unix-domain sockets, `artery_sys_unix_connect` borrows a checked C string
+for one call, creates a close-on-exec socket, retries interrupted connects and
+returns the descriptor or negative errno. The crate owns successful sockets;
+`artery_sys_fd_close` consumes an owned socket once and never retries close.
+Negative descriptors are ignored, and unknown nonnegative descriptors return
+`-EBADF` rather than closing an unrelated Rust file. This is not a general
+mechanism for importing raw descriptors.
+
+The Linux stdio path has dedicated bindings for write, pthread_sigmask,
+sigpending and a zero-timeout SIGPIPE wait. Only the matching standard-library
+call sites can use those bindings. The host borrows exactly the slice extent,
+marshals fixed-size signal sets, and returns errno separately when requested.
+The Blood code still decides when to retry a write, drain a signal and unmask.
+These primitives alone do not provide general Stdio or scheduler support.
 
 For programs using these bindings, generate the trusted crate from the checkout
 (never from application input), review it, then link it separately:
 
     blood run --offline tools/gen-rust-host.blood > "$WORK/host.rs"
+    rustc --edition 2021 --test "$WORK/host.rs" -o "$WORK/host-tests"
+    "$WORK/host-tests"
     rustc --edition 2021 --crate-name blood_rust_host --crate-type rlib \
         "$WORK/host.rs" -o "$WORK/libblood_rust_host.rlib"
     rustc -F unsafe-code --edition 2021 OUT.rs \
@@ -47,10 +63,17 @@ status argument. The application cannot pass a pointer or choose a C symbol.
   cleanup saves and saturating-increments the thread-local low 32-bit interrupt
   depth, then restores it while retaining the current pending and shield bits.
   This does not implement a scheduler or asynchronous interrupt delivery.
+- **Target and constants:** the shared compiler target pass folds OS queries and
+  prunes dead branches before Rust call discovery. Baked scalar and text constants
+  lower as literals.
+- **Arena C strings:** arena marks own thread-local frames of NUL-terminated
+  strings. Copyable handles are unique keys, never addresses. A scoped borrow
+  cannot outlive its frame. Restoring a mark or unwinding drops the allocations.
+  This does not support arbitrary arena pointers or pointer arithmetic.
 - **Scalars:** `u8`, `u16`, `u32`, `u64`, `i8`, `i16`, `i32`, `i64`, `bool`;
   checked and wrapping integer arithmetic, bitwise operators, checked/wrapping shifts,
   comparisons, boolean operators, and integer casts.
-- **Owned aggregates:** value `struct`s and `enum`s (default representation, non-linear,
+- **Owned aggregates:** tuples and value `struct`s and `enum`s (default representation, non-linear,
   no interior mutability, non-recursive, no enum groups) with positional, named and unit
   payloads; construction, field reads/writes, consuming matches, explicit clone and move.
   `Option<T>` uses the same enum lowering.
@@ -73,11 +96,11 @@ status argument. The application cannot pass a pointer or choose a C symbol.
 ## Limitations
 
 - **No floats:** `f16`/`f32`/`f64` types, literals, arithmetic and casts are refused.
-- **Unsupported language features:** closures, tuple values/types, function values,
-  SIMD/lane operations, arenas, runtime cells, threads/tasks, general FFI, `@budget`/contracts,
+- **Unsupported language features:** closures, function values,
+  SIMD/lane operations, general arena allocation, runtime cells, threads/tasks, general FFI, `@budget`/contracts,
   and host I/O or `std.sys` services (including `Stdio`) are outside the MVP. A rejected
   foreign call (`CCall`) reports the C symbol and the calling Blood item. The
-  `unsupported` fixture group keeps closures, floats, `Map` lookups and tuples as required
+  `unsupported` fixture group keeps closures, floats, `Map` lookups and a tuple program requiring Stdio as required
   rejections; any BIR operation or type outside the implemented list fails emission with
   an explicit unsupported diagnostic.
 - **Entry command shape:** `main` must take no parameters and return `u8` or `()`. An

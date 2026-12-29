@@ -1,0 +1,16 @@
+// diff: expect-exit 48
+// A named borrow of a non-Copy record must not take the element from its slice.
+priv struct Entry { name: str }
+
+priv fn matches(entries: [Entry]) -> bool {
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        if entry.name == "green" { return true }
+    }
+    false
+}
+
+pub fn main() -> u8 {
+    let rows: Vec<Entry> = [Entry { name: "green" }]
+    if matches(rows) && rows[0].name == "green" { 48 } else { 0 }
+}

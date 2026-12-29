@@ -1,0 +1,14 @@
+// diff: expect-exit 54
+// A cloned option owns its payload even when the input is borrowed.
+priv fn choose(input: Option<str>) -> (str, bool) {
+    match input.clone() {
+        .Some(path) => (path, true)
+        .None => ("empty".clone(), false)
+    }
+}
+
+pub fn main() -> u8 {
+    let arg = Option<str>.Some("socket".clone())
+    let (path, flag) = choose(arg)
+    if flag && path == "socket" && arg.is_some() { 54 } else { 0 }
+}

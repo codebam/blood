@@ -49,7 +49,8 @@ priv fn basic_type(m: compiler.BirModule, ty: u32, item: str) -> str fails { Rus
             "Vec<${basic_type(m, elem, item)?}>"
         },
         .Array { elem, len } => "[${basic_type(m, elem, item)?}; ${len}]",
-        .Tuple { .. } | .Slice { .. } | .View { .. } | .Mut { .. } | .Fn { .. } | .Closure { .. } | .Simd { .. } | .RuntimeCell { .. } =>
+        .Tuple { .. } => "Tuple$ty",
+        .Slice { .. } | .View { .. } | .Mut { .. } | .Fn { .. } | .Closure { .. } | .Simd { .. } | .RuntimeCell { .. } =>
             fail RustEmitError.Unsupported { item: item.clone(), message: "type ${type_description(m, ty)}" },
     }
 }
@@ -279,7 +280,7 @@ priv fn access_field(m: compiler.BirModule, acc: PlaceAccess, field_idx: u64, fi
     if writable && (acc.kind is .SharedBox || acc.kind is .SharedDirect) {
         fail RustEmitError.Unsupported { item: item.clone(), message: "mutation through a shared borrow" }
     }
-    match m.types[acc.ty.to_u64()] { .Struct { .. } => (), _ => fail RustEmitError.Unsupported { item: item.clone(), message: "field projection on a non-struct place" } }
+    match m.types[acc.ty.to_u64()] { .Struct | .Tuple => (), _ => fail RustEmitError.Unsupported { item: item.clone(), message: "field projection on a non-record place" } }
     let base = acc.ro
     let field_cell = "(${base}).f${field_idx}"
     if scalar_like(m, field_ty) {
@@ -287,7 +288,7 @@ priv fn access_field(m: compiler.BirModule, acc: PlaceAccess, field_idx: u64, fi
         return PlaceAccess { ty: field_ty, kind: CellKind.Scalar, cell: field_cell.clone(), ro, raw: field_cell, indexed_owned: false }
     }
     match m.types[field_ty.to_u64()] {
-        .Struct { .. } | .Enum { .. } | .Str | .Buf { .. } | .Array { .. } => {
+        .Struct { .. } | .Tuple { .. } | .Enum { .. } | .Str | .Buf { .. } | .Array { .. } => {
             let ro = if writable {
                 "(${field_cell}).as_mut().unwrap()"
             } else {
@@ -295,7 +296,7 @@ priv fn access_field(m: compiler.BirModule, acc: PlaceAccess, field_idx: u64, fi
             }
             PlaceAccess { ty: field_ty, kind: CellKind.OwnedBox, cell: field_cell, ro, raw: "", indexed_owned: false }
         },
-        _ => fail RustEmitError.Unsupported { item: item.clone(), message: "reference or tuple field" },
+        _ => fail RustEmitError.Unsupported { item: item.clone(), message: "reference field" },
     }
 }
 
@@ -328,7 +329,9 @@ priv fn access_index(m: compiler.BirModule, f: compiler.BirFunction, acc: PlaceA
 }
 
 priv fn access_variant(m: compiler.BirModule, acc: PlaceAccess, variant_idx: u32, field_idx: u64, field_ty: u32, writable: bool, item: str) -> PlaceAccess fails { RustEmitError } {
-    if writable { fail RustEmitError.Unsupported { item: item.clone(), message: "mutable enum place projection" } }
+    if writable && (acc.kind is .SharedBox || acc.kind is .SharedDirect) {
+        fail RustEmitError.Unsupported { item: item.clone(), message: "mutation through a shared borrow" }
+    }
     if acc.kind is .Scalar { fail RustEmitError.Unsupported { item: item.clone(), message: "variant projection on a scalar" } }
     let .Enum { def } = m.types[acc.ty.to_u64()] else {
         fail RustEmitError.Unsupported { item: item.clone(), message: "variant projection on a non-enum place" }
@@ -339,9 +342,17 @@ priv fn access_variant(m: compiler.BirModule, acc: PlaceAccess, variant_idx: u32
         return PlaceAccess { ty: field_ty, kind: CellKind.Scalar, cell: raw.clone(), ro: view, raw, indexed_owned: false }
     }
     match m.types[field_ty.to_u64()] {
-        .Struct { .. } | .Enum { .. } | .Str | .Buf { .. } | .Array { .. } => {
-            let ro = "(${view}).as_ref().unwrap()"
-            PlaceAccess { ty: field_ty, kind: CellKind.SharedBox, cell: view, ro, raw: "", indexed_owned: false }
+        .Struct { .. } | .Tuple { .. } | .Enum { .. } | .Str | .Buf { .. } | .Array { .. } => {
+            // Match on the borrowed enum, not its value. A consuming access
+            // takes just this payload's Option, leaving the other fields live.
+            if writable {
+                let cell = "(*(${view}))"
+                let ro = "(${view}).as_mut().unwrap()"
+                PlaceAccess { ty: field_ty, kind: CellKind.OwnedBox, cell, ro, raw: "", indexed_owned: false }
+            } else {
+                let ro = "(${view}).as_ref().unwrap()"
+                PlaceAccess { ty: field_ty, kind: CellKind.SharedBox, cell: view, ro, raw: "", indexed_owned: false }
+            }
         },
         _ => fail RustEmitError.Unsupported { item: item.clone(), message: "reference enum field" },
     }
@@ -442,19 +453,11 @@ priv fn rust_string_literal(s: str) -> str {
     let i = 0u64
     while i < s.len {
         let b = s.byte(i)
-        if b == 34u8 || b == 92u8 || b == 10u8 || b == 13u8 || b == 9u8 || b == 0u8 || b < 32u8 || b == 127u8 {
+        if b == 34u8 || b == 92u8 || b < 32u8 || b == 127u8 {
             if i > start { out.push(s[start..i]) }
-            if b == 34u8 { out.push("\"") }
-            else if b == 92u8 { out.push("\\") }
-            else if b == 10u8 { out.push("\n") }
-            else if b == 13u8 { out.push("\r") }
-            else if b == 9u8 { out.push("\t") }
-            else if b == 0u8 { out.push("\0") }
-            else {
-                let x = "\\x"
-                std.text.push_hex_u64(mut x, b.to_u64(), 2)
-                out.push(x)
-            }
+            // Escape the source byte, not the Blood spelling of the byte.
+            out.push("\\x")
+            std.text.push_hex_u64(mut out, b.to_u64(), 2)
             start = i + 1u64
         }
         i = i + 1u64
@@ -483,8 +486,8 @@ priv fn scalar_enum_type(m: compiler.BirModule, ty: u32) -> bool {
 priv fn field_storage_type(m: compiler.BirModule, ty: u32, item: str) -> str fails { RustEmitError } {
     if scalar_like(m, ty) { return basic_type(m, ty, item)? }
     match m.types[ty.to_u64()] {
-        .Struct { .. } | .Enum { .. } | .Str | .Buf { .. } | .Array { .. } => "Option<${basic_type(m, ty, item)?}>",
-        _ => fail RustEmitError.Unsupported { item: item.clone(), message: "reference or tuple field" },
+        .Struct { .. } | .Tuple { .. } | .Enum { .. } | .Str | .Buf { .. } | .Array { .. } => "Option<${basic_type(m, ty, item)?}>",
+        _ => fail RustEmitError.Unsupported { item: item.clone(), message: "reference field" },
     }
 }
 
@@ -503,11 +506,18 @@ priv fn emit_nominals(m: compiler.BirModule, mut types: Vec<u32>, mut out: str) 
         let ty = types[i]
         i += 1
         match m.types[ty.to_u64()] {
+            .Tuple { items } => {
+                // Tuples have the same per-field move and drop rules as structs.
+                let fields = [compiler.BirField { name: "", ty: t } for t in items]
+                out.push("#[derive(Clone)]\nstruct Tuple$ty { ")
+                emit_fields(m, fields, "tuple#$ty", mut types, mut out)?
+                out.push("}\n")
+            },
             .Struct { def } => {
                 let item = "struct#$def"
                 let row = compiler.struct_at(m, def) ?? fail RustEmitError.Malformed { item: item.clone(), at: def.to_u64() }
                 let s = m.structs[row.to_u64()]
-                if !(s.repr is .Default) || s.linear || s.interior_mut {
+                if (!(s.repr is .Default) && !signal_set_shape(m, s) && !timespec_shape(m, s)) || s.linear || s.interior_mut {
                     fail RustEmitError.Unsupported { item: item.clone(), message: "non-value struct" }
                 }
                 out.push("#[derive(Clone)]
