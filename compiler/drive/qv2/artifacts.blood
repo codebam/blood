@@ -1199,7 +1199,7 @@ priv fn qv2_binary_archived(
 }
 
 /// IR has its own report in both terminal and JSON formats.
-enum Artifacts { Built { text: str }, Ir(blood.emit.EmitIrReport) }
+enum Artifacts { Built { text: str }, Ir(blood.emit.EmitIrReport), Rust(blood.rust.RustEmitReport) }
 
 /// Where [[qv2_artifacts]] stages emitted objects: `$db/k2-objects` for writable incremental
 /// builds, or disposable scratch (bypassing object receipts) for `--frozen` and cold-oracle runs.
@@ -1745,11 +1745,11 @@ fn qv2_artifacts(
             }
         }
         if prefetched.len() == 0 { prefetched = Map.new() }
-        let .Build { out, dev, emit_ir, emit_header, rt_prefix, trap, .. } = env.cmd else { fail HostRefusal { text: "expected a build request" } }
+        let .Build { out, dev, emit_ir, emit_rust, emit_header, rt_prefix, trap, .. } = env.cmd else { fail HostRefusal { text: "expected a build request" } }
         product.warnings = []
         if native_simulation_warning(link, env.request) is .Some(warning) { product.warnings.push(warning) }
-        // Bankless IR export writes every shard and its bootstrap files without compiling objects.
-        if emit_ir {
+        // Bankless source exports write a file without compiling objects.
+        if emit_ir || emit_rust {
             prefetched = Map.new()
             blood.drive_core.advance_span(mut prof, mut phase, .Close)
             let prog = try { cs.closed_with_link(root.product, link)? } catch {
@@ -1757,16 +1757,26 @@ fn qv2_artifacts(
             }
             trace_evidence_fanout(mut prof, root.name, link.units.view_of(), prog)
             let library_prog = qv2_target_program(prog, env.shape.kind)
-            if release_dbg_warning(link, library_prog, .EmitIr) is .Some(warning) { product.warnings.push(warning) }
+            if emit_ir {
+                if release_dbg_warning(link, library_prog, .EmitIr) is .Some(warning) { product.warnings.push(warning) }
+            }
             blood.drive_core.advance_span(mut prof, mut phase, .ReleaseForEmit)
             release_session_for_emit(mut cs, mut link)
             blood.drive_core.advance_span(mut prof, mut phase, .Emit)
-            let report = try {
-                blood.emit.emit_ir_export(mut disk, library_prog, env.identity.emitter, root.name, triple, out, root.native, trap)?
-            } catch {
-                ef => fail HostRefusal { text: blood.diag.render_fault(blood.emit.emit_fault_to_fault(ef, root.name), .Compact) }
+            if emit_ir {
+                let report = try {
+                    blood.emit.emit_ir_export(mut disk, library_prog, env.identity.emitter, root.name, triple, out, root.native, trap)?
+                } catch {
+                    ef => fail HostRefusal { text: blood.diag.render_fault(blood.emit.emit_fault_to_fault(ef, root.name), .Compact) }
+                }
+                return .Ir(report)
             }
-            return .Ir(report)
+            let report = try {
+                blood.rust.emit_rust_export(mut disk, library_prog, out.clone())?
+            } catch {
+                ef => fail HostRefusal { text: blood.rust.fault_message(ef) }
+            }
+            return .Rust(report)
         }
         // Populate `emit_sources` once for both the build receipt and emission. On eligible
         // `.Traps` LLVM builds, `execute.blood` already resolved `prefetched_sources` from

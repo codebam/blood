@@ -1,0 +1,169 @@
+/// Unit tests for the opt-in Rust backend: solved scalar BIR renders to standalone Rust.
+namespace blood.rust;
+
+priv fn sample_pkgs() -> (blood.PkgMeta, blood.PkgMeta, Map<blood.PackageId, str>, blood.drive_core.PkgProgram) {
+    let lib = blood.PkgMeta {
+        id: blood.PackageId.of_root("std"), trust: .Std, allow_ffi: true, is_root: false, is_external: false,
+        caps: blood.Cap.Ffi.bit() | blood.Cap.Unsafe.bit(), test_caps: blood.Cap.Ffi.bit() | blood.Cap.Unsafe.bit(),
+        root: "std", entry: "",
+    }
+    let app = blood.PkgMeta {
+        id: blood.PackageId.of_root("src"), trust: .User, allow_ffi: true, is_root: true, is_external: false,
+        caps: blood.Cap.Ffi.bit(), test_caps: blood.Cap.Ffi.bit(),
+        root: "src", entry: "",
+    }
+    let names = Map.new<blood.PackageId, str>()
+    names.insert(lib.id, "std")
+    names.insert(app.id, "app")
+    let program = blood.drive_core.PkgProgram { root: .None, files: [], pkgs: [lib.clone(), app.clone()], names: names.clone() }
+    (lib, app, names, program)
+}
+
+priv fn sample_ingest(files: Vec<(str, str)>) -> (blood.store_v2.Session, Vec<blood.drive.V2Decl>, blood.PkgMeta, blood.PkgMeta, blood.drive_core.PkgProgram) needs { std.sys.Fs, std.sys.Process } fails { compiler.BodyGap } {
+    let (lib, app, pkg_names, program) = sample_pkgs()
+    let cuts = blood.store_v2.Cuts {}
+    try {
+        std.sys.Fs.make_dir_all("/cache")?
+        blood.store_v2.initialize("/store", blood.query.IMAGE_WRITER, blood.query.IMAGE_BRANCH, mut cuts)?
+    } catch { _ => fail compiler.BodyGap { reason: "sample_ingest: init failed" } }
+    let owner = try { blood.store_v2.recover_tip("/store")? } catch { _ => fail compiler.BodyGap { reason: "sample_ingest: recover failed" } }
+    let ops: Vec<blood.ingest.DeltaOp> = []
+    for (p, t) in files {
+        ops.push(.Upsert { unit: blood.ingest.SourceUnit { path: p.clone(), batch: if p.starts_with("std/") { "std" } else { "app" }, text: t.clone() } })
+    }
+    let decls: Vec<blood.drive.V2Decl> = []
+    let sites = blood.drive.ImportSites {}
+    let edits = try {
+        blood.drive.import_query_edits(mut owner, blood.drive.QueryStd {}, blood.ingest.IngestDelta { pkgs: [lib.clone(), app.clone()], ops }, .WhenClean, [], 1, pkg_names, mut decls, mut sites)?
+    } catch { _ => fail compiler.BodyGap { reason: "sample_ingest: import failed" } }
+    let _ = try { blood.query.ingest_k2(mut owner, move edits)? } catch { _ => fail compiler.BodyGap { reason: "sample_ingest: ingest failed" } }
+    (owner, decls, lib, app, program)
+}
+
+priv fn close_sample(files: Vec<(str, str)>, entry: str, target: str) -> blood.query.ClosedBundle needs { std.os.Libc } fails { compiler.BodyGap } {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let (owner, decls, lib, app, _program) = sample_ingest(files)?
+            let catalog = try { owner.admit_catalog()? } catch { _ => fail compiler.BodyGap { reason: "close_sample: catalog failed" } }
+            let entry_id: Option<blood_core.DefId> = .None
+            for item in catalog {
+                let full = blood.ingest.vis_label(blood.declared_join(item.name.ns, item.name.label))
+                if full == entry { entry_id = .Some(item.id) }
+            }
+            let id = entry_id ?? fail compiler.BodyGap { reason: "close_sample: entry not found $entry" }
+            let prod = blood.query.member_product(id, .Link)
+            let q = blood.drive.evidence_request()
+            q.scope = .Roots([prod])
+            q.index = .Selection
+            q.workers = 1
+            q.mode = .Cold
+            q.copy_answers = true
+            let rt = blood.drive.qv2_runtime(mut owner, decls, blood.query.CloseTarget { triple: target.clone() })
+            q.parameters.insert(blood.query.close_target_key(), blood_core.packed(rt))
+            q.parameters.insert(blood.query.pkg_meta_key("std"), blood_core.packed(lib))
+            q.parameters.insert(blood.query.pkg_meta_key("app"), blood_core.packed(app))
+            let cs = try { blood.query.QuerySession.check(move owner, q)? } catch { _ => fail compiler.BodyGap { reason: "close_sample: check failed" } }
+            defer cs.close()
+            if !cs.is_clean() { fail compiler.BodyGap { reason: "close_sample: unclean check (${cs.result.issues.len()} issues)" } }
+            try { cs.closed(prod)? } catch { _ => fail compiler.BodyGap { reason: "close_sample: close failed" } }
+        }
+    }
+}
+
+test "rust emit: scalar arithmetic lowers to standalone checked Rust" {
+    provide { std.os.Libc } {
+        let src = "namespace rp;
+fn main() -> u8 {
+    let x: u8 = 5u8
+    let y: u8 = 7u8
+    (x * y) - 20u8
+}
+"
+        let target = blood.drive_core.host_target_triple()
+        let prog = close_sample([("src/main.blood", src)], "rp.main", target)?
+        let text = emit_rust_source(prog)?
+        assert text.contains("#![forbid(unsafe_code)]")
+        assert text.contains("fn __blood_entry() -> u8 {")
+        assert text.contains("wrapping_mul")
+        assert text.contains("wrapping_sub")
+        assert text.contains("std::process::exit(i32::from(code));")
+    }
+}
+
+test "rust emit: integer and bool literals mask and spell exactly" {
+    assert literal_text(compiler.BirLiteral.Unit, "t")? == "()"
+    assert literal_text(compiler.BirLiteral.Bool { value: true }, "t")? == "true"
+    assert literal_text(compiler.BirLiteral.Bool { value: false }, "t")? == "false"
+    assert literal_text(compiler.BirLiteral.Scalar { scalar: compiler.BirScalar.U8, bits: 255u64 }, "t")? == "255u8"
+    assert literal_text(compiler.BirLiteral.Scalar { scalar: compiler.BirScalar.I8, bits: 255u64 }, "t")? == "(255u64 as i8)"
+    assert literal_text(compiler.BirLiteral.Scalar { scalar: compiler.BirScalar.I64, bits: 0xFFFF_FFFF_FFFF_FFFFu64 }, "t")? == "(18446744073709551615u64 as i64)"
+    let rejected = try {
+        let _ = literal_text(compiler.BirLiteral.Scalar { scalar: compiler.BirScalar.F32, bits: 0u64 }, "t")?
+        false
+    } catch {
+        RustEmitError.Unsupported { message, .. } => message.contains("float")
+        _ => ?
+    }
+    assert rejected
+}
+
+test "rust emit: solved bool constants and comparison reach generated Rust" {
+    provide { std.os.Libc } {
+        let src = "namespace rp;
+fn main() -> u8 {
+    let t: bool = true
+    let f: bool = false
+    let same: bool = t == f
+    let x: u8 = 9u8
+    x
+}
+"
+        let target = blood.drive_core.host_target_triple()
+        let prog = close_sample([("src/main.blood", src)], "rp.main", target)?
+        let text = emit_rust_source(prog)?
+        assert text.contains(": bool = true;")
+        assert text.contains(": bool = false;")
+        assert text.contains(" == ")
+    }
+}
+
+test "rust emit: unsupported control flow refuses without writing output" {
+    provide { std.os.Libc } {
+        let src = "namespace rp;
+fn main() -> u8 {
+    let x: u8 = 3u8
+    if x < 5u8 { 1u8 } else { 0u8 }
+}
+"
+        let target = blood.drive_core.host_target_triple()
+        let prog = close_sample([("src/main.blood", src)], "rp.main", target)?
+        let mem = blood.drive_core.mem_files()
+        let rejected = try {
+            let _ = emit_rust_export(mut mem, prog, "/out.rs")?
+            false
+        } catch {
+            RustEmitError.Unsupported { message, .. } => message.contains("control flow") || message.contains("Branch")
+            _ => ?
+        }
+        assert rejected
+        assert !mem.mem_contains("/out.rs")
+    }
+}
+
+test "rust emit: successful export writes the complete source to disk" {
+    provide { std.os.Libc } {
+        let src = "namespace rp;
+fn main() -> u8 {
+    42u8
+}
+"
+        let target = blood.drive_core.host_target_triple()
+        let prog = close_sample([("src/main.blood", src)], "rp.main", target)?
+        let mem = blood.drive_core.mem_files()
+        let report = emit_rust_export(mut mem, prog, "/out.rs")?
+        assert report.out_path == "/out.rs"
+        assert report.bytes > 0u64
+        let written = blood.drive_core.disk_read(mut mem, "/out.rs")?
+        assert written.len() == report.bytes
+    }
+}

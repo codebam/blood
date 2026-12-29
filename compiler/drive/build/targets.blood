@@ -345,18 +345,19 @@ priv fn qv2_library_exports_in(
 
 /// Everything a K2 `build` needs resolved before its query is asked.
 pub fn qv2_build_shape(mut owner: blood.store_v2.Session, decls: Vec<V2Decl>, program: blood.drive_core.PkgProgram, cmd: Command) -> V2BuildShape needs { std.sys.Fs } fails { HostRefusal } {
-    let .Build { entry, kind, state_type, emit_ir, .. } = cmd else { return V2BuildShape {} }
+    let .Build { entry, kind, state_type, emit_ir, emit_rust, .. } = cmd else { return V2BuildShape {} }
     let shape = V2BuildShape { kind }
+    let source_export = emit_ir || emit_rust
     if blood.drive_core.link_is_library(kind) {
-        let scope = qv2_library_exports(mut owner, decls, program, entry, emit_ir, qv2_target_triple(cmd))?
+        let scope = qv2_library_exports(mut owner, decls, program, entry, source_export, qv2_target_triple(cmd))?
         shape.canonical_name = move scope.canonical_name
         shape.exports = move scope.exports
         shape.anchor_path = move scope.anchor_path
         shape.consts = move scope.consts
-    } else if emit_ir {
+    } else if source_export {
         shape.kind = .Executable
     }
-    if !emit_ir && state_type is .Some(name) {
+    if !source_export && state_type is .Some(name) {
         let i = qv2_exact(decls, name) ?? fail HostRefusal { text: "state type does not exist: $name" }
         shape.state = .Some(qv2_id(mut owner, decls[i].name)?)
     }
@@ -498,6 +499,19 @@ pub fn qv2_export_symbols(mut cs: blood.query.QuerySession, exports: Vec<blood_c
         if c_name != "" { let _ = seen.insert(c_name) }
     }
     blood.sorted<str>(seen.items_view())
+}
+
+@derive(std.Json)
+struct V2EmitRust { route: str, ok: bool, out_path: str, bytes: u64 }
+
+/// A K2 `--emit=rust` answer: the default driver's text, and under `--json` the same route
+/// field every other V2 answer carries.
+pub fn qv2_emit_rust(report: blood.rust.RustEmitReport, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+    match fmt {
+        .Tty | .Compact => blood.diag.Rendered { text: "emit-rust: ${report.bytes} bytes -> ${report.out_path}
+", code: 0u8 }
+        .Json => blood.diag.Rendered.json(V2EmitRust { route: "query-v2", ok: true, out_path: report.out_path.clone(), bytes: report.bytes }, 0u8)
+    }
 }
 
 @derive(std.Json)

@@ -1,0 +1,473 @@
+/// Opt-in Rust backend: emit one standalone Rust source file from solved Blood BIR.
+namespace blood.rust;
+
+/// A refusal from `--emit=rust`; no output file is written when emission fails.
+pub enum RustEmitError {
+    Unsupported { item: str, message: str },
+    Link { item: str, message: str },
+    Malformed { item: str, at: u64 },
+    Io { path: str, code: i32 },
+}
+
+/// One `--emit=rust` result: the written path and its byte length.
+pub struct RustEmitReport { pub out_path: str, pub bytes: u64 }
+
+/// Render a refusal for the driver's one-line error.
+pub fn fault_message(err: RustEmitError) -> str {
+    match err {
+        .Unsupported { item, message } => "rust emit: unsupported ${message} in ${item}",
+        .Link { item, message } => "rust emit: cannot link ${item}: ${message}",
+        .Malformed { item, at } => "rust emit: malformed ${item} at byte ${at}",
+        .Io { path, code } => "rust emit: cannot write ${path} (os error ${code})",
+    }
+}
+
+priv fn scalar_type_name(scalar: compiler.BirScalar) -> Option<str> {
+    match scalar {
+        compiler.BirScalar.U8 => .Some("u8"),
+        compiler.BirScalar.U16 => .Some("u16"),
+        compiler.BirScalar.U32 => .Some("u32"),
+        compiler.BirScalar.U64 => .Some("u64"),
+        compiler.BirScalar.I8 => .Some("i8"),
+        compiler.BirScalar.I16 => .Some("i16"),
+        compiler.BirScalar.I32 => .Some("i32"),
+        compiler.BirScalar.I64 => .Some("i64"),
+        compiler.BirScalar.F32 | compiler.BirScalar.F64 | compiler.BirScalar.F16 => Option<str>.None,
+    }
+}
+
+priv fn type_name(m: compiler.BirModule, ty: u32) -> Option<str> {
+    if ty.to_u64() >= m.types.len() { return Option<str>.None }
+    match m.types[ty.to_u64()] {
+        .Unit => .Some("()"),
+        .Bool => .Some("bool"),
+        .Scalar { scalar } => scalar_type_name(scalar),
+        .Struct { .. } | .Enum { .. } | .Tuple { .. } | .Array { .. } | .Slice { .. }
+        | .Str | .Buf { .. } | .Fn { .. } | .Closure { .. } | .Simd { .. } | .View { .. }
+        | .Mut { .. } | .RuntimeCell { .. } => Option<str>.None,
+    }
+}
+
+priv fn type_description(m: compiler.BirModule, ty: u32) -> str {
+    if ty.to_u64() >= m.types.len() { return "type#$ty" }
+    match m.types[ty.to_u64()] {
+        .Unit => "()",
+        .Bool => "bool",
+        .Scalar { scalar } => compiler.scalar_spelling(scalar),
+        .Struct { .. } => "struct",
+        .Enum { .. } => "enum",
+        .Tuple { .. } => "tuple",
+        .Array { .. } => "array",
+        .Slice { .. } => "slice",
+        .Str => "str",
+        .Buf { .. } => "buf",
+        .Fn { .. } => "fn",
+        .Closure { .. } => "closure",
+        .Simd { .. } => "simd",
+        .View { .. } => "view",
+        .Mut { .. } => "mut",
+        .RuntimeCell { .. } => "runtime cell",
+    }
+}
+
+priv fn is_int_type(m: compiler.BirModule, ty: u32) -> bool {
+    if ty.to_u64() >= m.types.len() { return false }
+    match m.types[ty.to_u64()] {
+        .Scalar { scalar } => !compiler.is_float(scalar),
+        _ => false,
+    }
+}
+
+priv fn is_signed_int_type(m: compiler.BirModule, ty: u32) -> bool {
+    if ty.to_u64() >= m.types.len() { return false }
+    match m.types[ty.to_u64()] {
+        .Scalar { scalar } => compiler.is_signed_int(scalar),
+        _ => false,
+    }
+}
+
+priv fn is_bool_type(m: compiler.BirModule, ty: u32) -> bool {
+    if ty.to_u64() >= m.types.len() { return false }
+    m.types[ty.to_u64()] is .Bool
+}
+
+priv fn zero_value(ty: str) -> str {
+    if ty == "()" { return "()" }
+    if ty == "bool" { return "false" }
+    "0$ty"
+}
+
+priv fn scalar_literal(scalar: compiler.BirScalar, bits: u64, item: str) -> str fails { RustEmitError } {
+    if compiler.is_float(scalar) {
+        fail RustEmitError.Unsupported { item: item.clone(), message: "float constant ${compiler.scalar_spelling(scalar)}".clone() }
+    }
+    let width = compiler.bit_width(scalar)
+    let mask: u64 = if width >= 64u64 { std.u64.MAX } else { (1u64 << width) - 1u64 }
+    let raw = bits & mask
+    let spelling = compiler.scalar_spelling(scalar)
+    if compiler.is_signed_int(scalar) {
+        "(${raw}u64 as $spelling)"
+    } else {
+        "${raw}$spelling"
+    }
+}
+
+priv fn literal_text(value: compiler.BirLiteral, item: str) -> str fails { RustEmitError } {
+    match value {
+        .Unit => "()",
+        .Bool { value: truth } => if truth { "true" } else { "false" },
+        .Scalar { scalar, bits } => scalar_literal(scalar, bits, item)?,
+    }
+}
+
+priv fn unary_name(op: compiler.BirUnaryOp) -> str {
+    match op {
+        .IntNegChecked => "IntNegChecked", .IntNegWrap => "IntNegWrap", .FloatNeg => "FloatNeg",
+        .BoolNot => "BoolNot", .BitNot => "BitNot", .TrailingZeros => "TrailingZeros",
+        .LeadingZeros => "LeadingZeros", .PopCount => "PopCount", .SwapBytes => "SwapBytes",
+        .IntNegNoWrap => "IntNegNoWrap",
+    }
+}
+
+priv fn binary_name(op: compiler.BirBinOp) -> str {
+    match op {
+        .IntAddChecked => "IntAddChecked", .IntSubChecked => "IntSubChecked", .IntMulChecked => "IntMulChecked",
+        .IntDivChecked => "IntDivChecked", .IntRemChecked => "IntRemChecked", .IntAddWrap => "IntAddWrap",
+        .IntSubWrap => "IntSubWrap", .IntMulWrap => "IntMulWrap", .IntMulHigh => "IntMulHigh",
+        .BitAnd => "BitAnd", .BitOr => "BitOr", .BitXor => "BitXor", .ShlChecked => "ShlChecked",
+        .ShrChecked => "ShrChecked", .RotateRight => "RotateRight", .RotateLeft => "RotateLeft",
+        .FloatAdd => "FloatAdd", .FloatSub => "FloatSub", .FloatMul => "FloatMul", .FloatDiv => "FloatDiv",
+        .FloatRem => "FloatRem", .Eq => "Eq", .Ne => "Ne", .Lt => "Lt", .Le => "Le", .Gt => "Gt", .Ge => "Ge",
+        .IntAddNoWrap => "IntAddNoWrap", .IntSubNoWrap => "IntSubNoWrap", .IntMulNoWrap => "IntMulNoWrap",
+        .IntDivNonZero => "IntDivNonZero", .IntRemNonZero => "IntRemNonZero", .ShlInRange => "ShlInRange",
+        .ShrInRange => "ShrInRange", .ShlWrap => "ShlWrap", .ShrWrap => "ShrWrap", .Clmul => "Clmul",
+        .CompressBits => "CompressBits", .ExpandBits => "ExpandBits", .Crc32cRawU64 => "Crc32cRawU64",
+    }
+}
+
+priv fn cast_name(kind: compiler.BirCastKind) -> str {
+    match kind {
+        .IntExtendSigned => "IntExtendSigned", .IntExtendUnsigned => "IntExtendUnsigned",
+        .IntTrunc => "IntTrunc", .IntToFloatSigned => "IntToFloatSigned",
+        .IntToFloatUnsigned => "IntToFloatUnsigned", .FloatToIntSatSigned => "FloatToIntSatSigned",
+        .FloatToIntSatUnsigned => "FloatToIntSatUnsigned", .FloatExtend => "FloatExtend",
+        .FloatTrunc => "FloatTrunc", .Bitcast => "Bitcast",
+    }
+}
+
+priv fn unary_expr(m: compiler.BirModule, ty: u32, op: compiler.BirUnaryOp, src: u32, item: str) -> str fails { RustEmitError } {
+    let r = "r$src"
+    let op_name = unary_name(op)
+    match op {
+        .BoolNot => if is_bool_type(m, ty) { "!${r}" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "unary operation ${op_name} on ${type_description(m, ty)}".clone() } },
+        .BitNot => if is_int_type(m, ty) { "!${r}" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "unary operation ${op_name} on ${type_description(m, ty)}".clone() } },
+        .IntNegChecked => if is_signed_int_type(m, ty) { "${r}.checked_neg().expect(\"integer_overflow\")" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "unary operation ${op_name} on ${type_description(m, ty)}".clone() } },
+        .IntNegWrap | .IntNegNoWrap => if is_signed_int_type(m, ty) {
+            "${r}.wrapping_neg()"
+        } else if is_int_type(m, ty) {
+            "0${type_description(m, ty)}.wrapping_sub(${r})"
+        } else {
+            fail RustEmitError.Unsupported { item: item.clone(), message: "unary operation ${op_name} on ${type_description(m, ty)}".clone() }
+        },
+        .FloatNeg | .TrailingZeros | .LeadingZeros | .PopCount | .SwapBytes => fail RustEmitError.Unsupported { item: item.clone(), message: "unary operation ${op_name} on ${type_description(m, ty)}".clone() },
+    }
+}
+
+priv fn require_int_type(m: compiler.BirModule, ty: u32, op_name: str, item: str) fails { RustEmitError } {
+    if !is_int_type(m, ty) {
+        fail RustEmitError.Unsupported { item: item.clone(), message: "binary operation ${op_name} on ${type_description(m, ty)}".clone() }
+    }
+}
+
+priv fn binary_expr(m: compiler.BirModule, ty: u32, op: compiler.BirBinOp, lhs: u32, rhs: u32, item: str) -> str fails { RustEmitError } {
+    let l = "r$lhs"
+    let r = "r$rhs"
+    let op_name = binary_name(op)
+    match op {
+        .Eq => if is_bool_type(m, ty) || is_int_type(m, ty) { "${l} == ${r}" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "binary operation ${op_name} on ${type_description(m, ty)}".clone() } },
+        .Ne => if is_bool_type(m, ty) || is_int_type(m, ty) { "${l} != ${r}" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "binary operation ${op_name} on ${type_description(m, ty)}".clone() } },
+        .Lt => if is_int_type(m, ty) { "${l} < ${r}" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "binary operation ${op_name} on ${type_description(m, ty)}".clone() } },
+        .Le => if is_int_type(m, ty) { "${l} <= ${r}" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "binary operation ${op_name} on ${type_description(m, ty)}".clone() } },
+        .Gt => if is_int_type(m, ty) { "${l} > ${r}" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "binary operation ${op_name} on ${type_description(m, ty)}".clone() } },
+        .Ge => if is_int_type(m, ty) { "${l} >= ${r}" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "binary operation ${op_name} on ${type_description(m, ty)}".clone() } },
+        .BitAnd => if is_bool_type(m, ty) || is_int_type(m, ty) { "${l} & ${r}" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "binary operation ${op_name} on ${type_description(m, ty)}".clone() } },
+        .BitOr => if is_bool_type(m, ty) || is_int_type(m, ty) { "${l} | ${r}" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "binary operation ${op_name} on ${type_description(m, ty)}".clone() } },
+        .BitXor => if is_bool_type(m, ty) || is_int_type(m, ty) { "${l} ^ ${r}" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "binary operation ${op_name} on ${type_description(m, ty)}".clone() } },
+        .IntAddChecked => { require_int_type(m, ty, op_name, item)?; "${l}.checked_add(${r}).expect(\"integer_overflow\")" }
+        .IntSubChecked => { require_int_type(m, ty, op_name, item)?; "${l}.checked_sub(${r}).expect(\"integer_overflow\")" }
+        .IntMulChecked => { require_int_type(m, ty, op_name, item)?; "${l}.checked_mul(${r}).expect(\"integer_overflow\")" }
+        .IntDivChecked => { require_int_type(m, ty, op_name, item)?; "${l}.checked_div(${r}).expect(\"division_by_zero or integer_overflow\")" }
+        .IntRemChecked => { require_int_type(m, ty, op_name, item)?; "${l}.checked_rem(${r}).expect(\"division_by_zero or integer_overflow\")" }
+        .IntDivNonZero => { require_int_type(m, ty, op_name, item)?; "${l}.checked_div(${r}).expect(\"division_by_zero or integer_overflow\")" }
+        .IntRemNonZero => { require_int_type(m, ty, op_name, item)?; "${l}.checked_rem(${r}).expect(\"division_by_zero or integer_overflow\")" }
+        .IntAddWrap | .IntAddNoWrap => { require_int_type(m, ty, op_name, item)?; "${l}.wrapping_add(${r})" }
+        .IntSubWrap | .IntSubNoWrap => { require_int_type(m, ty, op_name, item)?; "${l}.wrapping_sub(${r})" }
+        .IntMulWrap | .IntMulNoWrap => { require_int_type(m, ty, op_name, item)?; "${l}.wrapping_mul(${r})" }
+        .ShlChecked | .ShlInRange => {
+            require_int_type(m, ty, op_name, item)?
+            let width = scalar_width(m, ty)
+            "{ let shift: u64 = (${r}) as u64; if shift >= ${width}u64 { panic!(\"shift_out_of_bounds\"); } ${l} << (shift as u32) }"
+        }
+        .ShrChecked | .ShrInRange => {
+            require_int_type(m, ty, op_name, item)?
+            let width = scalar_width(m, ty)
+            "{ let shift: u64 = (${r}) as u64; if shift >= ${width}u64 { panic!(\"shift_out_of_bounds\"); } ${l} >> (shift as u32) }"
+        }
+        .ShlWrap => { require_int_type(m, ty, op_name, item)?; "${l}.wrapping_shl(${r} as u32)" }
+        .ShrWrap => { require_int_type(m, ty, op_name, item)?; "${l}.wrapping_shr(${r} as u32)" }
+        .FloatAdd | .FloatSub | .FloatMul | .IntMulHigh | .RotateRight | .RotateLeft | .FloatDiv
+        | .FloatRem | .Clmul | .CompressBits | .ExpandBits | .Crc32cRawU64 => fail RustEmitError.Unsupported {
+            item: item.clone(), message: "binary operation ${op_name} on ${type_description(m, ty)}".clone()
+        },
+    }
+}
+
+priv fn scalar_width(m: compiler.BirModule, ty: u32) -> u64 {
+    match m.types[ty.to_u64()] {
+        .Scalar { scalar } => compiler.bit_width(scalar),
+        _ => 0u64,
+    }
+}
+
+priv fn cast_expr(m: compiler.BirModule, src_ty: u32, dst_ty: u32, kind: compiler.BirCastKind, src: u32, item: str) -> str fails { RustEmitError } {
+    let kind_name = cast_name(kind)
+    match kind {
+        .IntExtendSigned | .IntExtendUnsigned | .IntTrunc | .Bitcast => {
+            if !(is_int_type(m, src_ty) && is_int_type(m, dst_ty)) {
+                fail RustEmitError.Unsupported { item: item.clone(), message: "cast ${kind_name} from ${type_description(m, src_ty)} to ${type_description(m, dst_ty)}".clone() }
+            }
+            let dst = type_name(m, dst_ty) ?? fail RustEmitError.Unsupported { item: item.clone(), message: "cast target ${type_description(m, dst_ty)}".clone() }
+            "r$src as $dst"
+        }
+        .IntToFloatSigned | .IntToFloatUnsigned | .FloatToIntSatSigned | .FloatToIntSatUnsigned
+        | .FloatExtend | .FloatTrunc => fail RustEmitError.Unsupported {
+            item: item.clone(), message: "cast ${kind_name} from ${type_description(m, src_ty)} to ${type_description(m, dst_ty)}".clone()
+        },
+    }
+}
+
+priv fn reg_type_name(m: compiler.BirModule, f: compiler.BirFunction, reg: u32, item: str) -> str fails { RustEmitError } {
+    if reg.to_u64() >= f.reg_types.len() { fail RustEmitError.Malformed { item: item.clone(), at: reg.to_u64() } }
+    let ty = f.reg_types[reg.to_u64()]
+    type_name(m, ty) ?? fail RustEmitError.Unsupported { item: item.clone(), message: "register type ${type_description(m, ty)}".clone() }
+}
+
+priv fn slot_name(f: compiler.BirFunction, slot: u32, item: str) -> str fails { RustEmitError } {
+    if slot.to_u64() >= f.slots.len() || f.slots[slot.to_u64()].id != slot {
+        fail RustEmitError.Malformed { item: item.clone(), at: slot.to_u64() }
+    }
+    "slot$slot"
+}
+
+priv fn emit_inst(m: compiler.BirModule, item: str, f: compiler.BirFunction, inst: compiler.BirInst, mut out: str) fails { RustEmitError } {
+    let op_name = compiler.bir_op_name(inst.op)
+    match inst.op {
+        .Const { dst, value } => {
+            let tn = reg_type_name(m, f, dst, item)?
+            let lit = literal_text(value, item)?
+            out.push("    let r$dst: $tn = $lit;
+")
+        }
+        .Copy { dst, src } => {
+            let tn = reg_type_name(m, f, dst, item)?
+            out.push("    let r$dst: $tn = r$src;
+")
+        }
+        .Unary { dst, ty, op, src } => {
+            let tn = reg_type_name(m, f, dst, item)?
+            let expr = unary_expr(m, ty, op, src, item)?
+            out.push("    let r$dst: $tn = $expr;
+")
+        }
+        .Binary { dst, operand_ty, op, lhs, rhs } => {
+            let tn = reg_type_name(m, f, dst, item)?
+            let expr = binary_expr(m, operand_ty, op, lhs, rhs, item)?
+            out.push("    let r$dst: $tn = $expr;
+")
+        }
+        .Cast { dst, src_ty, dst_ty, kind, src } => {
+            let tn = reg_type_name(m, f, dst, item)?
+            let expr = cast_expr(m, src_ty, dst_ty, kind, src, item)?
+            out.push("    let r$dst: $tn = $expr;
+")
+        }
+        .LoadPlace { dst, place } => {
+            if place.projections.len() != 0u64 {
+                fail RustEmitError.Unsupported { item: item.clone(), message: "LoadPlace projection" }
+            }
+            let slot = slot_name(f, place.root, item)?
+            let tn = reg_type_name(m, f, dst, item)?
+            out.push("    let r$dst: $tn = $slot;
+")
+        }
+        .StorePlace { place, src } => {
+            if place.projections.len() != 0u64 {
+                fail RustEmitError.Unsupported { item: item.clone(), message: "StorePlace projection" }
+            }
+            let slot = slot_name(f, place.root, item)?
+            out.push("    $slot = r$src;
+")
+        }
+        .LoadConstDef | .QuoteDef | .MathUnary | .BlackBox | .LaneBinary | .LaneSplat | .LaneGet
+        | .LaneOp | .ContractBegin | .ContractEnd | .UnwindBegin | .UnwindEnd | .TraceFail
+        | .MonotonicNs | .WallNs | .PerfCounter | .TestCheck | .TargetLinux | .SiteHere | .HostIo
+        | .MakeStruct | .MakeTuple | .MakeArrayRepeat | .ExtractField | .MakeEnum | .ExtractEnumTag
+        | .ExtractEnumField | .ConstructRec | .TakeRec | .ReadRecTag | .DropSlot | .TakeSlot
+        | .CheckBounds | .StrConst | .StrLen | .StrSlice | .StrEq | .StrByte | .StrConcat | .StrPush
+        | .StrFromChar | .StrFromUtf8Unchecked | .LoadLe | .StoreLe | .SliceSub | .BufNew | .BufFilled
+        | .BufLen | .BufGet | .BufSet | .BufPush | .BufPushWithinCap | .BufPop | .BufTruncate
+        | .BufDropFrom | .BufCopyBytes | .BufGrowU8 | .BufSlice | .BufStrView | .SliceLen
+        | .ArenaSave | .ArenaRestore | .ArenaAllocSlice | .ArenaEmptySlice | .Call | .MakeFn
+        | .MakeStackFn | .CallFn | .CCall | .RtLoadU8 | .RtLoadU64 | .RtStoreU8 | .RtStoreU64
+        | .RtMemcpy | .RtMemmove | .RtMemcmp | .RtAlloc | .RtFree | .RtFreeGuarded
+        | .RtAtomicLoadU64 | .RtAtomicStoreU64 | .RtAtomicAddI64 | .RtStateGet | .RtStateSet
+        | .RtTrap | .RtStrParts | .RtStrFromParts | .RtSliceFromParts | .RtJobParts | .RtSlicePtr
+        | .RtBindBorrow | .RtBufFromParts | .RtCellAddr | .AtomicLoad | .AtomicStore | .AtomicRmw
+        | .AtomicCmpXchg | .AtomicFence | .AtomicAddr | .CellLoad | .CellStore | .Park | .SwapPlaces
+        | .LendPlace | .VolatileZero | .CryptoSha256Blocks | .CryptoAesCtrXor | .CryptoGhashBlocks
+        | .CryptoSha512Blocks | .CryptoSha1Blocks | .Crc32Ieee | .CarryArith | .InterruptTake
+        | .CpuHas | .TypeSize | .CurrentTid | .TargetOs | .Fork | .VolatileLoad | .VolatileStore
+        | .BufIntoStr => fail RustEmitError.Unsupported { item: item.clone(), message: "operation ${op_name}".clone() },
+    }
+}
+
+priv fn entry_return_type(m: compiler.BirModule, f: compiler.BirFunction, item: str) -> str fails { RustEmitError } {
+    if f.return_type.to_u64() >= m.types.len() { fail RustEmitError.Malformed { item: item.clone(), at: f.return_type.to_u64() } }
+    match m.types[f.return_type.to_u64()] {
+        .Unit => "()",
+        .Scalar { scalar } => if scalar is compiler.BirScalar.U8 {
+            "u8"
+        } else {
+            fail RustEmitError.Unsupported { item: item.clone(), message: "entry return type ${compiler.scalar_spelling(scalar)}".clone() }
+        },
+        _ => fail RustEmitError.Unsupported { item: item.clone(), message: "entry return type ${type_description(m, f.return_type)}".clone() },
+    }
+}
+
+priv fn emit_entry(m: compiler.BirModule, item: str, f: compiler.BirFunction, ret_ty: str, mut out: str) fails { RustEmitError } {
+    if f.params.len() != 0u64 {
+        fail RustEmitError.Unsupported { item: item.clone(), message: "entry parameters" }
+    }
+    if f.fails is .Some {
+        fail RustEmitError.Unsupported { item: item.clone(), message: "fallible entry" }
+    }
+    if f.blocks.len() != 1u64 {
+        fail RustEmitError.Unsupported { item: item.clone(), message: "control flow (${f.blocks.len()} blocks)".clone() }
+    }
+    out.push("fn __blood_entry() -> $ret_ty {
+")
+    for s in f.slots {
+        let tn = type_name(m, s.ty) ?? fail RustEmitError.Unsupported { item: item.clone(), message: "slot type ${type_description(m, s.ty)}".clone() }
+        out.push("    let mut slot${s.id}: $tn = ${zero_value(tn)};
+")
+    }
+    let block = f.blocks[0]
+    for inst in block.insts {
+        emit_inst(m, item, f, inst, mut out)?
+    }
+    match block.term {
+        .Return { value, .. } => {
+            if value.to_u64() >= f.reg_types.len() {
+                fail RustEmitError.Malformed { item: item.clone(), at: value.to_u64() }
+            }
+            out.push("    return r$value;
+")
+        }
+        .Jump { .. } => fail RustEmitError.Unsupported { item: item.clone(), message: "Jump terminator" },
+        .Branch { .. } => fail RustEmitError.Unsupported { item: item.clone(), message: "Branch terminator" },
+        .Switch { .. } => fail RustEmitError.Unsupported { item: item.clone(), message: "Switch terminator" },
+        .Trap { .. } => fail RustEmitError.Unsupported { item: item.clone(), message: "Trap terminator" },
+        .Interrupt { .. } => fail RustEmitError.Unsupported { item: item.clone(), message: "Interrupt terminator" },
+    }
+    out.push("}
+")
+}
+
+priv fn function_label(m: compiler.BirModule, f: compiler.BirFunction) -> str {
+    for n in m.names {
+        if n.def == f.def { return n.name.clone() }
+    }
+    "def#${f.def}"
+}
+
+/// Emit one Rust source string from `prog`'s solved BIR without touching the filesystem.
+pub fn emit_rust_source(prog: blood.query.ClosedBundle) -> str fails { RustEmitError } {
+    let first = match prog.entry {
+        blood.query.BundleEntry.Main { entry_unit, .. } => entry_unit,
+        _ => fail RustEmitError.Unsupported { item: "program entry", message: "only a main program can be emitted as a Rust binary" },
+    }
+    if first >= prog.units.len() {
+        fail RustEmitError.Malformed { item: "entry", at: first }
+    }
+    let entry = prog.units[first].unit.id
+    let units: Vec<blood.link.LinkUnit> = [cu.unit.clone() for cu in prog.units]
+    let consts: Vec<blood.Baked> = [c.baked.clone() for c in prog.consts]
+    let rt: Vec<blood.link.RtBinding> = Vec.with_capacity(prog.runtime.len())
+    for r in prog.runtime {
+        if r.unit_index >= prog.units.len() {
+            fail RustEmitError.Malformed { item: "runtime", at: r.unit_index }
+        }
+        rt.push(blood.link.RtBinding { name: r.name.clone(), id: prog.units[r.unit_index].content })
+    }
+    let linked = try {
+        blood.link.link_bir_named(
+            units, prog.sigs, consts, [], rt, prog.target, compiler.EntryAbi.Program,
+            Option<blood.Hash>.Some(entry), blood.link.LinearPolicy.AllowWithProof,
+            blood.link.UnitFaults.Refuse, blood.link.RuntimePolicy.Require, prog.nominal_keys,
+        )?
+    } catch {
+        blood.Unsupported { .. } => fail RustEmitError.Link { item: "program", message: "the BIR linker refused an unsupported construct" },
+        std.Malformed { at } => fail RustEmitError.Malformed { item: "linked BIR", at },
+        compiler.InvalidBir { rule } => fail RustEmitError.Link { item: "program", message: "invalid BIR (rule ${compiler.rule_code(rule)})" },
+        compiler.BodyGap { reason } => fail RustEmitError.Link { item: "program", message: reason },
+        blood.link.RtMissing { names, .. } => fail RustEmitError.Link { item: "program", message: "missing runtime: ${std.text.join(names, ", ")}" },
+    }
+    let m = linked.wire.module
+    if m.functions.len() == 0u64 {
+        fail RustEmitError.Malformed { item: "linked module", at: 0u64 }
+    }
+    let f = m.functions[0].function
+    let item = function_label(m, f)
+    let ret_ty = entry_return_type(m, f, item)?
+    let out = ""
+    out.push("#![forbid(unsafe_code)]
+")
+    out.push("#![allow(unused_variables, unused_assignments, unused_mut)]
+")
+    out.push("// Generated from solved Blood BIR by blood build --emit=rust.
+")
+    out.push("// Entry: $item
+
+")
+    emit_entry(m, item, f, ret_ty, mut out)?
+    out.push("
+fn main() {
+")
+    if ret_ty == "()" {
+        out.push("    __blood_entry();
+")
+    } else {
+        out.push("    let code: u8 = __blood_entry();
+    std::process::exit(i32::from(code));
+")
+    }
+    out.push("}
+")
+    out
+}
+
+/// Emit and write `out_path` only after the complete Rust source has been produced.
+pub fn emit_rust_export(mut disk: blood.drive_core.Disk, prog: blood.query.ClosedBundle, out_path: str) -> RustEmitReport needs { std.os.Libc } fails { RustEmitError } {
+    if out_path.trim() == "" {
+        fail RustEmitError.Io { path: out_path.clone(), code: std.os.EINVAL }
+    }
+    let source = emit_rust_source(prog)?
+    let byte_len = source.len
+    let bytes = std.bytes.of_str(source)
+    try {
+        blood.drive_core.disk_replace_fast(mut disk, out_path, bytes)?
+    } catch {
+        blood.drive_core.IoFailed { path, code } => fail RustEmitError.Io { path, code },
+    }
+    RustEmitReport { out_path: out_path.clone(), bytes: byte_len }
+}

@@ -1,0 +1,13 @@
+namespace smoke_bits;
+
+/// Byte bitwise chain and bool constants: ((0xF0 & 0x3C) | (0xF0 ^ 0x3C)) >> 1 = 0x7E = 126.
+pub fn main() -> u8 {
+    let a: u8 = 0xF0u8
+    let b: u8 = 0x3Cu8
+    let c: u8 = (a & b) | (a ^ b)
+    let d: u8 = c >> 1u8
+    let t: bool = true
+    let f: bool = false
+    let same: bool = t == f
+    d
+}

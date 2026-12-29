@@ -47,7 +47,7 @@ priv fn local_std_can_mount_build(
     root: str,
     cmd: Command,
 ) -> bool needs { std.os.Libc } {
-    let .Build { entry, state_type, emit_ir: false, .. } = cmd else { return false }
+    let .Build { entry, state_type, emit_ir: false, emit_rust: false, .. } = cmd else { return false }
     if state_type is .Some(st) && local_std_ident_overlaps(st) { return false }
     let t = entry.trim()
     if t == "" || t == "." || t.ends_with("/") || t.ends_with("\\") { return false }
@@ -89,7 +89,7 @@ priv fn load_std_for_checkout(
     if !disk.is_system() { return QueryStd {} }
     let local_root = checkout_local_std_root(mut disk, checkout_root)
     if local_root is .Some
-        && (read_only || std.os.target() is .Windows | .Wasm || !(cmd is .Build { emit_ir: false, .. }))
+        && (read_only || std.os.target() is .Windows | .Wasm || !(cmd is .Build { emit_ir: false, emit_rust: false, .. }))
     {
         return QueryStd {}
     }

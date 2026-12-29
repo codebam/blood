@@ -1,0 +1,8 @@
+namespace smoke_arith;
+
+/// Two locals multiplied then reduced: 5 * 7 - 20 = 15.
+pub fn main() -> u8 {
+    let x: u8 = 5u8
+    let y: u8 = 7u8
+    (x * y) - 20u8
+}

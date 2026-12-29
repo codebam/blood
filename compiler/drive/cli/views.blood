@@ -409,10 +409,10 @@ priv fn attach_build_doc(
     if !(fmt is .Tty) || rendered.code != 0 || rendered.doc is .Some {
         return rendered
     }
-    let .Build { entry, out, dev, emit_ir, lto, .. } = cmd else {
+    let .Build { entry, out, dev, emit_ir, emit_rust, lto, .. } = cmd else {
         return rendered
     }
-    if emit_ir { return rendered }
+    if emit_ir || emit_rust { return rendered }
     let out_path = out.clone()
     let name = std.path.file_name_in(std.path.host_flavor(), out_path) ?? entry.clone()
     let size_bytes: Option<u64> = if freshness is .Fresh && out_path.len() > 0 {

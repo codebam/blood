@@ -1,0 +1,7 @@
+namespace smoke_branch;
+
+/// Control flow is outside the scalar backend: emission must refuse before writing output.
+pub fn main() -> u8 {
+    let x: u8 = 3u8
+    if x < 5u8 { 1u8 } else { 0u8 }
+}

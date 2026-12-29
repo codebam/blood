@@ -745,7 +745,7 @@ priv fn qv2_run_in_resident_body(raw_inv: CliInvocation, root: str, mut lib: Que
     let db = inv.db.clone()
     let branch = inv.branch.clone()
     // An IR seed needs a valid target and SDK, but never asks the host linker for an image.
-    if cmd is .Build { kind, out, emit_header, emit_ir, rt_prefix, trap, .. } {
+    if cmd is .Build { kind, out, emit_header, emit_ir, emit_rust, rt_prefix, trap, .. } {
         let triple = qv2_target_triple(cmd)
         // Refuse an invalid output path or target before build-product reuse or compilation.
         let refusal = if emit_ir {
@@ -755,6 +755,8 @@ priv fn qv2_run_in_resident_body(raw_inv: CliInvocation, root: str, mut lib: Que
             }
         } else if qv2_build_output_dir_refusal(out) is .Some(why) {
             Option<str>.Some(why)
+        } else if emit_rust {
+            Option<str>.None
         } else if emit_header is Option.Some(hp) && qv2_header_output_collision(out, hp) {
             Option<str>.Some { value: QV2_HEADER_OUTPUT_COLLISION_MSG }
         } else {
@@ -769,10 +771,10 @@ priv fn qv2_run_in_resident_body(raw_inv: CliInvocation, root: str, mut lib: Que
                 return qv2_host_refused(HostRefusal { text: blood.drive_core.unrecognized_target_message(text) }, fmt, 1u8)
             }
         }
-        if blood.drive_core.link_is_apple_app(pt) && blood.drive_core.apple_sdk_path(pt) is Option.None {
+        if !emit_rust && blood.drive_core.link_is_apple_app(pt) && blood.drive_core.apple_sdk_path(pt) is Option.None {
             return qv2_host_refused(HostRefusal { text: blood.drive_core.apple_sdk_missing_message(pt) }, fmt, 1u8)
         }
-        if !emit_ir && pt.is_android() && blood.drive_core.env_text("BLOOD_CC") == "" && blood.drive_core.android_ndk_clang() is Option.None {
+        if !emit_ir && !emit_rust && pt.is_android() && blood.drive_core.env_text("BLOOD_CC") == "" && blood.drive_core.android_ndk_clang() is Option.None {
             return qv2_host_refused(HostRefusal { text: blood.drive_core.android_ndk_missing_message() }, fmt, 1u8)
         }
     }
@@ -817,9 +819,9 @@ priv fn qv2_run_in_resident_body(raw_inv: CliInvocation, root: str, mut lib: Que
     // tests (`LoadPurpose.Ordinary`, including on a `.Compiler` root), route
     // the build onto the private `k2-cache/build` cursor instead of repeating
     // `LayoutChanged`.
-    let product_ok = cmd is .Build { kind, emit_ir: false, state_type: .None, .. } &&
+    let product_ok = cmd is .Build { kind, emit_ir: false, emit_rust: false, state_type: .None, .. } &&
         build_product_kind_ok(kind)
-    let build = cmd is .Build { emit_ir: false, .. } && request.mode is .Incremental && !image
+    let build = cmd is .Build { emit_ir: false, emit_rust: false, .. } && request.mode is .Incremental && !image
     let script_default_ns = opts.script_source is .Some(s) && s.default_ns != ""
     let selected_head = if !script_default_ns && db != "" && opts.script_source is .None {
         select_pkg_head(mut disk, root, cmd)
@@ -871,7 +873,7 @@ priv fn qv2_run_in_resident_body(raw_inv: CliInvocation, root: str, mut lib: Que
                 refusal => return qv2_host_refused(refusal, fmt, 2)
             }
         }
-        if cmd is .Build { emit_ir: false, .. } {
+        if cmd is .Build { emit_ir: false, emit_rust: false, .. } {
             try {
                 check_store_subdir(db, ["k2-objects"], .Existing)?
             } catch {
@@ -1072,7 +1074,7 @@ priv fn qv2_run_in_resident_body(raw_inv: CliInvocation, root: str, mut lib: Que
             .Err(err) => return qv2_run_open_err(err, store_dir, fmt)
         }
     } else { .None }
-    let demand: CheckoutTextUse = if image { .Image } else if build || (frozen_build && cmd is .Build { emit_ir: false, .. }) { .LazySource } else { .Check }
+    let demand: CheckoutTextUse = if image { .Image } else if build || (frozen_build && cmd is .Build { emit_ir: false, emit_rust: false, .. }) { .LazySource } else { .Check }
     let stat_path = "$probe_cache_dir/sources.stat"
     let stat_key: Option<blood.Hash> = if probed_key_set { probed_key } else if read_stats { stat_v3_root_key(disk, root) } else { Option<blood.Hash>.None }
     let stats = if read_stats {
@@ -2221,7 +2223,7 @@ priv fn qv2_run_in_resident_body(raw_inv: CliInvocation, root: str, mut lib: Que
                 .Miss => ()
             }
         }
-        if fmt is .Json && !(cmd is .Build { emit_ir: true, .. }) { cs.retain_evidence_on_release() }
+        if fmt is .Json && !(cmd is .Build { emit_ir: true, .. }) && !(cmd is .Build { emit_rust: true, .. }) { cs.retain_evidence_on_release() }
         let host_cache = qv2_host_obj_cache_dir(inv.read_only_store, cache is .Scratch, .Some(root.clone()))
         let artifacts_env = Qv2ArtifactsEnv {
             cmd
@@ -2263,6 +2265,10 @@ priv fn qv2_run_in_resident_body(raw_inv: CliInvocation, root: str, mut lib: Que
             .Ok(.Ir(report)) => {
                 warnings = move product.warnings
                 return qv2_emit_ir(report, fmt)
+            }
+            .Ok(.Rust(report)) => {
+                warnings = move product.warnings
+                return qv2_emit_rust(report, fmt)
             }
             .Ok(.Built { text }) => {
                 observed_cc = std.mem.take(mut product.observed_cc)
