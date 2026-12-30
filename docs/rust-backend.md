@@ -84,6 +84,16 @@ status argument. The application cannot pass a pointer or choose a C symbol.
   and constants lower through `from_bits` with exact IEEE-754 bits, preserving signed zero,
   subnormals, infinities and NaN payloads. `std.f64.black_box` lowers to
   `std::hint::black_box`.
+- **SIMD vectors and masks:** `simd<T, N>` lowers to `[T; N]` and `simd<bool, N>` masks to
+  `[bool; N]` for lane scalars with Rust spellings (no `f16`). Supported operations cover
+  checked raw and typed lane loads/stores (`load`/`store`, `load_slice`/`store_slice`),
+  splat and array conversions, lane get, vector comparisons/logic/arithmetic/shifts/rotates,
+  bitmask movemask/from_bitmask, select, swizzle, alignr, compress, saturating add/sub,
+  reduce-add, popcount, byte widening, signed/unsigned dot and multiply-add, float lane
+  math/FMA, and bitcast within the frontend's shape restrictions. Generated code uses
+  explicit bounds assertions and little-endian byte conversions, preserving lane, width and
+  endianness semantics under `#![forbid(unsafe_code)]`. `std.simd` wrappers lower through
+  these operations.
 - **Owned aggregates:** tuples and value `struct`s and `enum`s (default representation, non-linear,
   no interior mutability, non-recursive, no enum groups) with positional, named and unit
   payloads; construction, field reads/writes, consuming matches, explicit clone and move.
@@ -117,9 +127,7 @@ status argument. The application cannot pass a pointer or choose a C symbol.
 
 ## Limitations
 
-- **No `f16`:** `f16` types, literals and casts are refused; use `f32`/`f64`. SIMD lane
-  operations also remain outside the MVP; `std.num.parse_f64` lowers its `f64` interface
-  but its `parse_f64_bytes` body still reaches the SIMD refusal.
+- **No `f16`:** `f16` types, literals, casts and SIMD lanes are refused; use `f32`/`f64`.
 - **Unsupported language features:** closures, function values,
   general arena allocation, runtime cells, threads/tasks, general FFI, `@budget`/contracts,
   and host I/O or `std.sys` services (including `Stdio`) are outside the MVP. A rejected

@@ -25,6 +25,7 @@ priv fn scalar_like(m: compiler.BirModule, ty: u32) -> bool {
     match m.types[ty.to_u64()] {
         .Unit | .Bool => true,
         .Scalar { .. } => true,
+        .Simd { .. } => true,
         _ => false,
     }
 }
@@ -33,6 +34,10 @@ priv fn zero_expr(m: compiler.BirModule, ty: u32, item: str) -> str fails { Rust
     if ty.to_u64() < m.types.len() {
         match m.types[ty.to_u64()] {
             .Scalar { scalar } => if compiler.is_float(scalar) { return scalar_literal(scalar, 0u64, item)? },
+            .Simd { lane, width } => {
+                let lit = scalar_literal(lane, 0u64, item)?
+                return "[$lit; $width]"
+            },
             _ => (),
         }
     }
@@ -104,7 +109,11 @@ priv fn basic_type(m: compiler.BirModule, ty: u32, item: str) -> str fails { Rus
         },
         .Array { elem, len } => "[${elem_slot_type(m, elem, item)?}; ${len}]",
         .Tuple { .. } => "Tuple$ty",
-        .Slice { .. } | .View { .. } | .Mut { .. } | .Fn { .. } | .Closure { .. } | .Simd { .. } | .RuntimeCell { .. } =>
+        .Simd { lane, width } => {
+            let ln = scalar_type_name(lane) ?? fail RustEmitError.Unsupported { item: item.clone(), message: "type ${compiler.scalar_spelling(lane)}" }
+            "[$ln; $width]"
+        },
+        .Slice { .. } | .View { .. } | .Mut { .. } | .Fn { .. } | .Closure { .. } | .RuntimeCell { .. } =>
             fail RustEmitError.Unsupported { item: item.clone(), message: "type ${type_description(m, ty)}" },
     }
 }

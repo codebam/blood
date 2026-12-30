@@ -195,9 +195,12 @@ priv fn cast_name(kind: compiler.BirCastKind) -> str {
     }
 }
 
-priv fn unary_expr(m: compiler.BirModule, ty: u32, op: compiler.BirUnaryOp, src: u32, item: str) -> str fails { RustEmitError } {
+priv fn unary_expr(m: compiler.BirModule, f: compiler.BirFunction, ty: u32, op: compiler.BirUnaryOp, src: u32, item: str) -> str fails { RustEmitError } {
     let r = "r$src"
     let op_name = unary_name(op)
+    if is_simd_type(m, ty) || is_mask_type(m, ty) {
+        return lane_unary_expr(m, f, ty, op, src, item)?
+    }
     match op {
         .BoolNot => if is_bool_type(m, ty) { "!${r}" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "unary operation ${op_name} on ${type_description(m, ty)}".clone() } },
         .BitNot => if is_int_type(m, ty) { "!${r}" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "unary operation ${op_name} on ${type_description(m, ty)}".clone() } },
@@ -244,10 +247,13 @@ priv fn require_float_type(m: compiler.BirModule, ty: u32, op_name: str, item: s
     }
 }
 
-priv fn binary_expr(m: compiler.BirModule, ty: u32, op: compiler.BirBinOp, lhs: u32, rhs: u32, item: str) -> str fails { RustEmitError } {
+priv fn binary_expr(m: compiler.BirModule, f: compiler.BirFunction, ty: u32, op: compiler.BirBinOp, lhs: u32, rhs: u32, item: str) -> str fails { RustEmitError } {
     let l = "r$lhs"
     let r = "r$rhs"
     let op_name = binary_name(op)
+    if is_simd_type(m, ty) {
+        return lane_rotate_expr(m, f, ty, op, lhs, rhs, item)?
+    }
     match op {
         .Eq => if is_bool_type(m, ty) || is_int_type(m, ty) || is_float_type(m, ty) { "${l} == ${r}" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "binary operation ${op_name} on ${type_description(m, ty)}".clone() } },
         .Ne => if is_bool_type(m, ty) || is_int_type(m, ty) || is_float_type(m, ty) { "${l} != ${r}" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "binary operation ${op_name} on ${type_description(m, ty)}".clone() } },

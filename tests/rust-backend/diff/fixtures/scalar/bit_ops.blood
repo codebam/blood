@@ -1,0 +1,21 @@
+// diff: expect-exit 113
+// Scalar rotations, zero counts, popcount and byte swap plus decimal_len bit math.
+pub fn main() -> u8 {
+    let x: u64 = 0x1234_5678_9abc_def0u64
+    let rr: u64 = x.rotate_right(32)
+    let rl: u64 = x.rotate_left(16)
+    let lz: u64 = (x | 1u64).leading_zeros()
+    let tz: u64 = (x << 4u64).trailing_zeros()
+    let pc: u64 = x.popcount()
+    let sb: u64 = x.swap_bytes()
+    let zero_lz: u64 = 0u64.leading_zeros()
+    let dl: u64 = std.text.decimal_len(12345678901234567890u64)
+    let d0: u64 = std.text.decimal_len(0u64)
+    let d4: u64 = std.text.decimal_len(9999u64)
+    let d5: u64 = std.text.decimal_len(10000u64)
+    if rr == 0x9abc_def0_1234_5678u64 && rl == 0x5678_9abc_def0_1234u64
+        && lz == 3u64 && tz == 8u64 && pc == 32u64 && sb == 0xf0de_bc9a_7856_3412u64
+        && zero_lz == 64u64 && dl == 20u64 && d0 == 1u64 && d4 == 4u64 && d5 == 5u64 {
+        113u8
+    } else { 0u8 }
+}

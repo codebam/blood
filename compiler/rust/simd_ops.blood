@@ -1,0 +1,328 @@
+namespace blood.rust;
+
+priv fn lane_op_span(shape: LaneShape, kind: compiler.LaneOpKind, width: u32) -> u64 {
+    if kind is .Load | .Store {
+        match shape {
+            .Lanes { lane, .. } => width.to_u64() * (compiler.bit_width(lane) / 8u64),
+            .Mask { .. } => width.to_u64(),
+        }
+    } else {
+        width.to_u64()
+    }
+}
+
+priv fn emit_lane_load_expr(m: compiler.BirModule, item: str, f: compiler.BirFunction, dst: u32, ty: u32, kind: compiler.LaneOpKind, args: Vec<u32>, bounds: compiler.Bounds) -> str fails { RustEmitError } {
+    let shape = lane_shape(m, ty, item)?
+    let src = lane_slice_source(m, f, args[0], item)?
+    let at_r = args[1]
+    let width: u32 = match shape {
+        .Lanes { width, .. } => width,
+        .Mask { width } => width,
+    }
+    let is_raw = kind is .Load
+    let span = lane_op_span(shape, kind, width)
+    let code = "{ let __blood_src = ${src}; let __blood_at = r${at_r} as u64;"
+    if !(bounds is .Proved) {
+        code.push(" let __blood_len = __blood_src.len() as u64; assert!(__blood_at <= __blood_len && ${span}u64 <= __blood_len - __blood_at, \"bounds_check\");")
+    }
+    code.push(" let __blood_i = __blood_at as usize;")
+    match shape {
+        .Lanes { lane, width } => {
+            let lane_ty = lane_rust_type(lane, item)?
+            let eb = compiler.bit_width(lane) / 8u64
+            let zero = scalar_literal(lane, 0u64, item)?
+            code.push(" let mut __blood_o = [${zero}; ${width}usize];")
+            if is_raw {
+                code.push(" for __blood_k in 0..${width}usize { let __blood_off = __blood_i + __blood_k * ${eb}usize; __blood_o[__blood_k] = ${lane_ty}::from_le_bytes([")
+                let j = 0u64
+                while j < eb {
+                    if j > 0u64 { code.push(", ") }
+                    code.push("__blood_src[__blood_off + ${j}usize]")
+                    j = j + 1u64
+                }
+                code.push("]); }")
+            } else {
+                code.push(" for __blood_k in 0..${width}usize { __blood_o[__blood_k] = __blood_src[__blood_i + __blood_k]; }")
+            }
+            code.push(" __blood_o }")
+        },
+        .Mask { width } => {
+            code.push(" let mut __blood_o = [false; ${width}usize];")
+            if is_raw {
+                code.push(" for __blood_k in 0..${width}usize { __blood_o[__blood_k] = __blood_src[__blood_i + __blood_k] != 0u8; }")
+            } else {
+                code.push(" for __blood_k in 0..${width}usize { __blood_o[__blood_k] = __blood_src[__blood_i + __blood_k]; }")
+            }
+            code.push(" __blood_o }")
+        },
+    }
+    code
+}
+
+priv fn lane_op_store_stmt(m: compiler.BirModule, item: str, f: compiler.BirFunction, ty: u32, kind: compiler.LaneOpKind, args: Vec<u32>, place: Option<compiler.BirPlace>, bounds: compiler.Bounds) -> str fails { RustEmitError } {
+    let .Some(p) = place else {
+        fail RustEmitError.Unsupported { item: item.clone(), message: "lane store missing place" }
+    }
+    let shape = lane_shape(m, ty, item)?
+    let acc = place_access(m, f, p, true, item)?
+    let dest = acc.ro
+    let vec = vector_value_expr(m, f, args[0], item)?
+    let at_r = args[1]
+    let width: u32 = match shape {
+        .Lanes { width, .. } => width,
+        .Mask { width } => width,
+    }
+    let is_raw = kind is .Store
+    let span = lane_op_span(shape, kind, width)
+    let code = "{ let __blood_v = ${vec}; let __blood_dst = &mut *(${dest}); let __blood_at = r${at_r} as u64;"
+    if !(bounds is .Proved) {
+        code.push(" let __blood_len = __blood_dst.len() as u64; assert!(__blood_at <= __blood_len && ${span}u64 <= __blood_len - __blood_at, \"bounds_check\");")
+    }
+    code.push(" let __blood_i = __blood_at as usize;")
+    match shape {
+        .Lanes { lane, width } => {
+            if is_raw {
+                let eb = compiler.bit_width(lane) / 8u64
+                code.push(" for __blood_k in 0..${width}usize { let __blood_b = __blood_v[__blood_k].to_le_bytes(); for __blood_j in 0..${eb}usize { __blood_dst[__blood_i + __blood_k * ${eb}usize + __blood_j] = __blood_b[__blood_j]; } }")
+            } else {
+                code.push(" for __blood_k in 0..${width}usize { __blood_dst[__blood_i + __blood_k] = __blood_v[__blood_k]; }")
+            }
+        },
+        .Mask { width } => {
+            if is_raw {
+                code.push(" for __blood_k in 0..${width}usize { __blood_dst[__blood_i + __blood_k] = if __blood_v[__blood_k] { 1u8 } else { 0u8 }; }")
+            } else {
+                code.push(" for __blood_k in 0..${width}usize { __blood_dst[__blood_i + __blood_k] = __blood_v[__blood_k]; }")
+            }
+        },
+    }
+    code.push(" }")
+    code
+}
+
+priv fn lane_op_value_expr(m: compiler.BirModule, item: str, f: compiler.BirFunction, ty: u32, kind: compiler.LaneOpKind, args: Vec<u32>, bounds: compiler.Bounds) -> str fails { RustEmitError } {
+    let shape = lane_shape(m, ty, item)?
+    let width: u32 = match shape {
+        .Lanes { width, .. } => width,
+        .Mask { width } => width,
+    }
+    match kind {
+        .Movemask => {
+            let .Mask { width: mw } = shape else {
+                fail RustEmitError.Unsupported { item: item.clone(), message: "lane movemask expects bool lanes" }
+            }
+            let mv = vector_value_expr(m, f, args[0], item)?
+            let dst_ty = if mw <= 32u32 { "u32" } else { "u64" }
+            "{ let __blood_m = ${mv}; let mut __blood_bits = 0${dst_ty}; for __blood_k in 0..${mw}usize { if __blood_m[__blood_k] { __blood_bits |= 1${dst_ty} << __blood_k; } } __blood_bits }"
+        },
+        .FromBitmask => {
+            let ok = width == 2u32 || width == 4u32 || width == 8u32 || width == 16u32 || width == 32u32 || width == 64u32
+            if !ok {
+                fail RustEmitError.Unsupported { item: item.clone(), message: "lane from_bitmask width ${width}" }
+            }
+            let bits_r = args[0]
+            "{ let __blood_bits = r${bits_r} as u64; let mut __blood_o = [false; ${width}usize]; for __blood_k in 0..${width}usize { __blood_o[__blood_k] = ((__blood_bits >> (__blood_k as u32)) & 1u64) != 0u64; } __blood_o }"
+        },
+        .Select => {
+            let mv = vector_value_expr(m, f, args[0], item)?
+            let tv = vector_value_expr(m, f, args[1], item)?
+            let fv = vector_value_expr(m, f, args[2], item)?
+            let zero = match shape {
+                .Lanes { lane, .. } => scalar_literal(lane, 0u64, item)?,
+                .Mask { .. } => "false",
+            }
+            "{ let __blood_m = ${mv}; let __blood_t = ${tv}; let __blood_f = ${fv}; let mut __blood_o = [${zero}; ${width}usize]; for __blood_k in 0..${width}usize { __blood_o[__blood_k] = if __blood_m[__blood_k] { __blood_t[__blood_k] } else { __blood_f[__blood_k] }; } __blood_o }"
+        },
+        .Swizzle => {
+            let .Lanes { lane, width: sw } = shape else {
+                fail RustEmitError.Unsupported { item: item.clone(), message: "lane swizzle expects u8 vector" }
+            }
+            if !(lane is compiler.BirScalar.U8) {
+                fail RustEmitError.Unsupported { item: item.clone(), message: "lane swizzle expects u8 vector" }
+            }
+            let tv = vector_value_expr(m, f, args[0], item)?
+            let iv = vector_value_expr(m, f, args[1], item)?
+            "{ let __blood_t = ${tv}; let __blood_x = ${iv}; let mut __blood_o = [0u8; ${sw}usize]; for __blood_i in 0..${sw}usize { let __blood_b = (__blood_i / 16usize) * 16usize; let __blood_k = __blood_x[__blood_i] as usize; if __blood_k < 16usize && __blood_b + __blood_k < ${sw}usize { __blood_o[__blood_i] = __blood_t[__blood_b + __blood_k]; } } __blood_o }"
+        },
+        .Alignr => {
+            let .Lanes { lane, width: aw } = shape else {
+                fail RustEmitError.Unsupported { item: item.clone(), message: "lane alignr expects u8 vector" }
+            }
+            if !(lane is compiler.BirScalar.U8) {
+                fail RustEmitError.Unsupported { item: item.clone(), message: "lane alignr expects u8 vector" }
+            }
+            let pv = vector_value_expr(m, f, args[0], item)?
+            let cv = vector_value_expr(m, f, args[1], item)?
+            let kr = args[2]
+            let code = "{ let __blood_p = ${pv}; let __blood_c = ${cv}; let __blood_k = r${kr} as u64;"
+            if !(bounds is .Proved) {
+                code.push(" assert!(__blood_k <= ${aw}u64, \"bounds_check\");")
+            }
+            code.push(" let mut __blood_o = [0u8; ${aw}usize]; for __blood_i in 0..${aw}usize { let __blood_j = __blood_k + (__blood_i as u64); __blood_o[__blood_i] = if __blood_j < ${aw}u64 { __blood_p[__blood_j as usize] } else { __blood_c[(__blood_j - ${aw}u64) as usize] }; } __blood_o }")
+            code
+        },
+        .Fma => {
+            let .Lanes { lane, width: fw } = shape else {
+                fail RustEmitError.Unsupported { item: item.clone(), message: "lane fma expects float vector" }
+            }
+            if !compiler.is_float(lane) {
+                fail RustEmitError.Unsupported { item: item.clone(), message: "lane fma expects float vector" }
+            }
+            let av = vector_value_expr(m, f, args[0], item)?
+            let bv = vector_value_expr(m, f, args[1], item)?
+            let cv = vector_value_expr(m, f, args[2], item)?
+            let zero = scalar_literal(lane, 0u64, item)?
+            "{ let __blood_a = ${av}; let __blood_b = ${bv}; let __blood_c = ${cv}; let mut __blood_o = [${zero}; ${fw}usize]; for __blood_k in 0..${fw}usize { __blood_o[__blood_k] = __blood_a[__blood_k].mul_add(__blood_b[__blood_k], __blood_c[__blood_k]); } __blood_o }"
+        },
+        .SatAdd | .SatSub => {
+            let .Lanes { lane, width: sw } = shape else {
+                fail RustEmitError.Unsupported { item: item.clone(), message: "lane sat op expects int vector" }
+            }
+            if !compiler.is_int(lane) {
+                fail RustEmitError.Unsupported { item: item.clone(), message: "lane sat op expects int vector" }
+            }
+            let av = vector_value_expr(m, f, args[0], item)?
+            let bv = vector_value_expr(m, f, args[1], item)?
+            let zero = scalar_literal(lane, 0u64, item)?
+            let method = if kind is .SatAdd { "saturating_add" } else { "saturating_sub" }
+            "{ let __blood_a = ${av}; let __blood_b = ${bv}; let mut __blood_o = [${zero}; ${sw}usize]; for __blood_k in 0..${sw}usize { __blood_o[__blood_k] = __blood_a[__blood_k].${method}(__blood_b[__blood_k]); } __blood_o }"
+        },
+        .ReduceAdd => {
+            let .Lanes { lane, width: rw } = shape else {
+                fail RustEmitError.Unsupported { item: item.clone(), message: "lane reduce_add expects numeric vector" }
+            }
+            let v = vector_value_expr(m, f, args[0], item)?
+            if compiler.is_float(lane) {
+                "{ let __blood_v = ${v}; let mut __blood_acc = __blood_v[0]; for __blood_k in 1usize..${rw}usize { __blood_acc = __blood_acc + __blood_v[__blood_k]; } __blood_acc }"
+            } else if compiler.is_int(lane) {
+                let zero = scalar_literal(lane, 0u64, item)?
+                "{ let __blood_v = ${v}; let mut __blood_acc = ${zero}; for __blood_k in 0..${rw}usize { __blood_acc = __blood_acc.wrapping_add(__blood_v[__blood_k]); } __blood_acc }"
+            } else {
+                fail RustEmitError.Unsupported { item: item.clone(), message: "lane reduce_add expects numeric vector" }
+            }
+        },
+        .PopCount => {
+            let .Lanes { lane, width: pw } = shape else {
+                fail RustEmitError.Unsupported { item: item.clone(), message: "lane popcount expects int vector" }
+            }
+            if !compiler.is_int(lane) {
+                fail RustEmitError.Unsupported { item: item.clone(), message: "lane popcount expects int vector" }
+            }
+            let v = vector_value_expr(m, f, args[0], item)?
+            let zero = scalar_literal(lane, 0u64, item)?
+            let lane_ty = lane_rust_type(lane, item)?
+            "{ let __blood_v = ${v}; let mut __blood_o = [${zero}; ${pw}usize]; for __blood_k in 0..${pw}usize { __blood_o[__blood_k] = __blood_v[__blood_k].count_ones() as ${lane_ty}; } __blood_o }"
+        },
+        .UDot | .SDot => {
+            let signed = kind is .SDot
+            let ok = if signed {
+                match shape { .Lanes { lane, width } => lane is compiler.BirScalar.I32 && width == 4u32, _ => false }
+            } else {
+                match shape { .Lanes { lane, width } => lane is compiler.BirScalar.U32 && width == 4u32, _ => false }
+            }
+            if !ok {
+                fail RustEmitError.Unsupported { item: item.clone(), message: "lane dot expects simd<u32|i32, 4>" }
+            }
+            let .Lanes { lane, .. } = shape else { fail RustEmitError.Unsupported { item: item.clone(), message: "lane dot expects simd<u32|i32, 4>" } }
+            let lane_ty = lane_rust_type(lane, item)?
+            let av = vector_value_expr(m, f, args[0], item)?
+            let bv = vector_value_expr(m, f, args[1], item)?
+            let cv = vector_value_expr(m, f, args[2], item)?
+            let zero = scalar_literal(lane, 0u64, item)?
+            "{ let __blood_acc = ${av}; let __blood_a = ${bv}; let __blood_b = ${cv}; let mut __blood_o = [${zero}; 4usize]; for __blood_k in 0..4usize { let mut __blood_s = __blood_acc[__blood_k]; for __blood_j in 0..4usize { let __blood_at = __blood_k * 4usize + __blood_j; __blood_s = __blood_s.wrapping_add((__blood_a[__blood_at] as ${lane_ty}).wrapping_mul(__blood_b[__blood_at] as ${lane_ty})); } __blood_o[__blood_k] = __blood_s; } __blood_o }"
+        },
+        .Madd => {
+            let .Lanes { lane, width: mw } = shape else {
+                fail RustEmitError.Unsupported { item: item.clone(), message: "lane madd expects simd<i32, 4|8>" }
+            }
+            if !(lane is compiler.BirScalar.I32 && (mw == 4u32 || mw == 8u32)) {
+                fail RustEmitError.Unsupported { item: item.clone(), message: "lane madd expects simd<i32, 4|8>" }
+            }
+            let av = vector_value_expr(m, f, args[0], item)?
+            let bv = vector_value_expr(m, f, args[1], item)?
+            "{ let __blood_a = ${av}; let __blood_b = ${bv}; let mut __blood_o = [0i32; ${mw}usize]; for __blood_k in 0..${mw}usize { let __blood_i = __blood_k * 2usize; let __blood_p0 = (__blood_a[__blood_i] as i32).wrapping_mul(__blood_b[__blood_i] as i32); let __blood_p1 = (__blood_a[__blood_i + 1usize] as i32).wrapping_mul(__blood_b[__blood_i + 1usize] as i32); __blood_o[__blood_k] = __blood_p0.wrapping_add(__blood_p1); } __blood_o }"
+        },
+        .WidenU8 | .WidenI8 => {
+            let .Lanes { lane, width: ww } = shape else {
+                fail RustEmitError.Unsupported { item: item.clone(), message: "lane widen expects simd<i16, N>" }
+            }
+            if !(lane is compiler.BirScalar.I16) {
+                fail RustEmitError.Unsupported { item: item.clone(), message: "lane widen expects simd<i16, N>" }
+            }
+            let v = vector_value_expr(m, f, args[0], item)?
+            "{ let __blood_v = ${v}; let mut __blood_o = [0i16; ${ww}usize]; for __blood_k in 0..${ww}usize { __blood_o[__blood_k] = __blood_v[__blood_k] as i16; } __blood_o }"
+        },
+        .UsDot => {
+            let .Lanes { lane, width: uw } = shape else {
+                fail RustEmitError.Unsupported { item: item.clone(), message: "lane usdot expects simd<i32, 4|8|16>" }
+            }
+            if !(lane is compiler.BirScalar.I32 && (uw == 4u32 || uw == 8u32 || uw == 16u32)) {
+                fail RustEmitError.Unsupported { item: item.clone(), message: "lane usdot expects simd<i32, 4|8|16>" }
+            }
+            let accv = vector_value_expr(m, f, args[0], item)?
+            let av = vector_value_expr(m, f, args[1], item)?
+            let bv = vector_value_expr(m, f, args[2], item)?
+            "{ let __blood_acc = ${accv}; let __blood_a = ${av}; let __blood_b = ${bv}; let mut __blood_o = [0i32; ${uw}usize]; for __blood_k in 0..${uw}usize { let mut __blood_s = __blood_acc[__blood_k]; for __blood_j in 0..4usize { let __blood_at = __blood_k * 4usize + __blood_j; __blood_s = __blood_s.wrapping_add((__blood_a[__blood_at] as i32).wrapping_mul(__blood_b[__blood_at] as i32)); } __blood_o[__blood_k] = __blood_s; } __blood_o }"
+        },
+        .Compress => {
+            let .Lanes { lane, width: cw } = shape else {
+                fail RustEmitError.Unsupported { item: item.clone(), message: "lane compress expects unsigned vector" }
+            }
+            if !compiler.simd_compress_shape_ok(lane, cw.to_u64()) {
+                fail RustEmitError.Unsupported { item: item.clone(), message: "lane compress expects unsigned vector" }
+            }
+            let vv = vector_value_expr(m, f, args[0], item)?
+            let mv = vector_value_expr(m, f, args[1], item)?
+            let zero = scalar_literal(lane, 0u64, item)?
+            "{ let __blood_v = ${vv}; let __blood_m = ${mv}; let mut __blood_o = [${zero}; ${cw}usize]; let mut __blood_n = 0usize; for __blood_i in 0..${cw}usize { if __blood_m[__blood_i] { __blood_o[__blood_n] = __blood_v[__blood_i]; __blood_n += 1usize; } } __blood_o }"
+        },
+        .Bitcast => {
+            let .Lanes { lane: dl, width: dw } = shape else {
+                fail RustEmitError.Unsupported { item: item.clone(), message: "lane bitcast expects numeric vectors" }
+            }
+            let sty = f.reg_types[args[0].to_u64()]
+            let .Lanes { lane: sl, width: sw } = lane_shape(m, sty, item)? else {
+                fail RustEmitError.Unsupported { item: item.clone(), message: "lane bitcast expects numeric vectors" }
+            }
+            if compiler.bit_width(sl) * sw.to_u64() != compiler.bit_width(dl) * dw.to_u64() {
+                fail RustEmitError.Unsupported { item: item.clone(), message: "lane bitcast total width" }
+            }
+            let src_eb = compiler.bit_width(sl) / 8u64
+            let dst_eb = compiler.bit_width(dl) / 8u64
+            let total = (compiler.bit_width(dl) * dw.to_u64()) / 8u64
+            let sv = vector_value_expr(m, f, args[0], item)?
+            let zero = scalar_literal(dl, 0u64, item)?
+            let dst_ty = lane_rust_type(dl, item)?
+            let code = "{ let __blood_s = ${sv}; let mut __blood_b = [0u8; ${total}usize]; for __blood_i in 0..${sw}usize { let __blood_le = __blood_s[__blood_i].to_le_bytes(); for __blood_j in 0..${src_eb}usize { __blood_b[__blood_i * ${src_eb}usize + __blood_j] = __blood_le[__blood_j]; } } let mut __blood_o = [${zero}; ${dw}usize]; for __blood_i in 0..${dw}usize { __blood_o[__blood_i] = ${dst_ty}::from_le_bytes(["
+            let j = 0u64
+            while j < dst_eb {
+                if j > 0u64 { code.push(", ") }
+                code.push("__blood_b[__blood_i * ${dst_eb}usize + ${j}usize]")
+                j = j + 1u64
+            }
+            code.push("]); } __blood_o }")
+            code
+        },
+        .Load | .LoadSlice | .Store | .StoreSlice => fail RustEmitError.Unsupported { item: item.clone(), message: "lane op shape" },
+    }
+}
+
+priv fn emit_lane_op(m: compiler.BirModule, item: str, f: compiler.BirFunction, dst: Option<u32>, ty: u32, kind: compiler.LaneOpKind, args: Vec<u32>, place: Option<compiler.BirPlace>, bounds: compiler.Bounds, mut out: str) fails { RustEmitError } {
+    match kind {
+        .Load | .LoadSlice => {
+            let .Some(d) = dst else { fail RustEmitError.Unsupported { item: item.clone(), message: "lane load missing dst" } }
+            let expr = emit_lane_load_expr(m, item, f, d, ty, kind, args, bounds)?
+            write_reg_expr(f, m, d, expr, mut out)
+        },
+        .Store | .StoreSlice => {
+            let stmt = lane_op_store_stmt(m, item, f, ty, kind, args, place, bounds)?
+            out.push("    ${stmt}
+")
+        },
+        _ => {
+            let .Some(d) = dst else { fail RustEmitError.Unsupported { item: item.clone(), message: "lane op missing dst" } }
+            let expr = lane_op_value_expr(m, item, f, ty, kind, args, bounds)?
+            write_reg_expr(f, m, d, expr, mut out)
+        },
+    }
+}

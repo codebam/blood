@@ -1,0 +1,248 @@
+namespace blood.rust;
+
+/// The two BIR shapes a lane operation can take: a typed SIMD vector, or the
+/// `[bool; W]` storage BIR uses for `simd<bool, W>` masks.
+@derive(Copy)
+priv enum LaneShape {
+    Lanes { lane: compiler.BirScalar, width: u32 },
+    Mask { width: u32 },
+}
+
+priv fn lane_rust_type(lane: compiler.BirScalar, item: str) -> str fails { RustEmitError } {
+    scalar_type_name(lane) ?? fail RustEmitError.Unsupported { item: item.clone(), message: "type ${compiler.scalar_spelling(lane)}" }
+}
+
+priv fn lane_shape(m: compiler.BirModule, ty: u32, item: str) -> LaneShape fails { RustEmitError } {
+    if ty.to_u64() >= m.types.len() { fail RustEmitError.Malformed { item: item.clone(), at: ty.to_u64() } }
+    match m.types[ty.to_u64()] {
+        .Simd { lane, width } => {
+            if scalar_type_name(lane) is .None {
+                fail RustEmitError.Unsupported { item: item.clone(), message: "type ${compiler.scalar_spelling(lane)}" }
+            }
+            LaneShape.Lanes { lane, width }
+        },
+        .Array { elem, len } => if is_bool_type(m, elem) && len > 0u32 && len <= 64u32 {
+            LaneShape.Mask { width: len }
+        } else {
+            fail RustEmitError.Unsupported { item: item.clone(), message: "simd operation on ${type_description(m, ty)}" }
+        },
+        _ => fail RustEmitError.Unsupported { item: item.clone(), message: "simd operation on ${type_description(m, ty)}" },
+    }
+}
+
+priv fn is_simd_type(m: compiler.BirModule, ty: u32) -> bool {
+    if ty.to_u64() >= m.types.len() { return false }
+    match m.types[ty.to_u64()] {
+        .Simd { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn is_mask_type(m: compiler.BirModule, ty: u32) -> bool {
+    if ty.to_u64() >= m.types.len() { return false }
+    match m.types[ty.to_u64()] {
+        .Array { elem, len } => is_bool_type(m, elem) && len > 0u32 && len <= 64u32,
+        _ => false,
+    }
+}
+
+priv fn is_scalar_array_type(m: compiler.BirModule, ty: u32) -> bool {
+    if ty.to_u64() >= m.types.len() { return false }
+    match m.types[ty.to_u64()] {
+        .Array { elem, .. } => if elem.to_u64() < m.types.len() {
+            match m.types[elem.to_u64()] {
+                .Scalar { .. } => true,
+                _ => false,
+            }
+        } else { false },
+        _ => false,
+    }
+}
+
+priv fn array_value_expr(m: compiler.BirModule, f: compiler.BirFunction, reg: u32, take: bool, item: str) -> str fails { RustEmitError } {
+    match reg_kind(m, f, reg) {
+        .OwnedBox => if take { "r${reg}.take().unwrap()" } else { "(*r${reg}.as_ref().unwrap()).clone()" },
+        .SharedBox | .MutBox => "(*r${reg}.as_deref().unwrap()).clone()",
+        _ => fail RustEmitError.Unsupported { item: item.clone(), message: "scalar array operand kind" },
+    }
+}
+
+priv fn mask_reg_expr(m: compiler.BirModule, f: compiler.BirFunction, reg: u32, item: str) -> str fails { RustEmitError } {
+    let ty = f.reg_types[reg.to_u64()]
+    if !is_mask_type(m, ty) {
+        fail RustEmitError.Unsupported { item: item.clone(), message: "simd mask operand ${type_description(m, ty)}" }
+    }
+    match reg_kind(m, f, reg) {
+        .OwnedBox => "(*r$reg.as_ref().unwrap()).clone()",
+        .SharedBox | .MutBox => "(*r$reg.as_deref().unwrap()).clone()",
+        _ => fail RustEmitError.Unsupported { item: item.clone(), message: "simd mask operand kind" },
+    }
+}
+
+priv fn vector_value_expr(m: compiler.BirModule, f: compiler.BirFunction, reg: u32, item: str) -> str fails { RustEmitError } {
+    let ty = f.reg_types[reg.to_u64()]
+    if is_simd_type(m, ty) { return "r$reg" }
+    if is_mask_type(m, ty) { return mask_reg_expr(m, f, reg, item)? }
+    fail RustEmitError.Unsupported { item: item.clone(), message: "simd operand ${type_description(m, ty)}" }
+}
+
+priv fn lane_slice_source(m: compiler.BirModule, f: compiler.BirFunction, reg: u32, item: str) -> str fails { RustEmitError } {
+    let ty = f.reg_types[reg.to_u64()]
+    if ty.to_u64() >= m.types.len() { fail RustEmitError.Malformed { item: item.clone(), at: ty.to_u64() } }
+    match m.types[ty.to_u64()] {
+        .Slice { .. } => match reg_kind(m, f, reg) {
+            .SharedBox => "(*r$reg.as_ref().unwrap())",
+            .MutBox => "r$reg.as_deref().unwrap()",
+            _ => fail RustEmitError.Unsupported { item: item.clone(), message: "slice operand kind" },
+        },
+        .Str => "${reg_text_ref(m, f, reg, item)?}.as_bytes()",
+        .View { elem } => if elem.to_u64() < m.types.len() && m.types[elem.to_u64()] is .Str {
+            "${reg_text_ref(m, f, reg, item)?}.as_bytes()"
+        } else {
+            fail RustEmitError.Unsupported { item: item.clone(), message: "slice operand type" }
+        },
+        _ => fail RustEmitError.Unsupported { item: item.clone(), message: "slice operand type ${type_description(m, ty)}" },
+    }
+}
+
+priv fn is_lane_cmp(op: compiler.BirBinOp) -> bool {
+    op is .Eq || op is .Ne || op is .Lt || op is .Le || op is .Gt || op is .Ge
+}
+
+priv fn lane_bin_lane_expr(lane: compiler.BirScalar, op: compiler.BirBinOp, l: str, r: str, item: str) -> str fails { RustEmitError } {
+    let width = compiler.bit_width(lane)
+    let int_lane = compiler.is_int(lane)
+    let float_lane = compiler.is_float(lane)
+    let op_name = binary_name(op)
+    match op {
+        .Eq => if int_lane || float_lane { "(${l} == ${r})" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "binary operation ${op_name} on ${compiler.scalar_spelling(lane)}" } },
+        .Ne => if int_lane || float_lane { "(${l} != ${r})" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "binary operation ${op_name} on ${compiler.scalar_spelling(lane)}" } },
+        .Lt => if int_lane || float_lane { "(${l} < ${r})" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "binary operation ${op_name} on ${compiler.scalar_spelling(lane)}" } },
+        .Le => if int_lane || float_lane { "(${l} <= ${r})" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "binary operation ${op_name} on ${compiler.scalar_spelling(lane)}" } },
+        .Gt => if int_lane || float_lane { "(${l} > ${r})" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "binary operation ${op_name} on ${compiler.scalar_spelling(lane)}" } },
+        .Ge => if int_lane || float_lane { "(${l} >= ${r})" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "binary operation ${op_name} on ${compiler.scalar_spelling(lane)}" } },
+        .BitAnd | .BitOr | .BitXor => {
+            if !int_lane { fail RustEmitError.Unsupported { item: item.clone(), message: "binary operation ${op_name} on ${compiler.scalar_spelling(lane)}" } }
+            match op {
+                .BitAnd => "(${l} & ${r})",
+                .BitOr => "(${l} | ${r})",
+                .BitXor => "(${l} ^ ${r})",
+                _ => fail RustEmitError.Unsupported { item: item.clone(), message: "binary operation ${op_name} on ${compiler.scalar_spelling(lane)}" },
+            }
+        },
+        .IntAddChecked => if int_lane { "(${l}.checked_add(${r}).expect(\"integer_overflow\"))" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "binary operation ${op_name} on ${compiler.scalar_spelling(lane)}" } },
+        .IntSubChecked => if int_lane { "(${l}.checked_sub(${r}).expect(\"integer_overflow\"))" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "binary operation ${op_name} on ${compiler.scalar_spelling(lane)}" } },
+        .IntMulChecked => if int_lane { "(${l}.checked_mul(${r}).expect(\"integer_overflow\"))" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "binary operation ${op_name} on ${compiler.scalar_spelling(lane)}" } },
+        .IntDivChecked | .IntDivNonZero => if int_lane { "(${l}.checked_div(${r}).expect(\"division_by_zero or integer_overflow\"))" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "binary operation ${op_name} on ${compiler.scalar_spelling(lane)}" } },
+        .IntRemChecked | .IntRemNonZero => if int_lane { "(${l}.checked_rem(${r}).expect(\"division_by_zero or integer_overflow\"))" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "binary operation ${op_name} on ${compiler.scalar_spelling(lane)}" } },
+        .IntAddWrap | .IntAddNoWrap => if int_lane { "(${l}.wrapping_add(${r}))" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "binary operation ${op_name} on ${compiler.scalar_spelling(lane)}" } },
+        .IntSubWrap | .IntSubNoWrap => if int_lane { "(${l}.wrapping_sub(${r}))" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "binary operation ${op_name} on ${compiler.scalar_spelling(lane)}" } },
+        .IntMulWrap | .IntMulNoWrap => if int_lane { "(${l}.wrapping_mul(${r}))" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "binary operation ${op_name} on ${compiler.scalar_spelling(lane)}" } },
+        .ShlChecked | .ShlInRange => if int_lane {
+            "{ let __blood_shift: u64 = (${r}) as u64; if __blood_shift >= ${width}u64 { panic!(\"shift_out_of_bounds\"); } ${l} << (__blood_shift as u32) }"
+        } else { fail RustEmitError.Unsupported { item: item.clone(), message: "binary operation ${op_name} on ${compiler.scalar_spelling(lane)}" } },
+        .ShrChecked | .ShrInRange => if int_lane {
+            "{ let __blood_shift: u64 = (${r}) as u64; if __blood_shift >= ${width}u64 { panic!(\"shift_out_of_bounds\"); } ${l} >> (__blood_shift as u32) }"
+        } else { fail RustEmitError.Unsupported { item: item.clone(), message: "binary operation ${op_name} on ${compiler.scalar_spelling(lane)}" } },
+        .ShlWrap => if int_lane { "(${l}.wrapping_shl(${r} as u32))" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "binary operation ${op_name} on ${compiler.scalar_spelling(lane)}" } },
+        .ShrWrap => if int_lane { "(${l}.wrapping_shr(${r} as u32))" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "binary operation ${op_name} on ${compiler.scalar_spelling(lane)}" } },
+        .FloatAdd => if float_lane { "(${l} + ${r})" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "binary operation ${op_name} on ${compiler.scalar_spelling(lane)}" } },
+        .FloatSub => if float_lane { "(${l} - ${r})" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "binary operation ${op_name} on ${compiler.scalar_spelling(lane)}" } },
+        .FloatMul => if float_lane { "(${l} * ${r})" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "binary operation ${op_name} on ${compiler.scalar_spelling(lane)}" } },
+        .FloatDiv => if float_lane { "(${l} / ${r})" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "binary operation ${op_name} on ${compiler.scalar_spelling(lane)}" } },
+        .FloatRem => if float_lane { "(${l} % ${r})" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "binary operation ${op_name} on ${compiler.scalar_spelling(lane)}" } },
+        _ => fail RustEmitError.Unsupported { item: item.clone(), message: "binary operation ${op_name} on ${compiler.scalar_spelling(lane)}" },
+    }
+}
+
+priv fn lane_binary_expr(m: compiler.BirModule, f: compiler.BirFunction, ty: u32, op: compiler.BirBinOp, lhs: u32, rhs: u32, item: str) -> str fails { RustEmitError } {
+    let shape = lane_shape(m, ty, item)?
+    let l = vector_value_expr(m, f, lhs, item)?
+    let r = vector_value_expr(m, f, rhs, item)?
+    match shape {
+        .Lanes { lane, width } => {
+            let zero = scalar_literal(lane, 0u64, item)?
+            let body = lane_bin_lane_expr(lane, op, "__blood_a", "__blood_b", item)?
+            if is_lane_cmp(op) {
+                "{ let __blood_l = ${l}; let __blood_r = ${r}; let mut __blood_o = [false; ${width}usize]; for __blood_k in 0..${width}usize { let __blood_a = __blood_l[__blood_k]; let __blood_b = __blood_r[__blood_k]; __blood_o[__blood_k] = ${body}; } __blood_o }"
+            } else {
+                "{ let __blood_l = ${l}; let __blood_r = ${r}; let mut __blood_o = [${zero}; ${width}usize]; for __blood_k in 0..${width}usize { let __blood_a = __blood_l[__blood_k]; let __blood_b = __blood_r[__blood_k]; __blood_o[__blood_k] = ${body}; } __blood_o }"
+            }
+        },
+        .Mask { width } => {
+            let op_name = binary_name(op)
+            let body = match op {
+                .Eq => "(__blood_a == __blood_b)",
+                .Ne => "(__blood_a != __blood_b)",
+                .BitAnd => "(__blood_a & __blood_b)",
+                .BitOr => "(__blood_a | __blood_b)",
+                .BitXor => "(__blood_a ^ __blood_b)",
+                _ => fail RustEmitError.Unsupported { item: item.clone(), message: "binary operation ${op_name} on ${type_description(m, ty)}" },
+            }
+            "{ let __blood_l = ${l}; let __blood_r = ${r}; let mut __blood_o = [false; ${width}usize]; for __blood_k in 0..${width}usize { let __blood_a = __blood_l[__blood_k]; let __blood_b = __blood_r[__blood_k]; __blood_o[__blood_k] = ${body}; } __blood_o }"
+        },
+    }
+}
+
+priv fn lane_rotate_expr(m: compiler.BirModule, f: compiler.BirFunction, ty: u32, op: compiler.BirBinOp, lhs: u32, rhs: u32, item: str) -> str fails { RustEmitError } {
+    let op_name = binary_name(op)
+    let .Lanes { lane, width } = lane_shape(m, ty, item)? else {
+        fail RustEmitError.Unsupported { item: item.clone(), message: "binary operation ${op_name} on ${type_description(m, ty)}" }
+    }
+    if !compiler.is_int(lane) {
+        fail RustEmitError.Unsupported { item: item.clone(), message: "binary operation ${op_name} on ${type_description(m, ty)}" }
+    }
+    let zero = scalar_literal(lane, 0u64, item)?
+    let method = if op is .RotateLeft { "rotate_left" } else { "rotate_right" }
+    "{ let __blood_v = r${lhs}; let __blood_a = r${rhs} as u32; let mut __blood_o = [${zero}; ${width}usize]; for __blood_k in 0..${width}usize { __blood_o[__blood_k] = __blood_v[__blood_k].${method}(__blood_a); } __blood_o }"
+}
+
+priv fn lane_unary_expr(m: compiler.BirModule, f: compiler.BirFunction, ty: u32, op: compiler.BirUnaryOp, src: u32, item: str) -> str fails { RustEmitError } {
+    let shape = lane_shape(m, ty, item)?
+    let op_name = unary_name(op)
+    let v = vector_value_expr(m, f, src, item)?
+    match shape {
+        .Mask { width } => {
+            if !(op is .BoolNot) {
+                fail RustEmitError.Unsupported { item: item.clone(), message: "unary operation ${op_name} on ${type_description(m, ty)}" }
+            }
+            "{ let __blood_v = ${v}; let mut __blood_o = [false; ${width}usize]; for __blood_k in 0..${width}usize { __blood_o[__blood_k] = !__blood_v[__blood_k]; } __blood_o }"
+        },
+        .Lanes { lane, width } => {
+            let zero = scalar_literal(lane, 0u64, item)?
+            let body = match op {
+                .BitNot => if compiler.is_int(lane) { "!__blood_a" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "unary operation ${op_name} on ${type_description(m, ty)}" } },
+                .FloatNeg => if compiler.is_float(lane) { "-__blood_a" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "unary operation ${op_name} on ${type_description(m, ty)}" } },
+                .IntNegChecked => if compiler.is_signed_int(lane) { "__blood_a.checked_neg().expect(\"integer_overflow\")" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "unary operation ${op_name} on ${type_description(m, ty)}" } },
+                .IntNegWrap | .IntNegNoWrap => if compiler.is_signed_int(lane) { "__blood_a.wrapping_neg()" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "unary operation ${op_name} on ${type_description(m, ty)}" } },
+                _ => fail RustEmitError.Unsupported { item: item.clone(), message: "unary operation ${op_name} on ${type_description(m, ty)}" },
+            }
+            "{ let __blood_v = ${v}; let mut __blood_o = [${zero}; ${width}usize]; for __blood_k in 0..${width}usize { let __blood_a = __blood_v[__blood_k]; __blood_o[__blood_k] = ${body}; } __blood_o }"
+        },
+    }
+}
+
+priv fn lane_splat_expr(m: compiler.BirModule, ty: u32, src: u32, item: str) -> str fails { RustEmitError } {
+    let shape = lane_shape(m, ty, item)?
+    match shape {
+        .Lanes { lane, width } => {
+            let _ = lane_rust_type(lane, item)?
+            "[r${src}; ${width}usize]"
+        },
+        .Mask { width } => "[r${src}; ${width}usize]",
+    }
+}
+
+priv fn lane_get_expr(m: compiler.BirModule, f: compiler.BirFunction, ty: u32, src: u32, index: u32, bounds: compiler.Bounds, item: str) -> str fails { RustEmitError } {
+    let shape = lane_shape(m, ty, item)?
+    let v = vector_value_expr(m, f, src, item)?
+    let width: u32 = match shape {
+        .Lanes { width, .. } => width,
+        .Mask { width } => width,
+    }
+    if bounds is .Proved {
+        "{ let __blood_v = ${v}; __blood_v[r${index} as usize] }"
+    } else {
+        "{ let __blood_v = ${v}; let __blood_i = r${index} as usize; assert!(__blood_i < ${width}usize, \"bounds_check\"); __blood_v[__blood_i] }"
+    }
+}

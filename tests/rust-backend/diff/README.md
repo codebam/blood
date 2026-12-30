@@ -31,7 +31,7 @@ Fixtures are standalone .blood scripts under fixtures/, one directory per group:
 
 | Group | Focus |
 |---|---|
-| scalar | u64 and i64 arithmetic, comparisons, booleans, entry exit status |
+| scalar | u64 and i64 arithmetic, comparisons, booleans, entry exit status, bit intrinsics, SIMD lanes/masks, float lane math |
 | control | if/else arms, stateful loops, while loops, direct/nested calls |
 | aggregate | owned structs, enum payloads and consuming matches |
 | effects | fails sets, fail, catch, ?? defaults, needs propagation |

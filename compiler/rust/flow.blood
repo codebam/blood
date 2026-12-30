@@ -397,18 +397,37 @@ priv fn emit_inst(m: compiler.BirModule, item: str, f: compiler.BirFunction, bi:
         },
         .Copy { dst, src } => {
             let take = (inst.ownership is .Some(.CopyReg { src: .Consume, .. })) || dead_register(m, f, bi, ii, src)
-            let raw = reg_raw_copy(m, f, src, take, item)?
+            let dty = f.reg_types[dst.to_u64()]
+            let sty = f.reg_types[src.to_u64()]
+            let raw = if is_simd_type(m, dty) && is_scalar_array_type(m, sty) {
+                array_value_expr(m, f, src, take, item)?
+            } else {
+                reg_raw_copy(m, f, src, take, item)?
+            }
             write_reg_expr(f, m, dst, raw, mut out)
         },
         .Unary { dst, ty, op, src } => {
-            let expr = unary_expr(m, ty, op, src, item)?
-            out.push("    r$dst = $expr;
-")
+            let expr = unary_expr(m, f, ty, op, src, item)?
+            write_reg_expr(f, m, dst, expr, mut out)
         },
         .Binary { dst, operand_ty, op, lhs, rhs } => {
-            let expr = binary_expr(m, operand_ty, op, lhs, rhs, item)?
-            out.push("    r$dst = $expr;
-")
+            let expr = binary_expr(m, f, operand_ty, op, lhs, rhs, item)?
+            write_reg_expr(f, m, dst, expr, mut out)
+        },
+        .LaneBinary { dst, ty, op, lhs, rhs } => {
+            let expr = lane_binary_expr(m, f, ty, op, lhs, rhs, item)?
+            write_reg_expr(f, m, dst, expr, mut out)
+        },
+        .LaneSplat { dst, ty, src } => {
+            let expr = lane_splat_expr(m, ty, src, item)?
+            write_reg_expr(f, m, dst, expr, mut out)
+        },
+        .LaneGet { dst, ty, src, index, bounds } => {
+            let expr = lane_get_expr(m, f, ty, src, index, bounds, item)?
+            write_reg_expr(f, m, dst, expr, mut out)
+        },
+        .LaneOp { dst, ty, kind, args, place, bounds } => {
+            emit_lane_op(m, item, f, dst, ty, kind, args, place, bounds, mut out)?
         },
         .Cast { dst, src_ty, dst_ty, kind, src } => {
             let expr = cast_expr(m, src_ty, dst_ty, kind, src, item)?
@@ -899,7 +918,7 @@ priv fn emit_inst(m: compiler.BirModule, item: str, f: compiler.BirFunction, bi:
             out.push("    blood_rust_runtime::${helper}(${acc.ro}, r$index, r$value);\n")
         },
         .QuoteDef { .. }
-        | .LaneBinary { .. } | .LaneSplat { .. } | .LaneGet { .. } | .LaneOp { .. } | .ContractBegin { .. }
+        | .ContractBegin { .. }
         | .ContractEnd { .. } | .TraceFail { .. } | .MonotonicNs { .. }
         | .WallNs { .. } | .PerfCounter { .. } | .TestCheck { .. } | .SiteHere { .. } | .HostIo { .. }
         | .ConstructRec { .. } | .TakeRec { .. } | .ReadRecTag { .. }

@@ -1,0 +1,81 @@
+// diff: expect-exit 111
+// SIMD vector lanes, masks, swizzles, alignments and memory forms lower to safe fixed-array Rust.
+priv fn dynamic_align(a: simd<u8, 16>, b: simd<u8, 16>, k: u32) -> simd<u8, 16> {
+    std.simd.u8x16.alignr(a, b, k)
+}
+
+pub fn main() -> u8 {
+    let a: [u8; 16] = [0u8,1u8,2u8,3u8,4u8,5u8,6u8,7u8,8u8,9u8,10u8,11u8,12u8,13u8,14u8,15u8]
+    let v: simd<u8, 16> = std.simd.u8x16.from_array(a)
+    let rev: [u8; 16] = [15u8,14u8,13u8,12u8,11u8,10u8,9u8,8u8,7u8,6u8,5u8,4u8,3u8,2u8,1u8,0u8]
+    let iv: simd<u8, 16> = std.simd.u8x16.from_array(rev)
+    let swa: [u8; 16] = std.simd.u8x16.to_array(std.simd.u8x16.swizzle(v, iv))
+    let ala: [u8; 16] = std.simd.u8x16.to_array(std.simd.u8x16.alignr(std.simd.u8x16.splat(0x11u8), v, 3u32))
+    let dyna: [u8; 16] = std.simd.u8x16.to_array(dynamic_align(v, std.simd.u8x16.splat(0x77u8), 5u32))
+    let mask: simd<bool, 16> = v < std.simd.u8x16.splat(8u8)
+    let m2: simd<bool, 16> = v > std.simd.u8x16.splat(5u8)
+    let sela: [u8; 16] = std.simd.u8x16.to_array(std.simd.u8x16.select(mask, v, std.simd.u8x16.splat(0xAAu8)))
+    let comp: [u8; 16] = std.simd.u8x16.to_array(std.simd.u8x16.compress(v, mask))
+    let pca: [u8; 16] = std.simd.u8x16.to_array(std.simd.u8x16.popcount(v))
+    let ra: u8 = std.simd.u8x16.reduce_add(v)
+    let saa: [u8; 16] = std.simd.u8x16.to_array(std.simd.u8x16.sat_add(std.simd.u8x16.splat(250u8), std.simd.u8x16.splat(20u8)))
+    let ssa: [u8; 16] = std.simd.u8x16.to_array(std.simd.u8x16.sat_sub(std.simd.u8x16.splat(3u8), std.simd.u8x16.splat(10u8)))
+    let dst: [u8; 16] = [0u8; 16]
+    std.simd.u8x16.store_slice(v, mut dst, 0u64)
+    let db: [u8; 16] = [0u8; 16]
+    std.simd.u8x16.store(v, mut db, 0u64)
+    let loaded: [u8; 16] = std.simd.u8x16.to_array(std.simd.u8x16.load(db, 0u64))
+    let ok_masks = mask.bitmask() == 0x00FFu32
+        && m2.bitmask() == 0xFFC0u32
+        && (mask & m2).bitmask() == 0x00C0u32
+        && (mask | m2).bitmask() == 0xFFFFu32
+        && (mask ^ m2).bitmask() == 0xFF3Fu32
+        && (mask == m2).bitmask() == 0x00C0u32
+        && (mask != m2).bitmask() == 0xFF3Fu32
+        && (!mask).bitmask() == 0xFF00u32
+        && std.simd.boolx16.splat(true).bitmask() == 0xFFFFu32
+        && std.simd.boolx16.to_array(mask)[3] && mask.lane(3u64)
+        && std.simd.boolx16.from_array(std.simd.boolx16.to_array(mask)).bitmask() == 0x00FFu32
+
+    let ua: [u32; 4] = [0x8000_0001u32, 2u32, 3u32, 4u32]
+    let ub: [u32; 4] = [1u32, 2u32, 3u32, 4u32]
+    let u: simd<u32, 4> = std.simd.u32x4.from_array(ua)
+    let w: simd<u32, 4> = std.simd.u32x4.from_array(ub)
+    let rotl: [u32; 4] = std.simd.u32x4.to_array(std.simd.u32x4.rotate_left(u, 33u32))
+    let rotr: [u32; 4] = std.simd.u32x4.to_array(std.simd.u32x4.rotate_right(u, 1u32))
+    let addw: [u32; 4] = std.simd.u32x4.to_array(std.simd.u32x4.wrapping_add(u, std.simd.u32x4.splat(0xFFFF_FFFFu32)))
+    let red: u32 = std.simd.u32x4.reduce_add(u)
+    let pc32: [u32; 4] = std.simd.u32x4.to_array(std.simd.u32x4.popcount(u))
+
+    let src: [u32; 8] = [11u32, 22u32, 33u32, 44u32, 55u32, 66u32, 77u32, 88u32]
+    let sld: [u32; 4] = std.simd.u32x4.to_array(std.simd.u32x4.load_slice(src, 4u64))
+    let sst: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+    std.simd.u32x4.store_slice(std.simd.u32x4.splat(0x1122_3344u32), mut sst, 0u64)
+
+    let bytes: [u8; 64] = [
+        0u8,1u8,2u8,3u8,4u8,5u8,6u8,7u8,8u8,9u8,10u8,11u8,12u8,13u8,14u8,15u8,
+        16u8,17u8,18u8,19u8,20u8,21u8,22u8,23u8,24u8,25u8,26u8,27u8,28u8,29u8,30u8,31u8,
+        32u8,33u8,34u8,35u8,36u8,37u8,38u8,39u8,40u8,41u8,42u8,43u8,44u8,45u8,46u8,47u8,
+        48u8,49u8,50u8,51u8,52u8,53u8,54u8,55u8,56u8,57u8,58u8,59u8,60u8,61u8,62u8,63u8,
+    ]
+    let v64: simd<u8, 64> = std.simd.u8x64.from_array(bytes)
+    let bm64: u64 = (v64 != std.simd.u8x64.splat(0u8)).bitmask()
+    let lt64: u64 = (v64 < std.simd.u8x64.splat(37u8)).bitmask()
+    let al64: [u8; 64] = std.simd.u8x64.to_array(std.simd.u8x64.alignr(v64, std.simd.u8x64.splat(9u8), 63u32))
+
+    let ok = swa[0] == 15u8 && swa[15] == 0u8
+        && ala[0] == 0x11u8 && ala[15] == 2u8
+        && dyna[0] == 5u8 && dyna[15] == 0x77u8
+        && sela[0] == 0u8 && sela[15] == 0xAAu8
+        && comp[0] == 0u8 && comp[7] == 7u8 && comp[15] == 0u8
+        && pca[3] == 2u8 && ra == 120u8
+        && saa[0] == 255u8 && ssa[0] == 0u8
+        && dst[5] == 5u8 && db[9] == 9u8 && loaded[14] == 14u8
+        && ok_masks
+        && rotl[0] == 3u32 && rotr[0] == 0xC000_0000u32
+        && addw[0] == 0x8000_0000u32 && red == 0x8000_000Au32 && pc32[0] == 2u32
+        && sld[0] == 55u32 && sld[3] == 88u32 && sst[0] == 0x1122_3344u32
+        && bm64 == 0xFFFF_FFFF_FFFF_FFFEu64 && lt64 == 0x1F_FFFF_FFFFu64
+        && al64[0] == 63u8 && al64[1] == 9u8 && al64[63] == 9u8
+    if ok { 111u8 } else { 0u8 }
+}

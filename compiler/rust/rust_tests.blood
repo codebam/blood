@@ -1144,3 +1144,89 @@ pub fn str_clone_val(data: u64, len: u64, cap: u64) -> (u64, u64, u64) { (data, 
         assert text.contains("blood_rust_runtime::Text::from(\"beta\")")
     }
 }
+
+
+test "rust emit: simd vector types and lane operations emit safe Rust arrays" {
+    let m = compiler.empty_module()
+    m.types = [
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U8 },        // 0
+        compiler.BirTypeNode.Simd { lane: compiler.BirScalar.U8, width: 16 }, // 1
+        compiler.BirTypeNode.Bool,                                             // 2
+        compiler.BirTypeNode.Array { elem: 2u32, len: 16u32 },                // 3 bool mask
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U64 },       // 4
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.F32 },       // 5
+        compiler.BirTypeNode.Simd { lane: compiler.BirScalar.F32, width: 4 }, // 6
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U32 },       // 7
+        compiler.BirTypeNode.Simd { lane: compiler.BirScalar.U32, width: 4 }, // 8
+    ]
+    assert basic_type(m, 1u32, "t")? == "[u8; 16]"
+    assert basic_type(m, 6u32, "t")? == "[f32; 4]"
+    assert zero_expr(m, 1u32, "t")? == "[0u8; 16]"
+    assert zero_expr(m, 6u32, "t")?.contains("f32::from_bits(0x00000000u32)")
+    let f = compiler.BirFunction {
+        def: 0, always_inline: false, budget: Option.None, overflow: Option.None,
+        params: [], return_type: 0u32, slots: [],
+        reg_types: [1u32, 1u32, 3u32, 0u32, 1u32, 4u32, 6u32, 8u32, 7u32, 3u32, 7u32, 1u32, 8u32, 3u32],
+        uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [], blocks: [],
+    }
+    assert lane_splat_expr(m, 1u32, 3u32, "t")? == "[r3; 16usize]"
+    let cmp = lane_binary_expr(m, f, 1u32, compiler.BirBinOp.Eq, 0u32, 1u32, "t")?
+    assert cmp.contains("(__blood_a == __blood_b)")
+    assert cmp.contains("let mut __blood_o = [false; 16usize];")
+    let get = lane_get_expr(m, f, 1u32, 0u32, 5u32, compiler.Bounds.Checked, "t")?
+    assert get.contains("assert!(__blood_i < 16usize, \"bounds_check\");")
+    let neg = lane_unary_expr(m, f, 6u32, compiler.BirUnaryOp.FloatNeg, 6u32, "t")?
+    assert neg.contains("= -__blood_a;")
+    let rot = lane_rotate_expr(m, f, 8u32, compiler.BirBinOp.RotateRight, 7u32, 8u32, "t")?
+    assert rot.contains("__blood_v[__blood_k].rotate_right(__blood_a)")
+    assert rot.contains("let __blood_a = r8 as u32;")
+}
+
+test "rust emit: simd bitcast, movemask and from_bitmask emit lane-mask Rust" {
+    let m = compiler.empty_module()
+    m.types = [
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U8 },        // 0
+        compiler.BirTypeNode.Simd { lane: compiler.BirScalar.U8, width: 16 }, // 1
+        compiler.BirTypeNode.Bool,                                             // 2
+        compiler.BirTypeNode.Array { elem: 2u32, len: 16u32 },                // 3
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U32 },       // 4
+        compiler.BirTypeNode.Simd { lane: compiler.BirScalar.U32, width: 4 }, // 5
+    ]
+    let f = compiler.BirFunction {
+        def: 0, always_inline: false, budget: Option.None, overflow: Option.None,
+        params: [], return_type: 0u32, slots: [],
+        reg_types: [1u32, 5u32, 4u32, 3u32], uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [], blocks: [],
+    }
+    let bitcast = ""
+    emit_lane_op(m, "t", f, .Some(1u32), 5u32, compiler.LaneOpKind.Bitcast, [0u32], .None, compiler.Bounds.Proved, mut bitcast)?
+    assert bitcast.contains("r1 = { let __blood_s = r0;")
+    assert bitcast.contains("__blood_s[__blood_i].to_le_bytes()")
+    assert bitcast.contains("u32::from_le_bytes([__blood_b[__blood_i * 4usize + 0usize], __blood_b[__blood_i * 4usize + 1usize], __blood_b[__blood_i * 4usize + 2usize], __blood_b[__blood_i * 4usize + 3usize]])")
+    let mask = ""
+    emit_lane_op(m, "t", f, .Some(3u32), 3u32, compiler.LaneOpKind.FromBitmask, [2u32], .None, compiler.Bounds.Proved, mut mask)?
+    assert mask.contains("r3 = Some({ let __blood_bits = r2 as u64;")
+    assert mask.contains("((__blood_bits >> (__blood_k as u32)) & 1u64) != 0u64")
+    let movemask = ""
+    emit_lane_op(m, "t", f, .Some(2u32), 3u32, compiler.LaneOpKind.Movemask, [3u32], .None, compiler.Bounds.Proved, mut movemask)?
+    assert movemask.contains("let __blood_m = (*r3.as_ref().unwrap()).clone();")
+    assert movemask.contains("__blood_bits |= 1u32 << __blood_k;")
+}
+
+test "rust emit: scalar rotations and leading zeros emit integer intrinsics" {
+    let m = compiler.empty_module()
+    m.types = [
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U64 }, // 0
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U32 }, // 1
+    ]
+    let f = compiler.BirFunction {
+        def: 0, always_inline: false, budget: Option.None, overflow: Option.None,
+        params: [], return_type: 0u32, slots: [], reg_types: [0u32, 0u32, 0u32],
+        uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [], blocks: [],
+    }
+    let lz = unary_expr(m, f, 0u32, compiler.BirUnaryOp.LeadingZeros, 0u32, "t")?
+    assert lz == "r0.leading_zeros() as u64"
+    let rr = binary_expr(m, f, 0u32, compiler.BirBinOp.RotateRight, 1u32, 2u32, "t")?
+    assert rr == "r1.rotate_right(r2 as u32)"
+    let rl = binary_expr(m, f, 0u32, compiler.BirBinOp.RotateLeft, 1u32, 2u32, "t")?
+    assert rl == "r1.rotate_left(r2 as u32)"
+}

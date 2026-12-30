@@ -1,0 +1,95 @@
+// diff: expect-exit 112
+// Integer dot products, saturating math, widening/lane counts and IEEE float lane math.
+pub fn main() -> u8 {
+    let ia: [i8; 16] = [-128i8,-64i8,-1i8,0i8,1i8,2i8,7i8,8i8,9i8,10i8,11i8,12i8,13i8,14i8,15i8,127i8]
+    let ib: [i8; 16] = [1i8,2i8,3i8,4i8,5i8,6i8,7i8,8i8,9i8,10i8,11i8,12i8,13i8,14i8,15i8,16i8]
+    let iv: simd<i8, 16> = std.simd.i8x16.from_array(ia)
+    let iw: simd<i8, 16> = std.simd.i8x16.from_array(ib)
+    let isa: [i8; 16] = std.simd.i8x16.to_array(std.simd.i8x16.sat_add(iv, iw))
+    let iss: [i8; 16] = std.simd.i8x16.to_array(std.simd.i8x16.sat_sub(iv, iw))
+    let ira: i8 = std.simd.i8x16.reduce_add(iv)
+    let isel: [i8; 16] = std.simd.i8x16.to_array(std.simd.i8x16.select(iv < iw, iv, iw))
+    let i32a: [i32; 4] = [10i32, 20i32, 30i32, 40i32]
+    let iacc: simd<i32, 4> = std.simd.i32x4.from_array(i32a)
+    let sd: [i32; 4] = std.simd.i32x4.to_array(std.simd.i8x16.sdot(iacc, iv, iw))
+
+    let ua: [u8; 16] = [1u8,2u8,3u8,4u8,5u8,6u8,7u8,8u8,9u8,10u8,11u8,12u8,13u8,14u8,15u8,16u8]
+    let ub: [u8; 16] = [16u8,15u8,14u8,13u8,12u8,11u8,10u8,9u8,8u8,7u8,6u8,5u8,4u8,3u8,2u8,1u8]
+    let uv: simd<u8, 16> = std.simd.u8x16.from_array(ua)
+    let uw: simd<u8, 16> = std.simd.u8x16.from_array(ub)
+    let u32a: [u32; 4] = [1u32, 2u32, 3u32, 4u32]
+    let uacc: simd<u32, 4> = std.simd.u32x4.from_array(u32a)
+    let ud: [u32; 4] = std.simd.u32x4.to_array(std.simd.u8x16.udot(uacc, uv, uw))
+    let usd: [i32; 4] = std.simd.i32x4.to_array(std.simd.u8x16.usdot(iacc, uv, iv))
+
+    let sa: [i16; 8] = [30000i16, -30000i16, 1i16, -1i16, 2i16, -2i16, 3i16, -3i16]
+    let sb: [i16; 8] = [30000i16, 30000i16, 2i16, 2i16, -3i16, -3i16, 4i16, 4i16]
+    let sv: simd<i16, 8> = std.simd.i16x8.from_array(sa)
+    let sw: simd<i16, 8> = std.simd.i16x8.from_array(sb)
+    let ssat: [i16; 8] = std.simd.i16x8.to_array(std.simd.i16x8.sat_add(sv, sw))
+    let ssb: [i16; 8] = std.simd.i16x8.to_array(std.simd.i16x8.sat_sub(sv, sw))
+    let sred: i16 = std.simd.i16x8.reduce_add(sv)
+    let md: [i32; 4] = std.simd.i32x4.to_array(std.simd.i16x8.madd(sv, sw))
+
+    let u32a2: [u8; 32] = [0u8,1u8,2u8,3u8,4u8,5u8,6u8,7u8,8u8,9u8,10u8,11u8,12u8,13u8,14u8,15u8,16u8,17u8,18u8,19u8,20u8,21u8,22u8,23u8,24u8,25u8,26u8,27u8,28u8,29u8,30u8,31u8]
+    let idx32: [u8; 32] = [15u8,14u8,13u8,12u8,11u8,10u8,9u8,8u8,7u8,6u8,5u8,4u8,3u8,2u8,1u8,0u8,15u8,14u8,13u8,12u8,11u8,10u8,9u8,8u8,7u8,6u8,5u8,4u8,3u8,2u8,1u8,0u8]
+    let v32: simd<u8, 32> = std.simd.u8x32.from_array(u32a2)
+    let v32i: simd<u8, 32> = std.simd.u8x32.from_array(idx32)
+    let sw32: [u8; 32] = std.simd.u8x32.to_array(std.simd.u8x32.swizzle(v32, v32i))
+    let al32: [u8; 32] = std.simd.u8x32.to_array(std.simd.u8x32.alignr(v32, v32, 5u32))
+    let m32: simd<bool, 32> = v32 < std.simd.u8x32.splat(16u8)
+    let comp32: [u8; 32] = std.simd.u8x32.to_array(std.simd.u8x32.compress(v32, m32))
+    let ib32: [i8; 32] = [-1i8,2i8,-3i8,4i8,-5i8,6i8,-7i8,8i8,-1i8,2i8,-3i8,4i8,-5i8,6i8,-7i8,8i8,-1i8,2i8,-3i8,4i8,-5i8,6i8,-7i8,8i8,-1i8,2i8,-3i8,4i8,-5i8,6i8,-7i8,8i8]
+    let iv32: simd<i8, 32> = std.simd.i8x32.from_array(ib32)
+    let pc32: [i8; 32] = std.simd.i8x32.to_array(std.simd.i8x32.popcount(iv32))
+    let red32: i8 = std.simd.i8x32.reduce_add(iv32)
+
+    let qa: [u64; 2] = [0x8000_0000_0000_0001u64, 7u64]
+    let qv: simd<u64, 2> = std.simd.u64x2.from_array(qa)
+    let qrl: [u64; 2] = std.simd.u64x2.to_array(std.simd.u64x2.rotate_left(qv, 1u64))
+    let qrr: [u64; 2] = std.simd.u64x2.to_array(std.simd.u64x2.rotate_right(qv, 65u64))
+
+    let fa: [f32; 4] = [1.5f32, -2.25f32, 0.0f32, 3.0f32]
+    let fb: [f32; 4] = [2.0f32, 4.0f32, -0.0f32, 0.5f32]
+    let fc: [f32; 4] = [0.25f32, -1.0f32, 1.0f32, 2.0f32]
+    let fv: simd<f32, 4> = std.simd.f32x4.from_array(fa)
+    let fw: simd<f32, 4> = std.simd.f32x4.from_array(fb)
+    let fx: simd<f32, 4> = std.simd.f32x4.from_array(fc)
+    let ffma: [f32; 4] = std.simd.f32x4.to_array(std.simd.f32x4.fma(fv, fw, fx))
+    let fadd: [f32; 4] = std.simd.f32x4.to_array(std.simd.f32x4.add(fv, fw))
+    let fsub: [f32; 4] = std.simd.f32x4.to_array(std.simd.f32x4.sub(fv, fw))
+    let fmul: [f32; 4] = std.simd.f32x4.to_array(std.simd.f32x4.mul(fv, fw))
+    let fdiv: [f32; 4] = std.simd.f32x4.to_array(std.simd.f32x4.div(fv, fw))
+    let fneg: [f32; 4] = std.simd.f32x4.to_array(std.simd.f32x4.neg(fv))
+    let fmin: [f32; 4] = std.simd.f32x4.to_array(std.simd.f32x4.min(fv, fw))
+    let fsel: simd<bool, 4> = fv < fw
+    let fsela: [f32; 4] = std.simd.f32x4.to_array(std.simd.f32x4.select(fsel, fv, fw))
+    let fred: f32 = std.simd.f32x4.reduce_add(fv)
+
+    let da: [f64; 2] = [1.5f64, -2.0f64]
+    let db: [f64; 2] = [2.0f64, 3.0f64]
+    let dc: [f64; 2] = [0.25f64, 1.0f64]
+    let dv: simd<f64, 2> = std.simd.f64x2.from_array(da)
+    let dw: simd<f64, 2> = std.simd.f64x2.from_array(db)
+    let dx: simd<f64, 2> = std.simd.f64x2.from_array(dc)
+    let dfma: [f64; 2] = std.simd.f64x2.to_array(std.simd.f64x2.fma(dv, dw, dx))
+    let dneg: [f64; 2] = std.simd.f64x2.to_array(std.simd.f64x2.neg(dv))
+    let dred: f64 = std.simd.f64x2.reduce_add(dv)
+
+    let ok = isa[0] == -127i8 && isa[15] == 127i8
+        && iss[0] == -128i8 && iss[15] == 111i8
+        && ira == 36i8 && isel[5] == 2i8 && sd[0] == -249i32
+        && ud[0] == 141u32 && usd[0] == -249i32
+        && ssat[0] == 32767i16 && ssb[0] == 0i16 && sred == 0i16
+        && md[0] == 0i32 && md[3] == 0i32
+        && sw32[0] == 15u8 && sw32[16] == 31u8 && al32[0] == 5u8
+        && comp32[0] == 0u8 && comp32[15] == 15u8 && comp32[20] == 0u8
+        && pc32[0] == 8i8 && red32 == 16i8
+        && qrl[0] == 3u64 && qrr[0] == 0xC000_0000_0000_0000u64 && qrr[1] == 0x8000_0000_0000_0003u64
+        && ffma[0] == 3.25f32 && ffma[1] == -10.0f32
+        && fadd[1] == 1.75f32 && fsub[0] == -0.5f32 && fmul[1] == -9.0f32 && fdiv[0] == 0.75f32
+        && fneg[0] == -1.5f32 && fmin[2].to_bits() == 0x8000_0000u32
+        && fsela[3] == 0.5f32 && fred == 2.25f32
+        && dfma[0] == 3.25f64 && dneg[1] == 2.0f64 && dred == -0.5f64
+    if ok { 112u8 } else { 0u8 }
+}
