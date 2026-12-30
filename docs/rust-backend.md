@@ -18,18 +18,113 @@ partial source file and no fallback to native execution.
 ## Optional host boundary (Linux/glibc, x86-64 or AArch64)
 
 The emitter recognizes fixed non-variadic signatures, not arbitrary foreign symbols.
+All foreign declarations and unsafe calls live in a separately built trusted crate
+generated from `tools/gen-rust-host.blood`; generated application Rust stays under
+`#![forbid(unsafe_code)]`.
+
+Process and stdio:
 `artery_sys_flush_stdio() -> void` calls C `fflush(stdout)` then `fflush(stderr)`,
 ignoring both results; `artery_sys_exit_now(i32) -> void` calls `_exit` without
 another flush, destructors or `atexit` handlers. Neither operation uses Rust's
 stream buffers or normal process exit.
+`artery_sys_eprint_raw(@ptr [u8], u64) -> void` writes exactly the requested bytes to
+glibc's `stderr` with `fwrite` and flushes it; zero length writes nothing.
 
-For Unix-domain sockets, `artery_sys_unix_connect` borrows a checked C string
-for one call, creates a close-on-exec socket, retries interrupted connects and
-returns the descriptor or negative errno. The crate owns successful sockets;
-`artery_sys_fd_close` consumes an owned socket once and never retries close.
-Negative descriptors are ignored, and unknown nonnegative descriptors return
-`-EBADF` rather than closing an unrelated Rust file. This is not a general
-mechanism for importing raw descriptors.
+Clock, identity and debug:
+`artery_sys_monotonic_ns() -> u64` calls `clock_gettime(CLOCK_MONOTONIC)` and returns
+nanoseconds, or `0` when the call fails or the seconds field is negative.
+`artery_sys_realtime_sec() -> i64` calls `clock_gettime(CLOCK_REALTIME)` and returns
+seconds, or `0` on failure. `artery_sys_geteuid() -> u32` and
+`artery_sys_getpid() -> i32` return the process effective uid and pid.
+`artery_sys_sleep_ms(u32) -> void` calls `nanosleep`, retries with the remaining
+time after `EINTR`, and ignores a final error, matching the C shim.
+`artery_sys_is_debug_build() -> i32` always returns `0`: the trusted host crate is the
+release boundary, equivalent to compiling the Artery C shim with `-DARTERY_RELEASE`.
+Debug-only escape hatches (`VIEWPORT_UNSAFE_NO_CONSENT`, `VIEWPORT_IPC_TRUST_EXE`)
+therefore remain disabled.
+
+Descriptors and files:
+`artery_sys_fd_read` / `artery_sys_fd_write` borrow exactly the requested byte extent,
+retry `EINTR`, and return the byte count or negative errno.
+`artery_sys_fd_poll(fd, events, timeout_ms) -> i32` rejects negative descriptors with
+`-EINVAL`, maps event bits 1/2 to `POLLIN`/`POLLOUT`, returns `0` on timeout, maps ready
+`POLLIN`/`POLLOUT`/error-hangup-invalid to bits 1/2/4, and returns `-EINTR` when
+interrupted. `artery_sys_fd_set_nonblock(fd, nonblock) -> i32` toggles `O_NONBLOCK` via
+`F_GETFL`/`F_SETFL`. `artery_sys_pipe` uses `pipe2(O_CLOEXEC | O_NONBLOCK)` and
+registers both descriptors; `artery_sys_unlink` returns `0` or negative errno.
+
+Every descriptor the trusted crate creates is registered in one process-wide owner map:
+`artery_sys_unix_connect`, `artery_sys_unix_listen`, `artery_sys_unix_accept`,
+`artery_sys_pipe`, `artery_sys_inotify_init` and the async status eventfd.
+`artery_sys_fd_close` consumes one owned descriptor exactly once and never retries close.
+Negative descriptors are ignored, and unknown nonnegative descriptors return `-EBADF`
+rather than closing an unrelated Rust file. This is not a general mechanism for importing
+raw descriptors.
+
+For Unix-domain sockets, `artery_sys_unix_connect` borrows a checked C string for one
+call, creates a close-on-exec socket, retries interrupted connects, treats `EINPROGRESS`
+as success for non-blocking connects, and returns the descriptor or negative errno. `artery_sys_unix_listen(path, backlog, unlink_existing)` borrows one checked C
+string, creates missing parent directories with mode 0700, requires the immediate parent
+to be a non-symlink directory owned by the effective uid with exact 0700 permissions,
+creates a non-blocking close-on-exec stream socket, serializes unlink+bind+chmod+listen,
+optionally removes an existing socket owned by the effective uid, chmods the new socket
+0600, uses backlog 64 when the argument is not positive, and returns the registered
+descriptor or negative errno. `artery_sys_unix_accept` retries `EINTR` and registers the
+accepted non-blocking close-on-exec descriptor. `artery_sys_peercred` fills the requested
+`pid`/`uid`/`gid` outputs from `getsockopt(SO_PEERCRED)`.
+`artery_sys_validate_unix_socket` returns `0` for a socket owned by the effective uid
+with mode 0600, `1` for a symlink, `2` for a non-socket, `3` for another owner, `4` for
+another mode, or negative errno.
+
+`artery_sys_read_file_bounded` opens with `O_CLOEXEC`, retries `EINTR`, returns
+`-EFBIG` when the file is larger than the capacity, and otherwise the byte count.
+`artery_sys_write_file` writes a 0600 same-directory temporary file opened with
+`O_EXCL|O_NOFOLLOW`, fsyncs it and renames it over the target atomically; a symlink
+target is refused with `-ELOOP`. `artery_sys_write_file_exclusive` creates a new 0600
+file exclusively and removes it on failure. `artery_sys_write_private_file` uses a
+random temporary name, fsyncs the file and best-effort fsyncs the parent directory.
+`artery_sys_ensure_private_dir_0700` creates a 0700 directory and verifies a non-symlink
+directory owned by the real uid with exact 0700 mode. `artery_sys_realpath`,
+`artery_sys_self_exe` and `artery_sys_peer_exe` write a NUL-terminated absolute path and
+return its byte length, or negative errno, `-ENAMETOOLONG` or `-ENOENT` for a deleted
+executable. `artery_sys_file_exists` returns 1 when `stat` succeeds, otherwise 0.
+`artery_sys_random_bytes` fills bytes from `getrandom` with a `/dev/urandom` fallback.
+
+`artery_sys_inotify_init` calls `inotify_init1(IN_NONBLOCK | IN_CLOEXEC)` and registers
+the descriptor. `artery_sys_inotify_add_watch` uses the C shim's watch mask
+(`IN_CLOSE_WRITE|IN_MOVED_TO|IN_CREATE|IN_DELETE|IN_ATTRIB|IN_MODIFY`).
+`artery_sys_inotify_rm_watch`, `artery_sys_inotify_drain` and
+`artery_sys_inotify_drain_match` mirror the C event parsing and return values.
+`artery_sys_raise_nofile` clamps the requested soft limit to the hard limit and returns
+`INT32_MAX` when the resulting soft limit is infinite or above `INT32_MAX`.
+`artery_sys_kill` refuses non-positive pids with `-EINVAL`; `artery_sys_try_wait` maps
+`waitpid(WNOHANG)` to `0` (running), `1` (exited; output is the exit code) or `2`
+(signaled; output is the signal), with negative errno.
+`artery_sys_pid_is_same_or_descendant` reads ppid and starttime from
+`/proc/<pid>/stat`, rejects pid reuse when the child predates its parent, and walks at
+most 16 levels.
+
+Async status:
+`artery_sys_status_async_wake_fd` lazily creates one
+`eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)` under the status lock, registers it with the
+owner map, returns the same descriptor on every later call, and writes one wake word if a
+result is already pending. `artery_sys_status_async_request` lazily starts one detached
+worker thread and queues a sample, returning `0` or a negative errno from thread creation.
+The worker samples `/proc/stat`, `/proc/meminfo`, `/proc/loadavg`, `/proc/net/dev`,
+`statvfs` on `/` (and `/games` only with `ARTERY_STATUS_PROBE_GAMES`), and
+`wpctl get-volume` for the default sink and source, producing the same `status.update`
+JSON shape as the C shim and writing one wake word to the eventfd when a result is stored.
+`artery_sys_status_async_poll` returns the pending JSON (at most `out_cap` bytes), clears
+it and drains the wake eventfd, or returns `0` when nothing is pending and `-ENOSPC` when
+the buffer is too small. `artery_sys_status_async_cached` returns the most recent result
+without clearing it. `artery_sys_status_async_set_volume(target, delta_pct, mute_toggle)`
+accepts only `sink`, `source` or `mic` (else `-EINVAL`), queues a volume job,
+coalesces consecutive non-mute jobs for the same target, bounds the queue at 16 and clamps
+merged deltas to `-100..=100`. `artery_sys_status_async_configure_env` stores the explicit
+child environment (`WAYLAND_DISPLAY`, `ARTERY_SOCKET`, `VIEWPORT_SOCKET`,
+`VIEWPORT_IPC_SOCKET`, `XDG_CURRENT_DESKTOP`, `XDG_SESSION_TYPE`, `DISPLAY`,
+`VIEWPORT_LOG`) truncated to the C shim's buffer sizes; child processes receive these
+overrides without mutating the process environment.
 
 The Linux stdio path has dedicated bindings for write, pthread_sigmask,
 sigpending and a zero-timeout SIGPIPE wait. Only the matching standard-library
@@ -37,6 +132,10 @@ call sites can use those bindings. The host borrows exactly the slice extent,
 marshals fixed-size signal sets, and returns errno separately when requested.
 The Blood code still decides when to retry a write, drain a signal and unmask.
 These primitives alone do not provide general Stdio or scheduler support.
+
+Not covered by this boundary: process spawn (`artery_sys_spawn_sh`,
+`artery_sys_spawn_shell`), desktop-app launch/scan, PAM, D-Bus, keymap memfd and
+surface-blitting/rendering calls remain explicit unsupported-CCall refusals.
 
 For programs using these bindings, generate the trusted crate from the checkout
 (never from application input), review it, then link it separately:
@@ -53,6 +152,13 @@ The host crate alone contains foreign declarations and unsafe calls. It requires
 glibc's live C standard streams: no native component may close or rebind them.
 Only libc sees its own stream pointers, and every `i32` is a valid Linux C exit
 status argument. The application cannot pass a pointer or choose a C symbol.
+
+The host crate's own test suite (compiled with `rustc --test`) exercises every wrapper
+against the kernel: flags, errno mapping, descriptor ownership, inotify events,
+listen/accept/peercred, file modes and atomic writes, process wait/kill and the async
+status worker. `bash tests/rust-backend/host/run.sh BLOOD_BIN` generates the crate, runs
+that suite, builds the rlib, and compiles/runs the focused fixtures in
+`tests/rust-backend/host/fixtures/` with `-F unsafe-code`, including a refusal case.
 
 ## Supported subset
 
@@ -206,10 +312,10 @@ library:
     bash tests/rust-backend/diff/run.sh --blood "$WORK/blood-new" --rustc "$RUSTC" \
       --emit-rust --groups scalar,control,aggregate,effects,borrow,runtime,unsupported
 
-`smoke/run.sh` emits and compares three scalar fixtures (including floating-point
-arithmetic), requires distinct Rust sources and rustc `-F unsafe-code`, compares native and
-Rust exit status/stdout/stderr, and requires an `f16` fixture to be refused with no partial
-output. `diff/run.sh` runs all seven
+`smoke/run.sh` emits and compares five fixtures (scalar arithmetic and bits, floating-point
+arithmetic, closures and argv text), requires distinct Rust sources and rustc
+`-F unsafe-code`, compares native and Rust exit status/stdout/stderr, and requires an `f16`
+fixture to be refused with no partial output. `diff/run.sh` runs all seven
 MVP groups (including expected rejections) and fails on any missing output, mismatch,
 timeout, skip or accepted unsupported case. See the
 [differential harness README](../tests/rust-backend/diff/README.md) for options and the

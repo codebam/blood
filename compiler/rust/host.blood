@@ -1,14 +1,69 @@
 namespace blood.rust;
 
-priv fn i32_call_arg(m: compiler.BirModule, f: compiler.BirFunction, arg: compiler.BirCallArg, item: str) -> Option<str> fails { RustEmitError } {
+priv fn type_scalar_is(m: compiler.BirModule, ty: u32, want: compiler.BirScalar) -> bool {
+    if ty.to_u64() >= m.types.len() { return false }
+    match m.types[ty.to_u64()] {
+        .Scalar { scalar } => scalar == want,
+        _ => false,
+    }
+}
+
+priv fn scalar_call_arg(m: compiler.BirModule, f: compiler.BirFunction, arg: compiler.BirCallArg, want: compiler.BirScalar, item: str) -> Option<str> fails { RustEmitError } {
     match arg {
         .ByValue { reg, convention: .Read } => {
-            if !(m.types[f.reg_types[reg.to_u64()].to_u64()] is .Scalar { scalar: .I32 }) { return .None }
+            if !type_scalar_is(m, f.reg_types[reg.to_u64()], want) { return .None }
             .Some(reg_scalar_expr(f, reg, item))
         },
         .ByPlace { place, convention: .Read } => {
-            if !(m.types[compiler.place_ty(f, place).to_u64()] is .Scalar { scalar: .I32 }) { return .None }
+            if !type_scalar_is(m, compiler.place_ty(f, place), want) { return .None }
             .Some(place_read_scalar(m, f, place, item)?)
+        },
+        _ => .None,
+    }
+}
+
+priv fn i32_call_arg(m: compiler.BirModule, f: compiler.BirFunction, arg: compiler.BirCallArg, item: str) -> Option<str> fails { RustEmitError } {
+    scalar_call_arg(m, f, arg, compiler.BirScalar.I32, item)?
+}
+
+priv fn cstr_call_arg(m: compiler.BirModule, f: compiler.BirFunction, arg: compiler.BirCallArg, item: str) -> Option<(u32, str)> fails { RustEmitError } {
+    let (ty, ro) = match arg {
+        .ByPlace { place, convention: .Read } => {
+            let acc = place_access(m, f, place, false, item)?
+            (acc.ty, acc.ro)
+        },
+        .ByValue { reg, convention: .Read } => {
+            let ty = f.reg_types[reg.to_u64()]
+            (ty, ref_from_reg_for_param(m, f, reg, ty, item)?)
+        },
+        _ => return .None,
+    };
+    let .Enum { def } = m.types[ty.to_u64()] else { return .None }
+    let row = compiler.enum_at(m, def) ?? return .None
+    let e = m.enums[row.to_u64()]
+    if e.variants.len() != 1 || e.variants[0].name != "Raw" || e.variants[0].fields.len() != 1
+        || e.variants[0].fields[0].name != "addr" || !e.copy
+        || !type_scalar_is(m, e.variants[0].fields[0].ty, compiler.BirScalar.U64) { return .None }
+    .Some((def, ro))
+}
+
+priv fn cstr_call(def: u32, ro: str, inner: str) -> str {
+    "{ let E${def}::V0 { f0: key } = ${ro}; blood_rust_runtime::with_cstr(*key, |path| ${inner}) }"
+}
+
+priv fn slice_call_arg(m: compiler.BirModule, f: compiler.BirFunction, arg: compiler.BirCallArg, writable: bool, want: compiler.BirScalar, item: str) -> Option<str> fails { RustEmitError } {
+    let .ByPlace { place, convention } = arg else { return .None }
+    if writable && !(convention is .Inout) { return .None }
+    if !writable && !(convention is .Read) { return .None }
+    let acc = place_access(m, f, place, writable, item)?
+    match m.types[acc.ty.to_u64()] {
+        .Slice { elem } => {
+            if !type_scalar_is(m, elem, want) { return .None }
+            .Some(acc.ro)
+        },
+        .Buf { elem } | .Array { elem, .. } => {
+            if !type_scalar_is(m, elem, want) { return .None }
+            if writable { .Some("${acc.ro}.as_mut_slice()") } else { .Some("${acc.ro}.as_slice()") }
         },
         _ => .None,
     }
@@ -59,6 +114,285 @@ priv fn host_call(m: compiler.BirModule, f: compiler.BirFunction, sig: compiler.
     if sig.ret is .Int { scalar: .I32 } && sig.symbol == "artery_sys_fd_close" && args.len() == 1 && sig.params[0] is .Int { scalar: .I32 } {
         let .Some(fd) = i32_call_arg(m, f, args[0], item)? else { return .None }
         return .Some("blood_rust_host::fd_close($fd)")
+    }
+    if sig.symbol == "artery_sys_monotonic_ns" && sig.ret is .Int { scalar: .U64 } && args.len() == 0 {
+        return .Some("blood_rust_host::monotonic_ns()")
+    }
+    if sig.symbol == "artery_sys_getpid" && sig.ret is .Int { scalar: .I32 } && args.len() == 0 {
+        return .Some("blood_rust_host::getpid()")
+    }
+    if sig.symbol == "artery_sys_geteuid" && sig.ret is .Int { scalar: .U32 } && args.len() == 0 {
+        return .Some("blood_rust_host::geteuid()")
+    }
+    if sig.symbol == "artery_sys_realtime_sec" && sig.ret is .Int { scalar: .I64 } && args.len() == 0 {
+        return .Some("blood_rust_host::realtime_sec()")
+    }
+    if sig.symbol == "artery_sys_is_debug_build" && sig.ret is .Int { scalar: .I32 } && args.len() == 0 {
+        return .Some("blood_rust_host::is_debug_build()")
+    }
+    if sig.symbol == "artery_sys_inotify_init" && sig.ret is .Int { scalar: .I32 } && args.len() == 0 {
+        return .Some("blood_rust_host::inotify_init()")
+    }
+    if sig.symbol == "artery_sys_status_async_wake_fd" && sig.ret is .Int { scalar: .I32 } && args.len() == 0 {
+        return .Some("blood_rust_host::status_async_wake_fd()")
+    }
+    if sig.symbol == "artery_sys_status_async_request" && sig.ret is .Int { scalar: .I32 } && args.len() == 0 {
+        return .Some("blood_rust_host::status_async_request()")
+    }
+    if sig.ret is .Void && sig.symbol == "artery_sys_sleep_ms" && args.len() == 1
+        && sig.params[0] is .Int { scalar: .U32 } {
+        let .Some(ms) = scalar_call_arg(m, f, args[0], compiler.BirScalar.U32, item)? else { return .None }
+        return .Some("blood_rust_host::sleep_ms($ms)")
+    }
+    if sig.ret is .Int { scalar: .I32 } && sig.symbol == "artery_sys_raise_nofile" && args.len() == 1
+        && sig.params[0] is .Int { scalar: .U32 } {
+        let .Some(target) = scalar_call_arg(m, f, args[0], compiler.BirScalar.U32, item)? else { return .None }
+        return .Some("blood_rust_host::raise_nofile($target)")
+    }
+    if sig.ret is .Int { scalar: .I32 } && sig.symbol == "artery_sys_unix_accept" && args.len() == 1
+        && sig.params[0] is .Int { scalar: .I32 } {
+        let .Some(fd) = i32_call_arg(m, f, args[0], item)? else { return .None }
+        return .Some("blood_rust_host::unix_accept($fd)")
+    }
+    if sig.ret is .Int { scalar: .I32 } && sig.symbol == "artery_sys_inotify_drain" && args.len() == 1
+        && sig.params[0] is .Int { scalar: .I32 } {
+        let .Some(fd) = i32_call_arg(m, f, args[0], item)? else { return .None }
+        return .Some("blood_rust_host::inotify_drain($fd)")
+    }
+    if sig.ret is .Int { scalar: .I32 } && sig.symbol == "artery_sys_fd_poll" && args.len() == 3
+        && sig.params[0] is .Int { scalar: .I32 } && sig.params[1] is .Int { scalar: .I32 }
+        && sig.params[2] is .Int { scalar: .I32 } {
+        let .Some(fd) = i32_call_arg(m, f, args[0], item)? else { return .None }
+        let .Some(events) = i32_call_arg(m, f, args[1], item)? else { return .None }
+        let .Some(timeout) = i32_call_arg(m, f, args[2], item)? else { return .None }
+        return .Some("blood_rust_host::fd_poll($fd, $events, $timeout)")
+    }
+    if sig.ret is .Int { scalar: .I32 } && sig.symbol == "artery_sys_fd_set_nonblock" && args.len() == 2
+        && sig.params[0] is .Int { scalar: .I32 } && sig.params[1] is .Int { scalar: .I32 } {
+        let .Some(fd) = i32_call_arg(m, f, args[0], item)? else { return .None }
+        let .Some(nonblock) = i32_call_arg(m, f, args[1], item)? else { return .None }
+        return .Some("blood_rust_host::fd_set_nonblock($fd, $nonblock)")
+    }
+    if sig.ret is .Int { scalar: .I32 } && sig.symbol == "artery_sys_kill" && args.len() == 2
+        && sig.params[0] is .Int { scalar: .I32 } && sig.params[1] is .Int { scalar: .I32 } {
+        let .Some(pid) = i32_call_arg(m, f, args[0], item)? else { return .None }
+        let .Some(sig_num) = i32_call_arg(m, f, args[1], item)? else { return .None }
+        return .Some("blood_rust_host::kill($pid, $sig_num)")
+    }
+    if sig.ret is .Int { scalar: .I32 } && sig.symbol == "artery_sys_pid_is_same_or_descendant" && args.len() == 2
+        && sig.params[0] is .Int { scalar: .I32 } && sig.params[1] is .Int { scalar: .I32 } {
+        let .Some(pid) = i32_call_arg(m, f, args[0], item)? else { return .None }
+        let .Some(ancestor) = i32_call_arg(m, f, args[1], item)? else { return .None }
+        return .Some("blood_rust_host::pid_is_same_or_descendant($pid, $ancestor)")
+    }
+    if sig.ret is .Int { scalar: .I32 } && sig.symbol == "artery_sys_inotify_rm_watch" && args.len() == 2
+        && sig.params[0] is .Int { scalar: .I32 } && sig.params[1] is .Int { scalar: .I32 } {
+        let .Some(fd) = i32_call_arg(m, f, args[0], item)? else { return .None }
+        let .Some(wd) = i32_call_arg(m, f, args[1], item)? else { return .None }
+        return .Some("blood_rust_host::inotify_rm_watch($fd, $wd)")
+    }
+    if sig.ret is .Int { scalar: .I32 } && sig.symbol == "artery_sys_unlink" && args.len() == 1
+        && sig.params[0] is .Handle { nullable: false } {
+        let .Some((def, ro)) = cstr_call_arg(m, f, args[0], item)? else { return .None }
+        return .Some(cstr_call(def, ro, "blood_rust_host::unlink(path)"))
+    }
+    if sig.ret is .Int { scalar: .I32 } && sig.symbol == "artery_sys_file_exists" && args.len() == 1
+        && sig.params[0] is .Handle { nullable: false } {
+        let .Some((def, ro)) = cstr_call_arg(m, f, args[0], item)? else { return .None }
+        return .Some(cstr_call(def, ro, "blood_rust_host::file_exists(path)"))
+    }
+    if sig.ret is .Int { scalar: .I32 } && sig.symbol == "artery_sys_ensure_private_dir_0700" && args.len() == 1
+        && sig.params[0] is .Handle { nullable: false } {
+        let .Some((def, ro)) = cstr_call_arg(m, f, args[0], item)? else { return .None }
+        return .Some(cstr_call(def, ro, "blood_rust_host::ensure_private_dir_0700(path)"))
+    }
+    if sig.ret is .Int { scalar: .I32 } && sig.symbol == "artery_sys_unix_listen" && args.len() == 3
+        && sig.params[0] is .Handle { nullable: false }
+        && sig.params[1] is .Int { scalar: .I32 } && sig.params[2] is .Int { scalar: .I32 } {
+        let .Some((def, ro)) = cstr_call_arg(m, f, args[0], item)? else { return .None }
+        let .Some(backlog) = i32_call_arg(m, f, args[1], item)? else { return .None }
+        let .Some(unlink_existing) = i32_call_arg(m, f, args[2], item)? else { return .None }
+        return .Some(cstr_call(def, ro, "blood_rust_host::unix_listen(path, $backlog, $unlink_existing)"))
+    }
+    if sig.ret is .Int { scalar: .I32 } && sig.symbol == "artery_sys_inotify_add_watch" && args.len() == 2
+        && sig.params[0] is .Int { scalar: .I32 } && sig.params[1] is .Handle { nullable: false } {
+        let .Some(fd) = i32_call_arg(m, f, args[0], item)? else { return .None }
+        let .Some((def, ro)) = cstr_call_arg(m, f, args[1], item)? else { return .None }
+        return .Some(cstr_call(def, ro, "blood_rust_host::inotify_add_watch($fd, path)"))
+    }
+    if sig.ret is .Int { scalar: .I32 } && sig.symbol == "artery_sys_inotify_drain_match" && args.len() == 2
+        && sig.params[0] is .Int { scalar: .I32 } && sig.params[1] is .Handle { nullable: false } {
+        let .Some(fd) = i32_call_arg(m, f, args[0], item)? else { return .None }
+        let .Some((def, ro)) = cstr_call_arg(m, f, args[1], item)? else { return .None }
+        return .Some(cstr_call(def, ro, "blood_rust_host::inotify_drain_match($fd, path)"))
+    }
+    if sig.ret is .Int { scalar: .I32 } && sig.symbol == "artery_sys_status_async_set_volume" && args.len() == 3
+        && sig.params[0] is .Handle { nullable: false }
+        && sig.params[1] is .Int { scalar: .I32 } && sig.params[2] is .Int { scalar: .I32 } {
+        let .Some((def, ro)) = cstr_call_arg(m, f, args[0], item)? else { return .None }
+        let .Some(delta) = i32_call_arg(m, f, args[1], item)? else { return .None }
+        let .Some(mute) = i32_call_arg(m, f, args[2], item)? else { return .None }
+        return .Some(cstr_call(def, ro, "blood_rust_host::status_async_set_volume(path, $delta, $mute)"))
+    }
+    if sig.ret is .Int { scalar: .I32 } && sig.symbol == "artery_sys_status_async_configure_env" && args.len() == 7
+        && sig.params[0] is .Handle { nullable: false } && sig.params[1] is .Handle { nullable: false }
+        && sig.params[2] is .Handle { nullable: false } && sig.params[3] is .Handle { nullable: false }
+        && sig.params[4] is .Int { scalar: .I32 }
+        && sig.params[5] is .Handle { nullable: false } && sig.params[6] is .Handle { nullable: false } {
+        let .Some((d0, ro0)) = cstr_call_arg(m, f, args[0], item)? else { return .None }
+        let .Some((d1, ro1)) = cstr_call_arg(m, f, args[1], item)? else { return .None }
+        let .Some((d2, ro2)) = cstr_call_arg(m, f, args[2], item)? else { return .None }
+        let .Some((d3, ro3)) = cstr_call_arg(m, f, args[3], item)? else { return .None }
+        let .Some(dset) = i32_call_arg(m, f, args[4], item)? else { return .None }
+        let .Some((d4, ro4)) = cstr_call_arg(m, f, args[5], item)? else { return .None }
+        let .Some((d5, ro5)) = cstr_call_arg(m, f, args[6], item)? else { return .None }
+        let body = "blood_rust_host::status_async_configure_env(p0, p1, p2, p3, $dset, p4, p5)"
+        let inner = "{ let E${d5}::V0 { f0: k5 } = ${ro5}; blood_rust_runtime::with_cstr(*k5, |p5| ${body}) }"
+        let inner = "{ let E${d4}::V0 { f0: k4 } = ${ro4}; blood_rust_runtime::with_cstr(*k4, |p4| ${inner}) }"
+        let inner = "{ let E${d3}::V0 { f0: k3 } = ${ro3}; blood_rust_runtime::with_cstr(*k3, |p3| ${inner}) }"
+        let inner = "{ let E${d2}::V0 { f0: k2 } = ${ro2}; blood_rust_runtime::with_cstr(*k2, |p2| ${inner}) }"
+        let inner = "{ let E${d1}::V0 { f0: k1 } = ${ro1}; blood_rust_runtime::with_cstr(*k1, |p1| ${inner}) }"
+        let inner = "{ let E${d0}::V0 { f0: k0 } = ${ro0}; blood_rust_runtime::with_cstr(*k0, |p0| ${inner}) }"
+        return .Some(inner)
+    }
+    if sig.ret is .Int { scalar: .I64 } && sig.symbol == "artery_sys_fd_read" && args.len() == 3
+        && sig.params[0] is .Int { scalar: .I32 }
+        && sig.params[1] is .SlicePtr { writable: true, nullable: false }
+        && sig.params[2] is .Int { scalar: .U64 } {
+        let .Some(fd) = i32_call_arg(m, f, args[0], item)? else { return .None }
+        let .Some(buf) = slice_call_arg(m, f, args[1], true, compiler.BirScalar.U8, item)? else { return .None }
+        let .Some(cap) = scalar_call_arg(m, f, args[2], compiler.BirScalar.U64, item)? else { return .None }
+        return .Some("blood_rust_host::fd_read($fd, $buf, $cap)")
+    }
+    if sig.ret is .Int { scalar: .I64 } && sig.symbol == "artery_sys_fd_write" && args.len() == 3
+        && sig.params[0] is .Int { scalar: .I32 }
+        && sig.params[1] is .SlicePtr { writable: false, nullable: false }
+        && sig.params[2] is .Int { scalar: .U64 } {
+        let .Some(fd) = i32_call_arg(m, f, args[0], item)? else { return .None }
+        let .Some(buf) = slice_call_arg(m, f, args[1], false, compiler.BirScalar.U8, item)? else { return .None }
+        let .Some(len) = scalar_call_arg(m, f, args[2], compiler.BirScalar.U64, item)? else { return .None }
+        return .Some("blood_rust_host::fd_write($fd, $buf, $len)")
+    }
+    if sig.ret is .Int { scalar: .I32 } && sig.symbol == "artery_sys_pipe" && args.len() == 1
+        && sig.params[0] is .SlicePtr { writable: true, nullable: false } {
+        let .Some(out) = slice_call_arg(m, f, args[0], true, compiler.BirScalar.I32, item)? else { return .None }
+        return .Some("blood_rust_host::pipe_fds($out)")
+    }
+    if sig.ret is .Void && sig.symbol == "artery_sys_eprint_raw" && args.len() == 2
+        && sig.params[0] is .SlicePtr { writable: false, nullable: false }
+        && sig.params[1] is .Int { scalar: .U64 } {
+        let .Some(msg) = slice_call_arg(m, f, args[0], false, compiler.BirScalar.U8, item)? else { return .None }
+        let .Some(len) = scalar_call_arg(m, f, args[1], compiler.BirScalar.U64, item)? else { return .None }
+        return .Some("blood_rust_host::eprint_raw($msg, $len)")
+    }
+    if sig.ret is .Int { scalar: .I32 } && sig.symbol == "artery_sys_self_exe" && args.len() == 2
+        && sig.params[0] is .SlicePtr { writable: true, nullable: false }
+        && sig.params[1] is .Int { scalar: .U64 } {
+        let .Some(out) = slice_call_arg(m, f, args[0], true, compiler.BirScalar.U8, item)? else { return .None }
+        let .Some(cap) = scalar_call_arg(m, f, args[1], compiler.BirScalar.U64, item)? else { return .None }
+        return .Some("blood_rust_host::self_exe($out, $cap)")
+    }
+    if sig.ret is .Int { scalar: .I32 } && sig.symbol == "artery_sys_peer_exe" && args.len() == 3
+        && sig.params[0] is .Int { scalar: .I32 }
+        && sig.params[1] is .SlicePtr { writable: true, nullable: false }
+        && sig.params[2] is .Int { scalar: .U64 } {
+        let .Some(pid) = i32_call_arg(m, f, args[0], item)? else { return .None }
+        let .Some(out) = slice_call_arg(m, f, args[1], true, compiler.BirScalar.U8, item)? else { return .None }
+        let .Some(cap) = scalar_call_arg(m, f, args[2], compiler.BirScalar.U64, item)? else { return .None }
+        return .Some("blood_rust_host::peer_exe($pid, $out, $cap)")
+    }
+    if sig.ret is .Int { scalar: .I32 } && sig.symbol == "artery_sys_random_bytes" && args.len() == 2
+        && sig.params[0] is .SlicePtr { writable: true, nullable: false }
+        && sig.params[1] is .Int { scalar: .U64 } {
+        let .Some(out) = slice_call_arg(m, f, args[0], true, compiler.BirScalar.U8, item)? else { return .None }
+        let .Some(len) = scalar_call_arg(m, f, args[1], compiler.BirScalar.U64, item)? else { return .None }
+        return .Some("blood_rust_host::random_bytes($out, $len)")
+    }
+    if sig.ret is .Int { scalar: .I32 } && sig.symbol == "artery_sys_status_async_poll" && args.len() == 2
+        && sig.params[0] is .SlicePtr { writable: true, nullable: false }
+        && sig.params[1] is .Int { scalar: .U64 } {
+        let .Some(out) = slice_call_arg(m, f, args[0], true, compiler.BirScalar.U8, item)? else { return .None }
+        let .Some(cap) = scalar_call_arg(m, f, args[1], compiler.BirScalar.U64, item)? else { return .None }
+        return .Some("blood_rust_host::status_async_poll($out, $cap)")
+    }
+    if sig.ret is .Int { scalar: .I32 } && sig.symbol == "artery_sys_status_async_cached" && args.len() == 2
+        && sig.params[0] is .SlicePtr { writable: true, nullable: false }
+        && sig.params[1] is .Int { scalar: .U64 } {
+        let .Some(out) = slice_call_arg(m, f, args[0], true, compiler.BirScalar.U8, item)? else { return .None }
+        let .Some(cap) = scalar_call_arg(m, f, args[1], compiler.BirScalar.U64, item)? else { return .None }
+        return .Some("blood_rust_host::status_async_cached($out, $cap)")
+    }
+    if sig.ret is .Int { scalar: .I32 } && sig.symbol == "artery_sys_try_wait" && args.len() == 2
+        && sig.params[0] is .Int { scalar: .I32 }
+        && sig.params[1] is .SlicePtr { writable: true, nullable: false } {
+        let .Some(pid) = i32_call_arg(m, f, args[0], item)? else { return .None }
+        let .Some(out) = slice_call_arg(m, f, args[1], true, compiler.BirScalar.I32, item)? else { return .None }
+        return .Some("blood_rust_host::try_wait($pid, $out)")
+    }
+    if sig.ret is .Int { scalar: .I32 } && sig.symbol == "artery_sys_peercred" && args.len() == 4
+        && sig.params[0] is .Int { scalar: .I32 }
+        && sig.params[1] is .SlicePtr { writable: true, nullable: false }
+        && sig.params[2] is .SlicePtr { writable: true, nullable: false }
+        && sig.params[3] is .SlicePtr { writable: true, nullable: false } {
+        let .Some(fd) = i32_call_arg(m, f, args[0], item)? else { return .None }
+        let .Some(pid_out) = slice_call_arg(m, f, args[1], true, compiler.BirScalar.I32, item)? else { return .None }
+        let .Some(uid_out) = slice_call_arg(m, f, args[2], true, compiler.BirScalar.U32, item)? else { return .None }
+        let .Some(gid_out) = slice_call_arg(m, f, args[3], true, compiler.BirScalar.U32, item)? else { return .None }
+        return .Some("blood_rust_host::peercred($fd, $pid_out, $uid_out, $gid_out)")
+    }
+    if sig.ret is .Int { scalar: .I32 } && sig.symbol == "artery_sys_realpath" && args.len() == 3
+        && sig.params[0] is .Handle { nullable: false }
+        && sig.params[1] is .SlicePtr { writable: true, nullable: false }
+        && sig.params[2] is .Int { scalar: .U64 } {
+        let .Some((def, ro)) = cstr_call_arg(m, f, args[0], item)? else { return .None }
+        let .Some(out) = slice_call_arg(m, f, args[1], true, compiler.BirScalar.U8, item)? else { return .None }
+        let .Some(cap) = scalar_call_arg(m, f, args[2], compiler.BirScalar.U64, item)? else { return .None }
+        return .Some(cstr_call(def, ro, "blood_rust_host::realpath(path, $out, $cap)"))
+    }
+    if sig.ret is .Int { scalar: .I32 } && sig.symbol == "artery_sys_validate_unix_socket" && args.len() == 3
+        && sig.params[0] is .Handle { nullable: false }
+        && sig.params[1] is .SlicePtr { writable: true, nullable: false }
+        && sig.params[2] is .SlicePtr { writable: true, nullable: false } {
+        let .Some((def, ro)) = cstr_call_arg(m, f, args[0], item)? else { return .None }
+        let .Some(uid_out) = slice_call_arg(m, f, args[1], true, compiler.BirScalar.U32, item)? else { return .None }
+        let .Some(mode_out) = slice_call_arg(m, f, args[2], true, compiler.BirScalar.U32, item)? else { return .None }
+        return .Some(cstr_call(def, ro, "blood_rust_host::validate_unix_socket(path, $uid_out, $mode_out)"))
+    }
+    if sig.ret is .Int { scalar: .I64 } && sig.symbol == "artery_sys_read_file_bounded" && args.len() == 3
+        && sig.params[0] is .Handle { nullable: false }
+        && sig.params[1] is .SlicePtr { writable: true, nullable: false }
+        && sig.params[2] is .Int { scalar: .U64 } {
+        let .Some((def, ro)) = cstr_call_arg(m, f, args[0], item)? else { return .None }
+        let .Some(out) = slice_call_arg(m, f, args[1], true, compiler.BirScalar.U8, item)? else { return .None }
+        let .Some(cap) = scalar_call_arg(m, f, args[2], compiler.BirScalar.U64, item)? else { return .None }
+        return .Some(cstr_call(def, ro, "blood_rust_host::read_file_bounded(path, $out, $cap)"))
+    }
+    if sig.ret is .Int { scalar: .I32 } && sig.symbol == "artery_sys_write_file" && args.len() == 3
+        && sig.params[0] is .Handle { nullable: false }
+        && sig.params[1] is .SlicePtr { writable: false, nullable: false }
+        && sig.params[2] is .Int { scalar: .U64 } {
+        let .Some((def, ro)) = cstr_call_arg(m, f, args[0], item)? else { return .None }
+        let .Some(data) = slice_call_arg(m, f, args[1], false, compiler.BirScalar.U8, item)? else { return .None }
+        let .Some(len) = scalar_call_arg(m, f, args[2], compiler.BirScalar.U64, item)? else { return .None }
+        return .Some(cstr_call(def, ro, "blood_rust_host::write_file(path, $data, $len)"))
+    }
+    if sig.ret is .Int { scalar: .I32 } && sig.symbol == "artery_sys_write_file_exclusive" && args.len() == 3
+        && sig.params[0] is .Handle { nullable: false }
+        && sig.params[1] is .SlicePtr { writable: false, nullable: false }
+        && sig.params[2] is .Int { scalar: .U64 } {
+        let .Some((def, ro)) = cstr_call_arg(m, f, args[0], item)? else { return .None }
+        let .Some(data) = slice_call_arg(m, f, args[1], false, compiler.BirScalar.U8, item)? else { return .None }
+        let .Some(len) = scalar_call_arg(m, f, args[2], compiler.BirScalar.U64, item)? else { return .None }
+        return .Some(cstr_call(def, ro, "blood_rust_host::write_file_exclusive(path, $data, $len)"))
+    }
+    if sig.ret is .Int { scalar: .I32 } && sig.symbol == "artery_sys_write_private_file" && args.len() == 3
+        && sig.params[0] is .Handle { nullable: false }
+        && sig.params[1] is .SlicePtr { writable: false, nullable: false }
+        && sig.params[2] is .Int { scalar: .U64 } {
+        let .Some((def, ro)) = cstr_call_arg(m, f, args[0], item)? else { return .None }
+        let .Some(data) = slice_call_arg(m, f, args[1], false, compiler.BirScalar.U8, item)? else { return .None }
+        let .Some(len) = scalar_call_arg(m, f, args[2], compiler.BirScalar.U64, item)? else { return .None }
+        return .Some(cstr_call(def, ro, "blood_rust_host::write_private_file(path, $data, $len)"))
     }
     .None
 }

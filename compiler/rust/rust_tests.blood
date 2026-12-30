@@ -303,6 +303,210 @@ fn main() { provide { Native } { Native.quit(47) } }
     }
 }
 
+test "rust emit: POSIX, clock and debug host shims lower to safe Rust" {
+    provide { std.os.Libc } {
+        let src = "namespace rp;
+extern service Native {
+    fn monotonic() -> u64 = \"artery_sys_monotonic_ns\";
+    fn pid() -> i32 = \"artery_sys_getpid\";
+    fn euid() -> u32 = \"artery_sys_geteuid\";
+    fn realtime() -> i64 = \"artery_sys_realtime_sec\";
+    fn debug_build() -> i32 = \"artery_sys_is_debug_build\";
+    fn inotify_init() -> i32 = \"artery_sys_inotify_init\";
+    fn wake_fd() -> i32 = \"artery_sys_status_async_wake_fd\";
+    fn request_status() -> i32 = \"artery_sys_status_async_request\";
+    fn sleep(ms: u32) = \"artery_sys_sleep_ms\";
+    fn raise_nofile(target: u32) -> i32 = \"artery_sys_raise_nofile\";
+    fn accept_fd(fd: i32) -> i32 = \"artery_sys_unix_accept\";
+    fn drain(fd: i32) -> i32 = \"artery_sys_inotify_drain\";
+    fn poll_fd(fd: i32, events: i32, timeout_ms: i32) -> i32 = \"artery_sys_fd_poll\";
+    fn set_nonblock(fd: i32, nonblock: i32) -> i32 = \"artery_sys_fd_set_nonblock\";
+    fn terminate(pid: i32, sig: i32) -> i32 = \"artery_sys_kill\";
+    fn descendant(pid: i32, ancestor: i32) -> i32 = \"artery_sys_pid_is_same_or_descendant\";
+    fn rm_watch(fd: i32, wd: i32) -> i32 = \"artery_sys_inotify_rm_watch\";
+    fn read_fd(fd: i32, @ptr mut buf: [u8], cap: u64) -> i64 = \"artery_sys_fd_read\";
+    fn write_fd(fd: i32, @ptr buf: [u8], len: u64) -> i64 = \"artery_sys_fd_write\";
+    fn make_pipe(@ptr mut out_fds: [i32]) -> i32 = \"artery_sys_pipe\";
+    fn eprint(@ptr msg: [u8], len: u64) = \"artery_sys_eprint_raw\";
+    fn self_exe(@ptr mut out_buf: [u8], cap: u64) -> i32 = \"artery_sys_self_exe\";
+    fn peer_exe(pid: i32, @ptr mut out_buf: [u8], cap: u64) -> i32 = \"artery_sys_peer_exe\";
+    fn rand_bytes(@ptr mut out_buf: [u8], len: u64) -> i32 = \"artery_sys_random_bytes\";
+    fn status_poll(@ptr mut out_buf: [u8], cap: u64) -> i32 = \"artery_sys_status_async_poll\";
+    fn status_cached(@ptr mut out_buf: [u8], cap: u64) -> i32 = \"artery_sys_status_async_cached\";
+    fn try_wait(pid: i32, @ptr mut out_status: [i32]) -> i32 = \"artery_sys_try_wait\";
+    fn peercred(fd: i32, @ptr mut out_pid: [i32], @ptr mut out_uid: [u32], @ptr mut out_gid: [u32]) -> i32 = \"artery_sys_peercred\";
+}
+pub fn main() -> u8 {
+    let buf: [u8; 16] = [0; 16]
+    let fds: [i32; 2] = [-1, -1]
+    let status: [i32; 1] = [0]
+    let pid_out: [i32; 1] = [0]
+    let uid_out: [u32; 1] = [0]
+    let gid_out: [u32; 1] = [0]
+    provide { Native } {
+        let _ = Native.monotonic()
+        let _ = Native.pid()
+        let _ = Native.euid()
+        let _ = Native.realtime()
+        let _ = Native.debug_build()
+        let _ = Native.inotify_init()
+        let _ = Native.wake_fd()
+        let _ = Native.request_status()
+        Native.sleep(0u32)
+        let _ = Native.raise_nofile(1024u32)
+        let _ = Native.accept_fd(0)
+        let _ = Native.drain(0)
+        let _ = Native.poll_fd(0, 1, 0)
+        let _ = Native.set_nonblock(0, 1)
+        let _ = Native.terminate(0, 0)
+        let _ = Native.descendant(0, 0)
+        let _ = Native.rm_watch(0, 0)
+        let _ = Native.read_fd(0, mut buf, 16u64)
+        let _ = Native.write_fd(1, buf, 16u64)
+        let _ = Native.make_pipe(mut fds)
+        Native.eprint(buf, 16u64)
+        let _ = Native.self_exe(mut buf, 16u64)
+        let _ = Native.peer_exe(0, mut buf, 16u64)
+        let _ = Native.rand_bytes(mut buf, 16u64)
+        let _ = Native.status_poll(mut buf, 16u64)
+        let _ = Native.status_cached(mut buf, 16u64)
+        let _ = Native.try_wait(0, mut status)
+        let _ = Native.peercred(0, mut pid_out, mut uid_out, mut gid_out)
+    }
+    0u8
+}
+"
+        let prog = close_sample([("src/main.blood", src)], "rp.main", blood.drive_core.host_target_triple())?
+        let text = emit_rust_source(prog)?
+        assert text.contains("#![forbid(unsafe_code)]")
+        for name in [
+            "monotonic_ns()", "getpid()", "geteuid()", "realtime_sec()", "is_debug_build()",
+            "inotify_init()", "status_async_wake_fd()", "status_async_request()", "sleep_ms(",
+            "raise_nofile(", "unix_accept(", "inotify_drain(", "fd_poll(", "fd_set_nonblock(",
+            "kill(", "pid_is_same_or_descendant(", "inotify_rm_watch(", "fd_read(", "fd_write(",
+            "pipe_fds(", "eprint_raw(", "self_exe(", "peer_exe(", "random_bytes(",
+            "status_async_poll(", "status_async_cached(", "try_wait(", "peercred(",
+        ] {
+            assert text.contains("blood_rust_host::${name}")
+        }
+        assert !text.contains("unsafe {") && !text.contains("extern ")
+    }
+}
+
+test "rust emit: C string host shims bind borrowed handles" {
+    let m = compiler.empty_module()
+    m.types = [
+        compiler.BirTypeNode.Enum { def: 1572u32 },
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U64 },
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.I32 },
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U32 },
+    ]
+    m.enums = [
+        compiler.BirEnumDef {
+            def: 1572u32,
+            variants: [compiler.BirVariantDef {
+                name: "Raw",
+                fields: [compiler.BirField { name: "addr", ty: 1u32 }],
+                field_ranges: [],
+            }],
+            group: [], copy: true,
+        },
+    ]
+    let f = compiler.BirFunction {
+        def: 0, always_inline: false, budget: .None, overflow: .None,
+        params: [], return_type: 2u32,
+        slots: [
+            compiler.BirSlot { id: 0, name: "cp0", ty: 0u32, kind: .Local },
+            compiler.BirSlot { id: 1, name: "cp1", ty: 0u32, kind: .Local },
+            compiler.BirSlot { id: 2, name: "cp2", ty: 0u32, kind: .Local },
+            compiler.BirSlot { id: 3, name: "cp3", ty: 0u32, kind: .Local },
+            compiler.BirSlot { id: 4, name: "cp4", ty: 0u32, kind: .Local },
+            compiler.BirSlot { id: 5, name: "cp5", ty: 0u32, kind: .Local },
+        ],
+        reg_types: [2u32, 2u32, 2u32], uses_arena: false,
+        fails: .None, wired: [], needs: [], call_caps: [], blocks: [],
+    }
+    let p0 = compiler.BirPlace { root: 0u32, projections: [] }
+    let unlink_sig = compiler.CSignature {
+        symbol: "artery_sys_unlink", kind: .Plain, errno: false,
+        ret: .Int { scalar: .I32 },
+        params: [.Handle { nullable: false }],
+        variadic_from: .None, callbacks: [], target_mask: 255,
+    }
+    let unlink_out = host_call(m, f, unlink_sig, [compiler.BirCallArg.ByPlace { place: p0.clone(), convention: .Read }], "t")?
+    let .Some(unlink_expr) = unlink_out else { assert false; return }
+    assert unlink_expr.contains("let E1572::V0 { f0: key } = slot0.as_ref().unwrap();")
+    assert unlink_expr.contains("blood_rust_runtime::with_cstr(*key, |path| blood_rust_host::unlink(path))")
+    let listen_sig = compiler.CSignature {
+        symbol: "artery_sys_unix_listen", kind: .Plain, errno: false,
+        ret: .Int { scalar: .I32 },
+        params: [.Handle { nullable: false }, .Int { scalar: .I32 }, .Int { scalar: .I32 }],
+        variadic_from: .None, callbacks: [], target_mask: 255,
+    }
+    let listen_out = host_call(m, f, listen_sig, [
+        compiler.BirCallArg.ByPlace { place: p0.clone(), convention: .Read },
+        compiler.BirCallArg.ByValue { reg: 0u32, convention: .Read },
+        compiler.BirCallArg.ByValue { reg: 1u32, convention: .Read },
+    ], "t")?
+    let .Some(listen_expr) = listen_out else { assert false; return }
+    assert listen_expr.contains("blood_rust_host::unix_listen(path, r0, r1)")
+    let watch_sig = compiler.CSignature {
+        symbol: "artery_sys_inotify_add_watch", kind: .Plain, errno: false,
+        ret: .Int { scalar: .I32 },
+        params: [.Int { scalar: .I32 }, .Handle { nullable: false }],
+        variadic_from: .None, callbacks: [], target_mask: 255,
+    }
+    let watch_out = host_call(m, f, watch_sig, [
+        compiler.BirCallArg.ByValue { reg: 0u32, convention: .Read },
+        compiler.BirCallArg.ByPlace { place: p0.clone(), convention: .Read },
+    ], "t")?
+    let .Some(watch_expr) = watch_out else { assert false; return }
+    assert watch_expr.contains("blood_rust_host::inotify_add_watch(r0, path)")
+    let env_sig = compiler.CSignature {
+        symbol: "artery_sys_status_async_configure_env", kind: .Plain, errno: false,
+        ret: .Int { scalar: .I32 },
+        params: [
+            .Handle { nullable: false }, .Handle { nullable: false },
+            .Handle { nullable: false }, .Handle { nullable: false },
+            .Int { scalar: .I32 },
+            .Handle { nullable: false }, .Handle { nullable: false },
+        ],
+        variadic_from: .None, callbacks: [], target_mask: 255,
+    }
+    let env_out = host_call(m, f, env_sig, [
+        compiler.BirCallArg.ByPlace { place: compiler.BirPlace { root: 0u32, projections: [] }, convention: .Read },
+        compiler.BirCallArg.ByPlace { place: compiler.BirPlace { root: 1u32, projections: [] }, convention: .Read },
+        compiler.BirCallArg.ByPlace { place: compiler.BirPlace { root: 2u32, projections: [] }, convention: .Read },
+        compiler.BirCallArg.ByPlace { place: compiler.BirPlace { root: 3u32, projections: [] }, convention: .Read },
+        compiler.BirCallArg.ByValue { reg: 0u32, convention: .Read },
+        compiler.BirCallArg.ByPlace { place: compiler.BirPlace { root: 4u32, projections: [] }, convention: .Read },
+        compiler.BirCallArg.ByPlace { place: compiler.BirPlace { root: 5u32, projections: [] }, convention: .Read },
+    ], "t")?
+    let .Some(env_expr) = env_out else { assert false; return }
+    assert env_expr.contains("blood_rust_host::status_async_configure_env(p0, p1, p2, p3, r0, p4, p5)")
+    assert env_expr.contains("E1572::V0 { f0: k0 } = slot0.as_ref().unwrap()")
+    assert env_expr.contains("E1572::V0 { f0: k5 } = slot5.as_ref().unwrap()")
+    assert env_expr.contains("|p5| blood_rust_host::status_async_configure_env")
+}
+
+test "rust emit: POSIX host shims reject mismatched signatures" {
+    provide { std.os.Libc } {
+        let src = "namespace rp;
+extern service Native { fn clock() -> i32 = \"artery_sys_monotonic_ns\"; }
+pub fn main() -> u8 { provide { Native } { let _ = Native.clock(); 0u8 } }
+"
+        let prog = close_sample([("src/main.blood", src)], "rp.main", blood.drive_core.host_target_triple())?
+        let rejected = try {
+            let _ = emit_rust_source(prog)?
+            false
+        } catch {
+            RustEmitError.Unsupported { message, .. } => message.contains("CCall (artery_sys_monotonic_ns)")
+            _ => ?
+        }
+        assert rejected
+    }
+}
+
 test "rust emit: masked cleanup saves and restores the depth" {
     provide { std.os.Libc } {
         let src = "namespace rp;

@@ -1,0 +1,115 @@
+// host: expect-exit 0
+// Exercises borrowed C-string host wrappers, descriptor ownership and atomic
+// file helpers through the trusted host crate. Run from a private directory.
+namespace host_cstr;
+
+extern service Native {
+    fn geteuid() -> u32 = "artery_sys_geteuid";
+    fn unlink(path: std.ffi.CStr) -> i32 = "artery_sys_unlink";
+    fn unix_listen(path: std.ffi.CStr, backlog: i32, unlink_existing: i32) -> i32 = "artery_sys_unix_listen";
+    fn fd_close(fd: i32) -> i32 = "artery_sys_fd_close";
+    fn validate(path: std.ffi.CStr, @ptr mut out_uid: [u32], @ptr mut out_mode: [u32]) -> i32 = "artery_sys_validate_unix_socket";
+    fn file_exists(path: std.ffi.CStr) -> i32 = "artery_sys_file_exists";
+    fn write_file(path: std.ffi.CStr, @ptr buf: [u8], len: u64) -> i32 = "artery_sys_write_file";
+    fn read_file(path: std.ffi.CStr, @ptr mut buf: [u8], cap: u64) -> i64 = "artery_sys_read_file_bounded";
+    fn write_exclusive(path: std.ffi.CStr, @ptr buf: [u8], len: u64) -> i32 = "artery_sys_write_file_exclusive";
+    fn write_private(path: std.ffi.CStr, @ptr buf: [u8], len: u64) -> i32 = "artery_sys_write_private_file";
+    fn ensure_dir(path: std.ffi.CStr) -> i32 = "artery_sys_ensure_private_dir_0700";
+    fn resolve(path: std.ffi.CStr, @ptr mut out_buf: [u8], cap: u64) -> i32 = "artery_sys_realpath";
+    fn configure_env(a: std.ffi.CStr, b: std.ffi.CStr, c: std.ffi.CStr, d: std.ffi.CStr, display_set: i32, e: std.ffi.CStr, f: std.ffi.CStr) -> i32 = "artery_sys_status_async_configure_env";
+    fn set_volume(target: std.ffi.CStr, delta_pct: i32, mute_toggle: i32) -> i32 = "artery_sys_status_async_set_volume";
+    fn getpid() -> i32 = "artery_sys_getpid";
+    fn unix_connect(path: std.ffi.CStr, nonblock: i32) -> i32 = "artery_sys_unix_connect";
+    fn unix_accept(listen_fd: i32) -> i32 = "artery_sys_unix_accept";
+    fn peercred(fd: i32, @ptr mut out_pid: [i32], @ptr mut out_uid: [u32], @ptr mut out_gid: [u32]) -> i32 = "artery_sys_peercred";
+    fn inotify_init() -> i32 = "artery_sys_inotify_init";
+    fn inotify_add_watch(fd: i32, path: std.ffi.CStr) -> i32 = "artery_sys_inotify_add_watch";
+    fn inotify_rm_watch(fd: i32, wd: i32) -> i32 = "artery_sys_inotify_rm_watch";
+    fn inotify_drain(fd: i32) -> i32 = "artery_sys_inotify_drain";
+    fn inotify_drain_match(fd: i32, target: std.ffi.CStr) -> i32 = "artery_sys_inotify_drain_match";
+    fn fd_poll(fd: i32, events: i32, timeout_ms: i32) -> i32 = "artery_sys_fd_poll";
+    fn self_exe(@ptr mut out_buf: [u8], cap: u64) -> i32 = "artery_sys_self_exe";
+    fn peer_exe(pid: i32, @ptr mut out_buf: [u8], cap: u64) -> i32 = "artery_sys_peer_exe";
+    fn kill(pid: i32, sig: i32) -> i32 = "artery_sys_kill";
+    fn descendant(pid: i32, ancestor: i32) -> i32 = "artery_sys_pid_is_same_or_descendant";
+}
+
+pub fn main() -> u8 {
+    let buf: [u8; 512] = [0u8; 512]
+    let payload: [u8; 5] = [104u8, 101u8, 108u8, 108u8, 111u8]
+    let out_uid: [u32; 1] = [0u32]
+    let out_mode: [u32; 1] = [0u32]
+    let cred_pid: [i32; 1] = [0i32]
+    let cred_uid: [u32; 1] = [0u32]
+    let cred_gid: [u32; 1] = [0u32]
+    let exe_buf: [u8; 4096] = [0u8; 4096]
+    provide { Native } {
+        provide { std.mem.Arena } {
+            let sock = std.ffi.CStr.from_str("run/fixture.sock") catch { std.Malformed { .. } => return 1u8 }
+            let data_path = std.ffi.CStr.from_str("run/data.txt") catch { std.Malformed { .. } => return 2u8 }
+            let priv_path = std.ffi.CStr.from_str("run/priv.txt") catch { std.Malformed { .. } => return 3u8 }
+            let dir_path = std.ffi.CStr.from_str("run/private") catch { std.Malformed { .. } => return 4u8 }
+            let empty = std.ffi.CStr.from_str("") catch { std.Malformed { .. } => return 29u8 }
+            let sink = std.ffi.CStr.from_str("sink") catch { std.Malformed { .. } => return 30u8 }
+            let dot = std.ffi.CStr.from_str(".") catch { std.Malformed { .. } => return 31u8 }
+            let watch_name = std.ffi.CStr.from_str("watch.txt") catch { std.Malformed { .. } => return 32u8 }
+            let _ = Native.unlink(sock)
+            let fd = Native.unix_listen(sock, 8i32, 1i32)
+            if fd < 0i32 { return 5u8 }
+            let client = Native.unix_connect(sock, 0i32)
+            if client < 0i32 { return 34u8 }
+            let accepted = Native.unix_accept(fd)
+            if accepted < 0i32 { return 35u8 }
+            if Native.peercred(accepted, mut cred_pid, mut cred_uid, mut cred_gid) != 0i32 { return 36u8 }
+            if cred_pid[0] != Native.getpid() { return 37u8 }
+            if cred_uid[0] != Native.geteuid() { return 38u8 }
+            if Native.fd_close(client) != 0i32 { return 39u8 }
+            if Native.fd_close(accepted) != 0i32 { return 40u8 }
+            if Native.validate(sock, mut out_uid, mut out_mode) != 0i32 { return 6u8 }
+            if out_uid[0] != Native.geteuid() { return 7u8 }
+            if out_mode[0] != 384u32 { return 8u8 }
+            if Native.fd_close(fd) != 0i32 { return 9u8 }
+            if Native.self_exe(mut exe_buf, 4096u64) <= 0i32 { return 41u8 }
+            if exe_buf[0] != 47u8 { return 42u8 }
+            if Native.peer_exe(Native.getpid(), mut exe_buf, 4096u64) <= 0i32 { return 43u8 }
+            if Native.kill(0i32, 0i32) != -22i32 { return 44u8 }
+            if Native.kill(Native.getpid(), 0i32) != 0i32 { return 45u8 }
+            if Native.descendant(Native.getpid(), Native.getpid()) != 1i32 { return 46u8 }
+            if Native.file_exists(sock) != 1i32 { return 10u8 }
+            if Native.unlink(sock) != 0i32 { return 11u8 }
+            if Native.file_exists(sock) != 0i32 { return 12u8 }
+            if Native.unlink(sock) != -2i32 { return 13u8 }
+            if Native.write_file(data_path, payload, 5u64) != 0i32 { return 14u8 }
+            if Native.file_exists(data_path) != 1i32 { return 15u8 }
+            if Native.read_file(data_path, mut buf, 512u64) != 5i64 { return 16u8 }
+            if buf[0] != 104u8 || buf[4] != 111u8 { return 17u8 }
+            if Native.read_file(data_path, mut buf, 3u64) != -27i64 { return 18u8 }
+            if Native.write_exclusive(data_path, payload, 5u64) != -17i32 { return 19u8 }
+            if Native.write_private(priv_path, payload, 5u64) != 0i32 { return 20u8 }
+            if Native.read_file(priv_path, mut buf, 512u64) != 5i64 { return 21u8 }
+            let n = Native.resolve(data_path, mut buf, 512u64)
+            if n <= 0i32 { return 22u8 }
+            if buf[0] != 47u8 { return 23u8 }
+            if buf[n.to_u64()] != 0u8 { return 24u8 }
+            if Native.ensure_dir(dir_path) != 0i32 { return 25u8 }
+            if Native.ensure_dir(dir_path) != 0i32 { return 26u8 }
+            if Native.unlink(data_path) != 0i32 { return 27u8 }
+            if Native.unlink(priv_path) != 0i32 { return 28u8 }
+            let ifd = Native.inotify_init()
+            if ifd < 0i32 { return 47u8 }
+            let wd = Native.inotify_add_watch(ifd, dot)
+            if wd < 0i32 { return 48u8 }
+            if Native.write_file(watch_name, payload, 5u64) != 0i32 { return 49u8 }
+            if Native.fd_poll(ifd, 1i32, 1000i32) & 1i32 != 1i32 { return 50u8 }
+            if Native.inotify_drain_match(ifd, watch_name) != 1i32 { return 51u8 }
+            if Native.inotify_drain(ifd) != 0i32 { return 52u8 }
+            if Native.inotify_rm_watch(ifd, wd) != 0i32 { return 53u8 }
+            if Native.fd_close(ifd) != 0i32 { return 54u8 }
+            if Native.unlink(watch_name) != 0i32 { return 55u8 }
+            if Native.configure_env(empty, empty, empty, empty, 0i32, empty, empty) != 0i32 { return 31u8 }
+            if Native.set_volume(empty, 5i32, 0i32) != -22i32 { return 32u8 }
+            if Native.set_volume(sink, 0i32, 0i32) != 0i32 { return 33u8 }
+        }
+    }
+    0u8
+}

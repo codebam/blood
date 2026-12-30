@@ -1,0 +1,83 @@
+// host: expect-exit 42
+// Exercises clock, identity, fd, poll, pipe, inotify and descriptor ownership
+// through the trusted host crate with no standard-library dependency.
+namespace host_primitives;
+
+extern service Native {
+    fn monotonic_ns() -> u64 = "artery_sys_monotonic_ns";
+    fn realtime_sec() -> i64 = "artery_sys_realtime_sec";
+    fn getpid() -> i32 = "artery_sys_getpid";
+    fn geteuid() -> u32 = "artery_sys_geteuid";
+    fn is_debug_build() -> i32 = "artery_sys_is_debug_build";
+    fn sleep_ms(duration_ms: u32) = "artery_sys_sleep_ms";
+    fn raise_nofile(target_soft: u32) -> i32 = "artery_sys_raise_nofile";
+    fn fd_poll(fd: i32, events: i32, timeout_ms: i32) -> i32 = "artery_sys_fd_poll";
+    fn fd_set_nonblock(fd: i32, nonblock: i32) -> i32 = "artery_sys_fd_set_nonblock";
+    fn fd_read(fd: i32, @ptr mut buf: [u8], cap: u64) -> i64 = "artery_sys_fd_read";
+    fn fd_write(fd: i32, @ptr buf: [u8], len: u64) -> i64 = "artery_sys_fd_write";
+    fn fd_close(fd: i32) -> i32 = "artery_sys_fd_close";
+    fn pipe_fds(@ptr mut out_fds: [i32]) -> i32 = "artery_sys_pipe";
+    fn inotify_init() -> i32 = "artery_sys_inotify_init";
+    fn random_bytes(@ptr mut out_buf: [u8], len: u64) -> i32 = "artery_sys_random_bytes";
+    fn try_wait(pid: i32, @ptr mut out_status: [i32]) -> i32 = "artery_sys_try_wait";
+    fn status_async_wake_fd() -> i32 = "artery_sys_status_async_wake_fd";
+    fn status_async_request() -> i32 = "artery_sys_status_async_request";
+    fn status_async_poll(@ptr mut out_buf: [u8], cap: u64) -> i32 = "artery_sys_status_async_poll";
+    fn status_async_cached(@ptr mut out_buf: [u8], cap: u64) -> i32 = "artery_sys_status_async_cached";
+}
+
+pub fn main() -> u8 {
+    let input: [u8; 3] = [97u8, 98u8, 99u8]
+    let output: [u8; 8] = [0u8; 8]
+    let fds: [i32; 2] = [-1, -1]
+    let status: [i32; 1] = [0]
+    let status_buf: [u8; 4096] = [0u8; 4096]
+    provide { Native } {
+        let t0 = Native.monotonic_ns()
+        if t0 == 0u64 { return 1u8 }
+        Native.sleep_ms(1u32)
+        let t1 = Native.monotonic_ns()
+        if t1 <= t0 { return 2u8 }
+        if Native.realtime_sec() <= 1600000000i64 { return 3u8 }
+        if Native.getpid() <= 0i32 { return 4u8 }
+        let _ = Native.geteuid()
+        if Native.is_debug_build() != 0i32 { return 5u8 }
+        if Native.raise_nofile(0u32) <= 0i32 { return 6u8 }
+        if Native.fd_poll(-1i32, 1i32, 0i32) != -22i32 { return 7u8 }
+        let ino = Native.inotify_init()
+        if ino < 0i32 { return 8u8 }
+        if Native.fd_close(ino) != 0i32 { return 9u8 }
+        if Native.fd_close(ino) != -9i32 { return 10u8 }
+        if Native.pipe_fds(mut fds) != 0i32 { return 11u8 }
+        if Native.fd_poll(fds[0], 1i32, 0i32) != 0i32 { return 12u8 }
+        if Native.fd_write(fds[1], input, 3u64) != 3i64 { return 13u8 }
+        if Native.fd_poll(fds[0], 1i32, 0i32) != 1i32 { return 14u8 }
+        if Native.fd_poll(fds[1], 2i32, 0i32) != 2i32 { return 15u8 }
+        if Native.fd_read(fds[0], mut output, 3u64) != 3i64 { return 16u8 }
+        if output[0] != 97u8 || output[1] != 98u8 || output[2] != 99u8 { return 17u8 }
+        if Native.fd_set_nonblock(fds[0], 0i32) != 0i32 { return 18u8 }
+        if Native.fd_set_nonblock(fds[0], 1i32) != 0i32 { return 19u8 }
+        if Native.fd_close(fds[0]) != 0i32 { return 20u8 }
+        if Native.fd_close(fds[1]) != 0i32 { return 21u8 }
+        if Native.fd_close(fds[0]) != -9i32 { return 22u8 }
+        if Native.random_bytes(mut output, 8u64) != 0i32 { return 23u8 }
+        if Native.try_wait(999999999i32, mut status) != -10i32 { return 24u8 }
+        let wake = Native.status_async_wake_fd()
+        if wake < 0i32 { return 25u8 }
+        if Native.status_async_wake_fd() != wake { return 26u8 }
+        let _ = Native.status_async_poll(mut status_buf, 4096u64)
+        if Native.status_async_request() != 0i32 { return 27u8 }
+        let tries: u64 = 0
+        let got: i32 = 0
+        while tries < 500u64 && got <= 0i32 {
+            Native.sleep_ms(10u32)
+            got = Native.status_async_poll(mut status_buf, 4096u64)
+            tries += 1u64
+        }
+        if got <= 0i32 { return 28u8 }
+        if status_buf[0u64] != 123u8 { return 29u8 }
+        if Native.status_async_poll(mut status_buf, 4096u64) != 0i32 { return 30u8 }
+        if Native.status_async_cached(mut status_buf, 4096u64) <= 0i32 { return 31u8 }
+    }
+    42u8
+}

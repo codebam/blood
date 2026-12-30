@@ -1,0 +1,14 @@
+// host: expect-refusal
+// A mismatched return type must never be accepted as a host wrapper.
+namespace host_mismatch;
+
+extern service Native {
+    fn clock() -> i32 = "artery_sys_monotonic_ns";
+}
+
+pub fn main() -> u8 {
+    provide { Native } {
+        let _ = Native.clock()
+    }
+    0u8
+}
