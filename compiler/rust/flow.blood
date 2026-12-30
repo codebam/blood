@@ -154,7 +154,7 @@ priv fn direct_call(m: compiler.BirModule, f: compiler.BirFunction, callee: u32,
     if args.len() != cf.params.len() {
         fail RustEmitError.Malformed { item: item.clone(), at: 0u64 }
     }
-    if args.len() == 1 && stdio_blocking(m, f, cf, args[0], item)? is .Some(expr) { return expr }
+    if args.len() == 1 && blocking_call(m, f, cf, args[0], item)? is .Some(expr) { return expr }
     // Byte argument collection uses this uncounted replacement when growing
     // its owned buffer. A Rust mutable borrow cannot be temporarily moved out
     // of; replace exchanges the values without copying or dropping either.
@@ -803,6 +803,12 @@ priv fn emit_inst_collect(m: compiler.BirModule, item: str, f: compiler.BirFunct
                 if !(sk is .MutBox) { fail RustEmitError.Unsupported { item: item.clone(), message: "mutable view store operand" } }
                 out.push("    ${acc.cell} = Some(r$src.take().unwrap());
 ")
+            } else if acc.kind is .MutDirect {
+                // A `mut` parameter holds a read-write reference to the caller's
+                // value; store through it instead of treating it as borrowed.
+                let raw = owned_store_raw(m, f, src, acc.ty, dead_register(m, f, bi, ii, src), item)?
+                out.push("    *${acc.cell} = $raw;
+")
             } else {
                 fail RustEmitError.Unsupported { item: item.clone(), message: "store into a borrowed parameter" }
             }
@@ -1044,6 +1050,13 @@ priv fn emit_inst_collect(m: compiler.BirModule, item: str, f: compiler.BirFunct
                         let raw = "(${acc.ro}).get_mut(r$index as usize).expect(\"bounds_check\").as_mut().expect(\"bounds_check\")"
                         write_reg_expr(f, m, dst, raw, mut out)
                     },
+                    // Native non-take reads retain the element, so an owned
+                    // destination gets a cloned element, never a shallow copy.
+                    .OwnedBox => {
+                        let acc = place_access(m, f, place, false, item)?
+                        let raw = "(${acc.ro}).get(r$index as usize).expect(\"bounds_check\").as_ref().expect(\"bounds_check\").clone()"
+                        write_reg_expr(f, m, dst, raw, mut out)
+                    },
                     _ => fail RustEmitError.Unsupported { item: item.clone(), message: "owned buffer element read without an explicit copy" },
                 }
             }
@@ -1097,6 +1110,9 @@ priv fn emit_inst_collect(m: compiler.BirModule, item: str, f: compiler.BirFunct
             let raw = if is_u8_type(m, elem_ty) && (m.types[ty.to_u64()] is .Str || compiler.is_view_str(m, ty)) {
                 let text = reg_text_ref(m, f, src, item)?
                 "blood_rust_runtime::view_range(${text}.as_bytes(), r$start as u64, r$end as u64)"
+            } else if reg_kind(m, f, dst) is .MutBox {
+                let base = reg_slice_mut_ref(m, f, src, item)?
+                "{ let __blood_lo = r$start as usize; let __blood_hi = r$end as usize; assert!(__blood_lo <= __blood_hi && __blood_hi <= (${base}).len(), \"bounds_check\"); &mut (${base})[__blood_lo..__blood_hi] }"
             } else {
                 let base = reg_slice_ref(m, f, src, item)?
                 "{ let __blood_lo = r$start as usize; let __blood_hi = r$end as usize; assert!(__blood_lo <= __blood_hi && __blood_hi <= (${base}).len(), \"bounds_check\"); &(${base})[__blood_lo..__blood_hi] }"

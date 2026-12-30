@@ -221,12 +221,54 @@ priv fn reg_mut_defined(f: compiler.BirFunction, reg: u32) -> bool {
     false
 }
 
+/// Whether a slot expects a mutable view: an Inout parameter, or a borrowed/local
+/// slice or view that the function mutates.
+priv fn slot_takes_mut_view(m: compiler.BirModule, f: compiler.BirFunction, slot: u32) -> bool {
+    for p in f.params {
+        if p.slot == slot { return p.convention is .Inout }
+    }
+    if slot.to_u64() >= f.slots.len() || f.slots[slot.to_u64()].ty.to_u64() >= m.types.len() { return false }
+    let ty = f.slots[slot.to_u64()].ty
+    if scalar_like(m, ty) { return false }
+    match m.types[ty.to_u64()] {
+        .Mut { .. } => true,
+        .Slice { .. } | .View { .. } => slot_mut_used(f, slot),
+        _ => if slot_borrowed(f, slot) { slot_mut_used(f, slot) } else { false },
+    }
+}
+
+/// Whether a register's value ends up in a place that mutates through it, following
+/// slice-to-slice views through copies and subslices.
+priv fn reg_used_mutably(m: compiler.BirModule, f: compiler.BirFunction, reg: u32, depth: u64) -> bool {
+    if depth > 16u64 { return false }
+    for block in f.blocks {
+        for inst in block.insts {
+            match inst.op {
+                .StorePlace { place, src } =>
+                    if src == reg && slot_takes_mut_view(m, f, place.root) { return true },
+                .Copy { dst, src } =>
+                    if src == reg && reg_used_mutably(m, f, dst, depth + 1u64) { return true },
+                .SliceSub { dst, src, .. } =>
+                    if src == reg && reg_used_mutably(m, f, dst, depth + 1u64) { return true },
+                .Call { args, .. } | .CallFn { args, .. } | .CCall { args, .. } => {
+                    for a in args {
+                        if a is .ByValue { reg: arg_reg, convention: .Inout } && arg_reg == reg { return true }
+                    }
+                },
+                _ => ()
+            }
+        }
+    }
+    false
+}
+
 priv fn reg_kind(m: compiler.BirModule, f: compiler.BirFunction, reg: u32) -> CellKind {
     let ty = f.reg_types[reg.to_u64()]
     if scalar_like(m, ty) { return .Scalar }
     match m.types[ty.to_u64()] {
         .Mut { .. } => .MutBox,
-        .Slice { .. } | .View { .. } => if reg_mut_defined(f, reg) { .MutBox } else { .SharedBox },
+        .Slice { .. } => if reg_mut_defined(f, reg) || reg_used_mutably(m, f, reg, 0u64) { .MutBox } else { .SharedBox },
+        .View { .. } => if reg_mut_defined(f, reg) { .MutBox } else { .SharedBox },
         _ => if reg_borrowed(f, reg) { .SharedBox } else { .OwnedBox },
     }
 }
@@ -545,7 +587,22 @@ priv fn reg_slice_ref(m: compiler.BirModule, f: compiler.BirFunction, reg: u32, 
             .Slice { .. } => "(*r$reg.as_ref().unwrap())",
             _ => fail RustEmitError.Unsupported { item: item.clone(), message: "slice operand" },
         },
+        .MutBox => match m.types[ty.to_u64()] {
+            .Slice { .. } => "(&**r$reg.as_ref().unwrap())",
+            _ => fail RustEmitError.Unsupported { item: item.clone(), message: "slice operand" },
+        },
         _ => fail RustEmitError.Unsupported { item: item.clone(), message: "slice operand kind" },
+    }
+}
+
+priv fn reg_slice_mut_ref(m: compiler.BirModule, f: compiler.BirFunction, reg: u32, item: str) -> str fails { RustEmitError } {
+    let ty = f.reg_types[reg.to_u64()]
+    match reg_kind(m, f, reg) {
+        .MutBox => match m.types[ty.to_u64()] {
+            .Slice { .. } => "(&mut **r$reg.as_mut().unwrap())",
+            _ => fail RustEmitError.Unsupported { item: item.clone(), message: "mutable slice operand" },
+        },
+        _ => fail RustEmitError.Unsupported { item: item.clone(), message: "mutable slice operand kind" },
     }
 }
 
@@ -744,6 +801,16 @@ priv fn emit_fields(m: compiler.BirModule, fields: Vec<compiler.BirField>, item:
     }
 }
 
+/// `std.sys.CStat`: the host `struct stat` kept as 18 signed words in a
+/// `@repr(C)` wrapper. The host fills the words; no Rust struct crosses the ABI.
+priv fn cstat_shape(m: compiler.BirModule, s: compiler.BirStructDef) -> bool {
+    if !(s.repr is .C) || s.fields.len() != 1 || s.fields[0].name != "words" { return false }
+    match m.types[s.fields[0].ty.to_u64()] {
+        .Array { elem, len: 18 } => m.types[elem.to_u64()] is .Scalar { scalar: .I64 },
+        _ => false,
+    }
+}
+
 priv fn emit_nominals(m: compiler.BirModule, mut types: Vec<u32>, mut out: str) fails { RustEmitError } {
     let i = 0u64
     while i < types.len() {
@@ -764,7 +831,7 @@ priv fn emit_nominals(m: compiler.BirModule, mut types: Vec<u32>, mut out: str) 
                 // No Rust struct crosses a native ABI. A scoped address of an
                 // all-word C record exposes an independent atomic word region.
                 let word_value = word_record(m, s)
-                if (!(s.repr is .Default) && !signal_set_shape(m, s) && !timespec_shape(m, s) && !word_value && !target_int_shape(m, s))
+                if (!(s.repr is .Default) && !signal_set_shape(m, s) && !timespec_shape(m, s) && !cstat_shape(m, s) && !word_value && !target_int_shape(m, s))
                     || s.linear || (s.interior_mut && !word_value) {
                     fail RustEmitError.Unsupported { item: item.clone(), message: "non-value struct" }
                 }

@@ -208,6 +208,16 @@ marshals fixed-size signal sets, and returns errno separately when requested.
 The Blood code still decides when to retry a write, drain a signal and unmask.
 These primitives alone do not provide general Stdio or scheduler support.
 
+POSIX file calls reached by `std.os.Libc`, `std.os.FdAtSys` and `std.sys.FsSys` map to
+fixed safe Linux wrappers: `open`/`openat` register each fresh descriptor in the trusted owner
+map, `close` consumes one registered descriptor exactly once, `read` borrows an exclusive
+`[u8]`, and `fstat`/`lstat`/`stat` copy glibc's `struct stat` into the 18-word
+`std.sys.CStat` value. `std.sys.CStat` is a `@repr(C)` wrapper of 18 signed words; the
+host writes the words and no Rust struct crosses the ABI. The backend never starts a Blood task
+pool and never maps a pool page, so every `std.rt.enter_blocking` call returns the empty
+`BlockToken` and every `std.rt.exit_blocking` call asserts the empty token rather than
+invoking the native `blood_rt_pool_hook` indirect call.
+
 Not covered by this boundary, and still explicit unsupported-CCall refusals:
 - **Vein Wayland server and nested clients:** `vein_wl_display_create/destroy/get_fd`,
   `vein_wl_display_add_socket_auto`, `vein_wl_client_create_fd/get_creds/destroy`,
@@ -338,10 +348,13 @@ signature-mismatch refusal.
   elements by index, and `buf_drop_from` releases the remaining items and frees the block.
   Non-owning elements support `buf_copy_bytes` (`copy_from_slice` / `copy_from_str` /
   `copy_within`), `buf_grow_u8` and `buf_truncate`; `std.Box.into_inner` lowers
-  through `buf_pop` and `buf_drop_from`. The `runtime` fixtures cover the byte-buffer,
-  owned-buffer drain, box and fixed-array paths.
+  through `buf_pop` and `buf_drop_from`. Reading an owned element without taking it clones
+  the stored element, matching native retained loads. The `runtime` fixtures cover the
+  byte-buffer, owned-buffer drain, box and fixed-array paths.
 - **Ownership and borrows:** read parameters lower to `&T` / `&str` / `&[T]`, mutable
-  parameters to `&mut`, and `move` parameters own their value. Explicit `.clone()` copies
+  parameters to `&mut`, and `move` parameters own their value. Stores through a mutable
+  parameter write through that reference, and a subslice whose destination is mutated lowers
+  to a mutable slice. Explicit `.clone()` copies
   owners. Returned views and borrowed returns get explicit `<'a>` lifetimes derived from
   BIR return origins; returns that escape local storage are refused. Borrowed matches and
   pattern bindings keep shared loan cells for heap-bearing payloads and stage storable
@@ -377,12 +390,22 @@ signature-mismatch refusal.
   entry that declares `fails`/`needs` returns a result/service shape and is refused; exit
   status (or unit) is the MVP observation channel, so programs do not print.
 - **Owned elements in containers:** buffers and slices of owned elements support
-  indexed borrows and explicit clones, pushed/set items, consuming iteration and drop. Fills
+  indexed borrows, retained element reads cloned into owned registers, pushed/set items,
+  consuming iteration and drop. Fills
   and repeats of owned elements, moving out of an indexed owned element (rather than
   consuming the whole buffer), buffer copies over owning elements, and const buffer sources
   are refused. Fixed-array literals of owned elements lower through optional element slots.
 - **Nominal restrictions:** structs with explicit `@repr`, linear resources or interior
-  mutability, and recursive, linear, repr or grouped enums, are refused.
+  mutability, and recursive, linear, repr or grouped enums, are refused. `std.sys.CStat` is
+  accepted as a `@repr(C)` word array: its 18 signed words are copied by the trusted host.
+- **Borrowed values in aggregates and raw addresses:** aggregates whose fields hold borrowed
+  slices or views (such as `Option<[u8]>` from `std.path.OsPath.file_name_in`) are refused
+  because generated Rust aggregates have no lifetime parameters and store only owned cells.
+  Raw host pointers, `RawCPath`/`CNameStack256` stack buffers, and `getauxval(AT_PLATFORM)`
+  pointer reads are likewise refused: `blood_rust_runtime` addresses are checked region keys
+  plus offsets, never host pointers. The pinned standalone Vein scanner reaches these through
+  `std.sys.Fs`, and Artery reaches library-backed `vein_wl_*` calls, so neither pinned target
+  links through this boundary without an app-source or architecture change.
 - **Strict ownership lowering:** implicit copies of owned values, moves from borrowed
   places, mutation through shared borrows, and owned stores from arbitrary borrowed views
   are refused rather than silently cloned. Borrowed text copied into an owned `str`

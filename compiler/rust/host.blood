@@ -127,11 +127,43 @@ priv fn slice_call_arg(m: compiler.BirModule, f: compiler.BirFunction, arg: comp
     }
 }
 
+/// Read a Blood text CCall argument (owned or view `str`) as a Rust `&str`.
+priv fn text_call_arg(m: compiler.BirModule, f: compiler.BirFunction, arg: compiler.BirCallArg, item: str) -> Option<str> fails { RustEmitError } {
+    match arg {
+        .ByValue { reg, convention: .Read } => {
+            let ty = f.reg_types[reg.to_u64()]
+            if ty.to_u64() < m.types.len() && (m.types[ty.to_u64()] is .Str || compiler.is_view_str(m, ty)) {
+                .Some(reg_text_ref(m, f, reg, item)?)
+            } else { .None }
+        },
+        .ByPlace { place, convention: .Read } => {
+            let ty = compiler.place_ty(f, place)
+            if ty.to_u64() < m.types.len() && (m.types[ty.to_u64()] is .Str || compiler.is_view_str(m, ty)) {
+                .Some(place_ref_for_param(m, f, place, ty, item)?)
+            } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+/// The 18-word `std.sys.CStat` storage behind a `mut CStat` C parameter.
+priv fn cstat_call_arg(m: compiler.BirModule, f: compiler.BirFunction, arg: compiler.BirCallArg, item: str) -> Option<str> fails { RustEmitError } {
+    let .ByPlace { place, convention: .Inout } = arg else { return .None }
+    let acc = place_access(m, f, place, true, item)?
+    if acc.kind is .Scalar || acc.kind is .SharedBox || acc.kind is .SharedDirect { return .None }
+    let .Struct { def } = m.types[acc.ty.to_u64()] else { return .None }
+    let row = compiler.struct_at(m, def) ?? return .None
+    if !cstat_shape(m, m.structs[row.to_u64()]) { return .None }
+    .Some("(${acc.ro}).f0.as_mut().unwrap()")
+}
+
 /// Only these complete, plain C signatures map to fixed safe host calls.
 /// Never interpolate a foreign symbol into generated Rust or discard errno.
 priv fn host_call(m: compiler.BirModule, f: compiler.BirFunction, sig: compiler.CSignature, args: Vec<compiler.BirCallArg>, item: str) -> Option<str> fails { RustEmitError } {
-    if !(sig.kind is .Plain) || sig.variadic_from is .Some || sig.callbacks.len() != 0
+    if !(sig.kind is .Plain) || sig.callbacks.len() != 0
         || sig.ctx_params.len() != 0 || args.len() != sig.params.len() { return .None }
+    if sig.variadic_from is .Some
+        && !(sig.errno && sig.symbol == "open" && sig.variadic_from is .Some(2)) { return .None }
     if sig.errno || sig.target_mask != 255 { return stdio_call(m, f, sig, args, item)? }
     if (item == "std.rt.rt_arg_span" || item == "std.rt.arg0_bytes") && sig.symbol == "strlen"
         && sig.ret is .Int { scalar: .U64 } && args.len() == 1 && sig.params[0] is .Handle { nullable: false } {
@@ -817,14 +849,16 @@ priv fn host_call(m: compiler.BirModule, f: compiler.BirFunction, sig: compiler.
 }
 
 
-// This backend cannot start a Blood task pool. std.rt.enter_blocking returns
-// block_token_none() outside a pool, and exit_blocking ignores that token.
-// Restrict this specialization to stdio's paired calls; never swallow a live
-// token, or try to invoke the native scheduler's raw function pointer.
-priv fn stdio_blocking(m: compiler.BirModule, f: compiler.BirFunction, cf: compiler.BirFunction, arg: compiler.BirCallArg, item: str) -> Option<str> fails { RustEmitError } {
+// This backend cannot start a Blood task pool and never maps a pool page, so
+// std.rt.enter_blocking always takes the native `ROOT_POOL_PAGE == 0` path and
+// returns block_token_none(), and std.rt.exit_blocking ignores that empty token.
+// Lower both for every caller; the exit form asserts the token is empty so a live
+// scheduler token is never swallowed, and neither form invokes the native
+// scheduler's raw function pointer.
+priv fn blocking_call(m: compiler.BirModule, f: compiler.BirFunction, cf: compiler.BirFunction, arg: compiler.BirCallArg, item: str) -> Option<str> fails { RustEmitError } {
     if !(cf.params[0].convention is .Read) { return .None }
-    let enter = item == "std.stdio_enter_blocking" && function_label(m, cf) == "std.rt.enter_blocking"
-    let leave = (item == "std.write_stdio" || item == "std.linux_write_fd_no_sigpipe") && function_label(m, cf) == "std.rt.exit_blocking"
+    let enter = function_label(m, cf) == "std.rt.enter_blocking"
+    let leave = function_label(m, cf) == "std.rt.exit_blocking"
     if !enter && !leave { return .None }
     let token = if enter { cf.return_type } else { cf.params[0].ty }
     let .Struct { def } = m.types[token.to_u64()] else { return .None }
@@ -877,6 +911,56 @@ priv fn stdio_call(m: compiler.BirModule, f: compiler.BirFunction, sig: compiler
         let .Slice { elem } = m.types[acc.ty.to_u64()] else { return .None }
         if !is_u8_type(m, elem) { return .None }
         return .Some("blood_rust_host::write_once($fd, ${acc.ro})")
+    }
+    if (sig.target_mask & 1) == 0u8 { return .None }
+    if sig.variadic_from is .Some && sig.symbol == "open" && sig.variadic_from is .Some(2)
+        && sig.errno && sig.ret is .Int { scalar: .I32 } && args.len() == 3
+        && sig.params.len() == 3 && sig.params[0] is .CStr
+        && sig.params[1] is .Int { scalar: .I32 }
+        && sig.params[2] is .Int { scalar: .U32 } {
+        let path = text_call_arg(m, f, args[0], item)? ?? return .None
+        let flags = i32_call_arg(m, f, args[1], item)? ?? return .None
+        let mode = scalar_call_arg(m, f, args[2], compiler.BirScalar.U32, item)? ?? return .None
+        return .Some("blood_rust_host::open_text($path, $flags, $mode)")
+    }
+    if sig.variadic_from is .Some { return .None }
+    if sig.symbol == "openat" && sig.errno && sig.ret is .Int { scalar: .I32 } && args.len() == 4
+        && sig.params.len() == 4 && sig.params[0] is .Int { scalar: .I32 }
+        && sig.params[1] is .CStr
+        && sig.params[2] is .Int { scalar: .I32 }
+        && sig.params[3] is .Int { scalar: .U32 } {
+        let dirfd = i32_call_arg(m, f, args[0], item)? ?? return .None
+        let path = text_call_arg(m, f, args[1], item)? ?? return .None
+        let flags = i32_call_arg(m, f, args[2], item)? ?? return .None
+        let mode = scalar_call_arg(m, f, args[3], compiler.BirScalar.U32, item)? ?? return .None
+        return .Some("blood_rust_host::openat_text($dirfd, $path, $flags, $mode)")
+    }
+    if sig.symbol == "close" && sig.errno && sig.ret is .Int { scalar: .I32 } && args.len() == 1
+        && sig.params.len() == 1 && sig.params[0] is .Int { scalar: .I32 } {
+        let fd = i32_call_arg(m, f, args[0], item)? ?? return .None
+        return .Some("blood_rust_host::posix_close($fd)")
+    }
+    if sig.symbol == "read" && sig.errno && sig.ret is .Int { scalar: .I64 } && args.len() == 2
+        && sig.params.len() == 2 && sig.params[0] is .Int { scalar: .I32 }
+        && sig.params[1] is .Slice { writable: true } {
+        let fd = i32_call_arg(m, f, args[0], item)? ?? return .None
+        let buf = slice_call_arg(m, f, args[1], true, compiler.BirScalar.U8, item)? ?? return .None
+        return .Some("blood_rust_host::posix_read($fd, $buf)")
+    }
+    if sig.symbol == "fstat" && sig.errno && sig.ret is .Int { scalar: .I32 } && args.len() == 2
+        && sig.params.len() == 2 && sig.params[0] is .Int { scalar: .I32 }
+        && sig.params[1] is .StructPtr { writable: true, nullable: false } {
+        let fd = i32_call_arg(m, f, args[0], item)? ?? return .None
+        let out = cstat_call_arg(m, f, args[1], item)? ?? return .None
+        return .Some("blood_rust_host::fstat_words($fd, $out)")
+    }
+    if (sig.symbol == "lstat" || sig.symbol == "stat") && sig.errno && sig.ret is .Int { scalar: .I32 } && args.len() == 2
+        && sig.params.len() == 2 && sig.params[0] is .CStr
+        && sig.params[1] is .StructPtr { writable: true, nullable: false } {
+        let path = text_call_arg(m, f, args[0], item)? ?? return .None
+        let out = cstat_call_arg(m, f, args[1], item)? ?? return .None
+        let helper = if sig.symbol == "lstat" { "lstat_words" } else { "stat_words" }
+        return .Some("blood_rust_host::${helper}($path, $out)")
     }
     if !(sig.ret is .Int { scalar: .I32 }) || sig.target_mask != 1 { return .None }
     if item == "std.tty_sigpipe_pending" && sig.symbol == "sigpending" && sig.errno && args.len() == 1

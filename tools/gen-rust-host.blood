@@ -4133,4 +4133,116 @@ mod pam_host_tests {
         assert!(null_resp.is_null());
     }
 }")?
+    std.sys.Stdio.write_out(r##"
+unsafe extern "C" {
+    #[link_name = "lstat"]
+    fn c_lstat(path: *const c_char, buf: *mut c_void) -> c_int;
+    #[link_name = "stat"]
+    fn c_stat(path: *const c_char, buf: *mut c_void) -> c_int;
+    #[link_name = "openat"]
+    fn c_openat(dirfd: c_int, path: *const c_char, flags: c_int, ...) -> c_int;
+}
+
+/// Open a path with libc POSIX flags and register the fresh descriptor.
+pub fn open_text(path: &str, flags: i32, mode: u32) -> (i32, i32) {
+    let path = match CString::new(path) { Ok(p) => p, Err(_) => return (-1, EINVAL) };
+    // SAFETY: path is a live NUL-terminated C string; open returns a fresh descriptor.
+    let fd = unsafe { c_open(path.as_ptr(), flags, mode as c_uint) };
+    if fd < 0 { return (-1, errno()); }
+    register_fd(fd);
+    (fd, 0)
+}
+
+/// Open relative to a directory descriptor and register the fresh descriptor.
+pub fn openat_text(dirfd: i32, path: &str, flags: i32, mode: u32) -> (i32, i32) {
+    let path = match CString::new(path) { Ok(p) => p, Err(_) => return (-1, EINVAL) };
+    // SAFETY: path is a live NUL-terminated C string; openat returns a fresh descriptor.
+    let fd = unsafe { c_openat(dirfd, path.as_ptr(), flags, mode as c_uint) };
+    if fd < 0 { return (-1, errno()); }
+    register_fd(fd);
+    (fd, 0)
+}
+
+/// Consume one registered descriptor exactly once; foreign descriptors are refused.
+pub fn posix_close(fd: i32) -> (i32, i32) {
+    if fd < 0 { return (-1, EBADF); }
+    let Some(owner) = OWNED_FDS.lock().unwrap().remove(&fd) else { return (-1, EBADF); };
+    // SAFETY: consume exactly once, never retry close (even on EINTR Linux
+    // releases the descriptor and another thread may reuse the number).
+    if unsafe { c_close(owner.into_raw_fd()) } == 0 { (0, 0) } else { (-1, errno()) }
+}
+
+pub fn posix_read(fd: i32, buf: &mut [u8]) -> (i64, i32) {
+    // SAFETY: buf is a live exclusive slice for the duration of the call.
+    let n = unsafe { c_read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+    (n as i64, if n < 0 { errno() } else { 0 })
+}
+
+pub fn posix_write(fd: i32, buf: &[u8]) -> (i64, i32) {
+    // SAFETY: buf is a live shared slice for the duration of the call.
+    let n = unsafe { c_write(fd, buf.as_ptr().cast(), buf.len()) };
+    (n as i64, if n < 0 { errno() } else { 0 })
+}
+
+fn fill_stat_words(rc: c_int, raw: &[i64; 18], out: &mut [i64; 18]) -> (i32, i32) {
+    if rc == 0 { out.copy_from_slice(raw); (0, 0) } else { (-1, errno()) }
+}
+
+pub fn fstat_words(fd: i32, out: &mut [i64; 18]) -> (i32, i32) {
+    let mut raw = [0i64; 18];
+    // SAFETY: raw is 144 bytes of live aligned storage, the size of glibc's
+    // struct stat on the supported 64-bit targets.
+    let rc = unsafe { c_fstat(fd, raw.as_mut_ptr().cast()) };
+    fill_stat_words(rc, &raw, out)
+}
+
+pub fn lstat_words(path: &str, out: &mut [i64; 18]) -> (i32, i32) {
+    let cpath = match CString::new(path) { Ok(p) => p, Err(_) => return (-1, EINVAL) };
+    let mut raw = [0i64; 18];
+    // SAFETY: cpath is a live NUL-terminated string and raw is struct stat storage.
+    let rc = unsafe { c_lstat(cpath.as_ptr(), raw.as_mut_ptr().cast()) };
+    fill_stat_words(rc, &raw, out)
+}
+
+pub fn stat_words(path: &str, out: &mut [i64; 18]) -> (i32, i32) {
+    let cpath = match CString::new(path) { Ok(p) => p, Err(_) => return (-1, EINVAL) };
+    let mut raw = [0i64; 18];
+    // SAFETY: cpath is a live NUL-terminated string and raw is struct stat storage.
+    let rc = unsafe { c_stat(cpath.as_ptr(), raw.as_mut_ptr().cast()) };
+    fill_stat_words(rc, &raw, out)
+}
+
+#[test]
+fn posix_file_wrappers_roundtrip() {
+    let _g = TEST_LOCK.lock().unwrap();
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let path = std::env::temp_dir().join(format!("blood-rust-host-fs-{}-{}.tmp", std::process::id(), nonce));
+    let text = path.to_str().unwrap();
+    let (fd, err) = open_text(text, O_WRONLY | O_CREAT | O_EXCL, 0o600);
+    assert!(fd >= 0 && err == 0);
+    let (n, err) = posix_write(fd, b"hello");
+    assert_eq!((n, err), (5, 0));
+    let mut words = [0i64; 18];
+    assert_eq!(fstat_words(fd, &mut words), (0, 0));
+    assert!(words.iter().any(|&w| w != 0));
+    assert_eq!(posix_close(fd), (0, 0));
+    assert_eq!(posix_close(fd), (-1, EBADF));
+    let (fd2, err) = open_text(text, O_RDONLY, 0);
+    assert!(fd2 >= 0 && err == 0);
+    let mut buf = [0u8; 8];
+    let (n, err) = posix_read(fd2, &mut buf);
+    assert_eq!((n, err), (5, 0));
+    assert_eq!(&buf[..5], b"hello");
+    assert_eq!(posix_close(fd2), (0, 0));
+    let mut st = [0i64; 18];
+    assert_eq!(lstat_words(text, &mut st), (0, 0));
+    assert!(st.iter().any(|&w| w != 0));
+    assert_eq!(stat_words(text, &mut st), (0, 0));
+    assert!(st.iter().any(|&w| w != 0));
+    let (missing_rc, missing_err) = lstat_words("/nonexistent/blood-rust-host-nonexistent", &mut st);
+    assert_eq!((missing_rc, missing_err), (-1, ENOENT));
+    let _ = std::fs::remove_file(&path);
+}
+"##)?
 }

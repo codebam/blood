@@ -1748,3 +1748,180 @@ test "rust emit: function values use fn pointers and closure coercions" {
     }
     assert fwd
 }
+
+test "rust emit: owned buffer reads clone the element" {
+    let m = compiler.empty_module()
+    m.types = [
+        compiler.BirTypeNode.Buf { elem: 2u32 },
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U64 },
+        compiler.BirTypeNode.Str,
+    ]
+    let op = compiler.BirOp.BufGet {
+        dst: 1u32,
+        source: compiler.BirBufRead.Place { place: compiler.BirPlace { root: 0u32, projections: [] } },
+        index: 0u32,
+        bounds: compiler.Bounds.Checked,
+        take: false,
+    }
+    let inst = compiler.BirInst { origin: Option.None, ownership: Option.None, op, body_start: 0u64, body_len: 0u64 }
+    let f = compiler.BirFunction {
+        def: 0, always_inline: false, budget: .None, overflow: .None,
+        params: [], return_type: 2u32,
+        slots: [compiler.BirSlot { id: 0u32, name: "items", ty: 0u32, kind: compiler.BirSlotKind.Local }],
+        reg_types: [1u32, 2u32], uses_arena: false,
+        fails: .None, wired: [], needs: [], call_caps: [],
+        blocks: [compiler.BirBlock { id: 0u32, label: "b", insts: [inst], term: .Return { value: 1u32, origin: .None }, loop_origin: .None }],
+    }
+    let pending: Vec<u32> = []
+    let out = ""
+    emit_inst(m, "b", f, 0, 0, mut out, mut pending)?
+    assert out.contains(".get(r0 as usize).expect(\"bounds_check\").as_ref().expect(\"bounds_check\").clone()")
+    assert out.contains("r1 = Some(")
+}
+
+test "rust emit: blocking enter and exit lower for every caller without the pool hook" {
+    let m = compiler.empty_module()
+    m.types = [
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U64 },
+        compiler.BirTypeNode.Struct { def: 40u32 },
+        compiler.BirTypeNode.Enum { def: 41u32 },
+        compiler.BirTypeNode.Unit,
+    ]
+    m.structs = [compiler.BirStructDef {
+        def: 40u32, copy: true,
+        fields: [
+            compiler.BirField { name: "page_id", ty: 0u32 },
+            compiler.BirField { name: "slot", ty: 0u32 },
+            compiler.BirField { name: "gen", ty: 0u32 },
+        ],
+        field_ranges: [],
+    }]
+    m.enums = [compiler.BirEnumDef {
+        def: 41u32, copy: true, group: [],
+        variants: [compiler.BirVariantDef { name: "Readiness", fields: [], field_ranges: [] }],
+    }]
+    m.names = [
+        compiler.BirName { def: 7u32, name: "std.rt.enter_blocking" },
+        compiler.BirName { def: 8u32, name: "std.rt.exit_blocking" },
+    ]
+    let enter_callee = compiler.BirFunction {
+        def: 7u32, always_inline: false, budget: .None, overflow: .None,
+        params: [compiler.BirParam { name: "kind", slot: 0u32, ty: 2u32, convention: .Read }],
+        return_type: 1u32, slots: [], reg_types: [], uses_arena: false,
+        fails: .None, wired: [], needs: [], call_caps: [], blocks: [],
+    }
+    let exit_callee = compiler.BirFunction {
+        def: 8u32, always_inline: false, budget: .None, overflow: .None,
+        params: [compiler.BirParam { name: "tok", slot: 0u32, ty: 1u32, convention: .Read }],
+        return_type: 3u32, slots: [], reg_types: [], uses_arena: false,
+        fails: .None, wired: [], needs: [], call_caps: [], blocks: [],
+    }
+    let caller = compiler.BirFunction {
+        def: 0, always_inline: false, budget: .None, overflow: .None,
+        params: [], return_type: 1u32, slots: [], reg_types: [2u32], uses_arena: false,
+        fails: .None, wired: [], needs: [], call_caps: [], blocks: [],
+    }
+    let arg = compiler.BirCallArg.ByValue { reg: 0u32, convention: .Read }
+    let enter = blocking_call(m, caller, enter_callee, arg.clone(), "any.caller")?
+    let .Some(enter_expr) = enter else { assert false; return }
+    assert enter_expr.contains("S40 { f0: 0, f1: 0, f2: 0 }")
+    let leave = blocking_call(m, caller, exit_callee, arg, "any.caller")?
+    let .Some(leave_expr) = leave else { assert false; return }
+    assert leave_expr.contains("assert_eq!((tok.f0, tok.f1, tok.f2), (0, 0, 0))")
+}
+
+test "rust emit: stores through mutable parameters write the referent" {
+    let m = compiler.empty_module()
+    m.types = [
+        compiler.BirTypeNode.Buf { elem: 1u32 },
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U8 },
+        compiler.BirTypeNode.Unit,
+    ]
+    let store = compiler.BirInst {
+        origin: Option.None, ownership: Option.None,
+        op: compiler.BirOp.StorePlace {
+            place: compiler.BirPlace { root: 0u32, projections: [] },
+            src: 0u32,
+        },
+        body_start: 0u64, body_len: 0u64,
+    }
+    let f = compiler.BirFunction {
+        def: 0, always_inline: false, budget: .None, overflow: .None,
+        params: [compiler.BirParam { name: "into", slot: 0u32, ty: 0u32, convention: .Inout }],
+        return_type: 2u32,
+        slots: [compiler.BirSlot { id: 0u32, name: "into", ty: 0u32, kind: compiler.BirSlotKind.Local }],
+        reg_types: [0u32, 2u32], uses_arena: false,
+        fails: .None, wired: [], needs: [], call_caps: [],
+        blocks: [compiler.BirBlock { id: 0u32, label: "b", insts: [store], term: .Return { value: 1u32, origin: .None }, loop_origin: .None }],
+    }
+    let pending: Vec<u32> = []
+    let out = ""
+    emit_inst(m, "b", f, 0, 0, mut out, mut pending)?
+    assert out.contains("*slot0 = r0.take().unwrap();")
+}
+
+test "rust emit: mutable subslices stay mutable views" {
+    let m = compiler.empty_module()
+    m.types = [
+        compiler.BirTypeNode.Slice { elem: 1u32 },
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U8 },
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U64 },
+    ]
+    let place0 = compiler.BirPlace { root: 0u32, projections: [] }
+    let place1 = compiler.BirPlace { root: 1u32, projections: [] }
+    let insts: Vec<compiler.BirInst> = [
+        compiler.BirInst {
+            origin: Option.None, ownership: Option.None,
+            op: compiler.BirOp.LoadPlace { dst: 0u32, place: place0 },
+            body_start: 0u64, body_len: 0u64,
+        },
+        compiler.BirInst {
+            origin: Option.None, ownership: Option.None,
+            op: compiler.BirOp.Const { dst: 2u32, value: .Scalar { scalar: compiler.BirScalar.U64, bits: 0u64 } },
+            body_start: 0u64, body_len: 0u64,
+        },
+        compiler.BirInst {
+            origin: Option.None, ownership: Option.None,
+            op: compiler.BirOp.Const { dst: 3u32, value: .Scalar { scalar: compiler.BirScalar.U64, bits: 4u64 } },
+            body_start: 0u64, body_len: 0u64,
+        },
+        compiler.BirInst {
+            origin: Option.None, ownership: Option.None,
+            op: compiler.BirOp.SliceSub { dst: 1u32, elem_ty: 1u32, src: 0u32, start: 2u32, end: 3u32, bounds: compiler.Bounds.Checked },
+            body_start: 0u64, body_len: 0u64,
+        },
+        compiler.BirInst {
+            origin: Option.None, ownership: Option.None,
+            op: compiler.BirOp.StorePlace { place: place1.clone(), src: 1u32 },
+            body_start: 0u64, body_len: 0u64,
+        },
+        compiler.BirInst {
+            origin: Option.None, ownership: Option.None,
+            op: compiler.BirOp.Call { dst: 0u32, callee: 9u32, args: [compiler.BirCallArg.ByPlace { place: place1, convention: .Inout }] },
+            body_start: 0u64, body_len: 0u64,
+        },
+    ]
+    let f = compiler.BirFunction {
+        def: 0, always_inline: false, budget: .None, overflow: .None,
+        params: [compiler.BirParam { name: "buf", slot: 0u32, ty: 0u32, convention: .Inout }],
+        return_type: 0u32,
+        slots: [
+            compiler.BirSlot { id: 0u32, name: "buf", ty: 0u32, kind: compiler.BirSlotKind.Local },
+            compiler.BirSlot { id: 1u32, name: "sub", ty: 0u32, kind: compiler.BirSlotKind.Local },
+        ],
+        reg_types: [0u32, 0u32, 2u32, 2u32], uses_arena: false,
+        fails: .None, wired: [], needs: [], call_caps: [],
+        blocks: [compiler.BirBlock { id: 0u32, label: "b", insts, term: .Return { value: 0u32, origin: .None }, loop_origin: .None }],
+    }
+    let pending: Vec<u32> = []
+    let load_out = ""
+    emit_inst(m, "b", f, 0, 0, mut load_out, mut pending)?
+    assert load_out.contains("r0 = Some((&mut *slot0));")
+    let slice_out = ""
+    emit_inst(m, "b", f, 0, 3, mut slice_out, mut pending)?
+    assert slice_out.contains("(&mut **r0.as_mut().unwrap())")
+    assert slice_out.contains("&mut ((&mut **r0.as_mut().unwrap()))[__blood_lo..__blood_hi]")
+    let store_out = ""
+    emit_inst(m, "b", f, 0, 4, mut store_out, mut pending)?
+    assert store_out.contains("slot1 = Some(r1.take().unwrap());")
+}
