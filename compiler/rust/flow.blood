@@ -372,13 +372,26 @@ priv fn emit_inst(m: compiler.BirModule, item: str, f: compiler.BirFunction, bi:
         },
         .LoadConstDef { dst, def_hash } => {
             let ty = f.reg_types[dst.to_u64()]
+            let kind = reg_kind(m, f, dst)
             let expr = if compiler.baked_const_literal(m, def_hash, ty) is .Some(lit) {
                 literal_text(lit, item)?
             } else if compiler.static_const_text(m, def_hash) is .Some(text) {
                 let lit = rust_string_literal(text)
-                if reg_kind(m, f, dst) is .OwnedBox { "blood_rust_runtime::Text::from($lit)" } else { lit }
+                if kind is .OwnedBox { "blood_rust_runtime::Text::from($lit)" } else { lit }
+            } else if compiler.const_trap(m) is .Some {
+                fail RustEmitError.Unsupported { item: item.clone(), message: "const definition without a lowerable value" }
             } else {
-                fail RustEmitError.Unsupported { item: item.clone(), message: "const definition without a baked text or scalar value" }
+                let def = compiler.const_at(m, def_hash) ?? fail RustEmitError.Unsupported { item: item.clone(), message: "const definition without a lowerable value" }
+                match def.baked {
+                    .Some(compiler.BirConstValue.Value { value }) => {
+                        if scalar_like(m, ty) || kind is .OwnedBox {
+                            const_value_expr(m, value, ty, item)?
+                        } else {
+                            fail RustEmitError.Unsupported { item: item.clone(), message: "borrowed const definition of a non-scalar value" }
+                        }
+                    },
+                    _ => fail RustEmitError.Unsupported { item: item.clone(), message: "const definition without a lowerable value" },
+                }
             }
             write_reg_expr(f, m, dst, expr, mut out)
         },

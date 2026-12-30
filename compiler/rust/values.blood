@@ -557,6 +557,114 @@ priv fn dead_register(m: compiler.BirModule, f: compiler.BirFunction, bi: u64, i
     compiler.can_take_plain_register(f, bi, ii, reg)
 }
 
+priv fn const_value_expr(m: compiler.BirModule, id: u32, ty: u32, item: str) -> str fails { RustEmitError } {
+    if ty.to_u64() >= m.types.len() { fail RustEmitError.Malformed { item: item.clone(), at: ty.to_u64() } }
+    if id.to_u64() >= m.baked.len() { fail RustEmitError.Unsupported { item: item.clone(), message: "const definition with an invalid baked value" } }
+    let node = m.baked[id.to_u64()]
+    match m.types[ty.to_u64()] {
+        .Unit => match node {
+            .Unit => "()",
+            _ => fail RustEmitError.Unsupported { item: item.clone(), message: "const definition value shape for unit" },
+        },
+        .Bool => match node {
+            .Bool { value } => if value { "true" } else { "false" },
+            _ => fail RustEmitError.Unsupported { item: item.clone(), message: "const definition value shape for bool" },
+        },
+        .Scalar { scalar } => match node {
+            .Scalar { bits, .. } => scalar_literal(scalar, bits, item)?,
+            _ => fail RustEmitError.Unsupported { item: item.clone(), message: "const definition value shape for scalar" },
+        },
+        .Str => match node {
+            .Str { value } => "blood_rust_runtime::Text::from(${rust_string_literal(value)})",
+            _ => fail RustEmitError.Unsupported { item: item.clone(), message: "const definition value shape for text" },
+        },
+        .Struct { def } => {
+            let row = compiler.struct_at(m, def) ?? fail RustEmitError.Malformed { item: item.clone(), at: def.to_u64() }
+            let s = m.structs[row.to_u64()]
+            match node {
+                .Struct { def: node_def, fields } => {
+                    if node_def != def || fields.len() != s.fields.len() {
+                        fail RustEmitError.Unsupported { item: item.clone(), message: "const definition field layout" }
+                    }
+                    let inner = ""
+                    for i in 0..s.fields.len() {
+                        let fty = s.fields[i].ty
+                        let raw = const_value_expr(m, fields[i].value, fty, item)?
+                        if scalar_like(m, fty) { inner.push("f${i}: $raw, ") } else { inner.push("f${i}: Some($raw), ") }
+                    }
+                    "S${def} { ${inner} }"
+                },
+                _ => fail RustEmitError.Unsupported { item: item.clone(), message: "const definition value shape for struct" },
+            }
+        },
+        .Enum { def } => {
+            let row = compiler.enum_at(m, def) ?? fail RustEmitError.Malformed { item: item.clone(), at: def.to_u64() }
+            let e = m.enums[row.to_u64()]
+            match node {
+                .Enum { def: node_def, variant, fields } => {
+                    if node_def != def { fail RustEmitError.Unsupported { item: item.clone(), message: "const definition enum identity" } }
+                    let vi = compiler.variant_index(e, variant)
+                    if vi >= e.variants.len() { fail RustEmitError.Unsupported { item: item.clone(), message: "const definition enum variant" } }
+                    let vfields = e.variants[vi].fields
+                    if fields.len() != vfields.len() { fail RustEmitError.Unsupported { item: item.clone(), message: "const definition variant layout" } }
+                    let inner = ""
+                    for i in 0..vfields.len() {
+                        let fty = vfields[i].ty
+                        let raw = const_value_expr(m, fields[i].value, fty, item)?
+                        if scalar_like(m, fty) { inner.push("f${i}: $raw, ") } else { inner.push("f${i}: Some($raw), ") }
+                    }
+                    "E${def}::V${vi} { ${inner} }"
+                },
+                _ => fail RustEmitError.Unsupported { item: item.clone(), message: "const definition value shape for enum" },
+            }
+        },
+        .Tuple { items: tys } => match node {
+            .Tuple { items } => {
+                if items.len() != tys.len() { fail RustEmitError.Unsupported { item: item.clone(), message: "const definition tuple layout" } }
+                let inner = ""
+                for i in 0..tys.len() {
+                    let fty = tys[i]
+                    let raw = const_value_expr(m, items[i], fty, item)?
+                    if scalar_like(m, fty) { inner.push("f${i}: $raw, ") } else { inner.push("f${i}: Some($raw), ") }
+                }
+                "Tuple${ty} { ${inner} }"
+            },
+            _ => fail RustEmitError.Unsupported { item: item.clone(), message: "const definition value shape for tuple" },
+        },
+        .Array { elem, len } => match node {
+            .Array { items } => {
+                if items.len() != len.to_u64() { fail RustEmitError.Unsupported { item: item.clone(), message: "const definition array layout" } }
+                let out = "["
+                for k in items {
+                    let raw = const_value_expr(m, k, elem, item)?
+                    if scalar_like(m, elem) { out.push("$raw, ") } else { out.push("Some($raw), ") }
+                }
+                out.push("]")
+                out
+            },
+            _ => fail RustEmitError.Unsupported { item: item.clone(), message: "const definition value shape for array" },
+        },
+        .Buf { elem } => match node {
+            .Array { items } => {
+                if items.len() == 0u64 {
+                    if is_u8_type(m, elem) { "blood_rust_runtime::Bytes::new()" } else { "Vec::<${elem_slot_type(m, elem, item)?}>::new()" }
+                } else {
+                    let out = "vec!["
+                    for k in items {
+                        let raw = const_value_expr(m, k, elem, item)?
+                        if scalar_like(m, elem) { out.push("$raw, ") } else { out.push("Some($raw), ") }
+                    }
+                    out.push("]")
+                    out
+                }
+            },
+            _ => fail RustEmitError.Unsupported { item: item.clone(), message: "const definition value shape for buffer" },
+        },
+        .Slice { .. } | .View { .. } | .Mut { .. } | .Fn { .. } | .Closure { .. } | .Simd { .. } | .RuntimeCell { .. } =>
+            fail RustEmitError.Unsupported { item: item.clone(), message: "const definition of ${type_description(m, ty)}" },
+    }
+}
+
 priv fn rust_string_literal(s: str) -> str {
     let out = "\""
     let start = 0u64
@@ -656,6 +764,9 @@ enum E$def {
                 }
                 out.push("}
 ")
+            },
+            .Array { elem, .. } | .Buf { elem } | .Slice { elem } | .View { elem } => {
+                if !types.contains(elem) { types.push(elem) }
             },
             _ => (),
         }

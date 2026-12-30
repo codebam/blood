@@ -1,0 +1,36 @@
+// diff: expect-exit 57
+// Non-scalar constants: record arrays, string arrays and a single record lower by value.
+pub struct CliOpt {
+    pub flag: str
+    pub value: str
+    pub what: str
+}
+
+const OPTIONS: [CliOpt; 4] = [
+    CliOpt { flag: "--headless", value: "", what: "no window" },
+    CliOpt { flag: "--width", value: "N", what: "output width" },
+    CliOpt { flag: "--height", value: "N", what: "output height" },
+    CliOpt { flag: "--debug", value: "", what: "enable debug logging" },
+]
+const NAMES: [str; 3] = ["alpha", "beta", "gamma"]
+const DEFAULT: CliOpt = CliOpt { flag: "--auto", value: "", what: "automatic" }
+
+pub fn main() -> u8 {
+    let opt = OPTIONS[1]
+    let dflt = DEFAULT
+    let total: u64 = 0
+    total += opt.flag.len
+    total += opt.value.len
+    total += opt.what.len
+    total += NAMES[0].len
+    total += NAMES[1].len
+    total += NAMES[2].len
+    total += dflt.flag.len
+    total += dflt.what.len
+    total += OPTIONS.len
+    let exact = opt.flag == "--width" && opt.value == "N" && opt.what == "output width"
+        && NAMES[0] == "alpha" && NAMES[2] == "gamma"
+        && dflt.flag == "--auto" && dflt.what == "automatic"
+        && OPTIONS[2].flag == "--height" && OPTIONS[3].what == "enable debug logging"
+    if exact && total == 53u64 { 57 } else { 0 }
+}

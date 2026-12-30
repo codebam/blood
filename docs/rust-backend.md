@@ -65,7 +65,11 @@ status argument. The application cannot pass a pointer or choose a C symbol.
   This does not implement a scheduler or asynchronous interrupt delivery.
 - **Target and constants:** the shared compiler target pass folds OS queries and
   prunes dead branches before Rust call discovery. Baked scalar and text constants
-  lower as literals.
+  lower as literals. Baked array, tuple, record and enum constants lower by value with
+  the same optional-slot layout as runtime aggregates, including string-bearing fields
+  and computed initializers such as lookup tables. Each load builds the exact value and
+  emits every nominal Rust type its fields or elements need; missing, failed or trapping
+  initializers are refused instead of being approximated.
 - **Arena C strings:** arena marks own thread-local frames of NUL-terminated
   strings. Copyable handles are unique keys, never addresses. A scoped borrow
   cannot outlive its frame. Restoring a mark or unwinding drops the allocations.

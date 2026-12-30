@@ -1,0 +1,17 @@
+// diff: expect-exit 61
+// Computed const arrays and const slice reads lower without dropping values.
+const LUT16: [u8; 16] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8]
+const LUT32: [u8; 32] = std.bytes.repeat_lut16_to_32(LUT16)
+
+fn sum(xs: [u8]) -> u64 {
+    let total: u64 = 0
+    for i in 0..xs.len { total += xs[i].to_u64() }
+    total
+}
+
+pub fn main() -> u8 {
+    let ok = sum(LUT32) == 272u64
+        && LUT32[0] == 1u8 && LUT32[15] == 16u8 && LUT32[16] == 1u8 && LUT32[31] == 16u8
+        && LUT32.len == 32
+    if ok { 61 } else { 0 }
+}

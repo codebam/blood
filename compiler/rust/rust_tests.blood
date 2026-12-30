@@ -981,3 +981,118 @@ test "rust emit: slice locals written by stores or calls become mutable borrows"
     }
     assert slot_kind(m, f, 0u32) is CellKind.MutBox
 }
+
+test "rust emit: non-scalar constants render exact typed Rust values" {
+    let m = compiler.empty_module()
+    m.types = [
+        .Unit,
+        .Str,
+        .Scalar { scalar: .U64 },
+        .Scalar { scalar: .U8 },
+        .Struct { def: 10 },
+        .Array { elem: 4, len: 2 },
+        .Tuple { items: [2, 1] },
+        .Enum { def: 11 },
+        .Array { elem: 3, len: 2 },
+    ]
+    m.structs = [compiler.BirStructDef {
+        def: 10,
+        fields: [
+            compiler.BirField { name: "flag", ty: 1 },
+            compiler.BirField { name: "value", ty: 1 },
+            compiler.BirField { name: "what", ty: 1 },
+        ],
+        field_ranges: [],
+    }]
+    m.enums = [compiler.BirEnumDef {
+        def: 11,
+        variants: [
+            compiler.BirVariantDef { name: "Fast", fields: [], field_ranges: [] },
+            compiler.BirVariantDef { name: "Careful", fields: [compiler.BirField { name: "0", ty: 2 }], field_ranges: [] },
+        ],
+        group: [],
+    }]
+    m.baked = [
+        compiler.BirConstNode.Str { value: "--flag" },
+        compiler.BirConstNode.Str { value: "" },
+        compiler.BirConstNode.Str { value: "width" },
+        compiler.BirConstNode.Struct { def: 10, fields: [
+            compiler.BirConstField { name: "flag", value: 0 },
+            compiler.BirConstField { name: "value", value: 1 },
+            compiler.BirConstField { name: "what", value: 2 },
+        ] },
+        compiler.BirConstNode.Array { items: [3, 3] },
+        compiler.BirConstNode.Scalar { scalar: .U64, bits: 42 },
+        compiler.BirConstNode.Tuple { items: [5, 0] },
+        compiler.BirConstNode.Scalar { scalar: .U64, bits: 4 },
+        compiler.BirConstNode.Enum { def: 11, variant: "Careful", fields: [compiler.BirConstField { name: "0", value: 7 }] },
+        compiler.BirConstNode.Scalar { scalar: .U8, bits: 3 },
+        compiler.BirConstNode.Scalar { scalar: .U8, bits: 5 },
+        compiler.BirConstNode.Array { items: [9, 10] },
+    ]
+    let s = const_value_expr(m, 3, 4, "t")?
+    assert s.contains("S10 { f0: Some(blood_rust_runtime::Text::from(\"--flag\")), f1: Some(blood_rust_runtime::Text::from(\"\")), f2: Some(blood_rust_runtime::Text::from(\"width\")),")
+    let arr = const_value_expr(m, 4, 5, "t")?
+    assert arr.starts_with("[Some(S10 {")
+    assert arr.contains("}), Some(S10 {")
+    let tup = const_value_expr(m, 6, 6, "t")?
+    assert tup.contains("Tuple6 { f0: 42u64, f1: Some(blood_rust_runtime::Text::from(\"--flag\")),")
+    let en = const_value_expr(m, 8, 7, "t")?
+    assert en.contains("E11::V1 { f0: 4u64,")
+    let tab = const_value_expr(m, 11, 8, "t")?
+    assert tab == "[3u8, 5u8, ]"
+    let refused = try {
+        let _ = const_value_expr(m, 3, 0, "t")?
+        false
+    } catch {
+        RustEmitError.Unsupported { message, .. } => message.contains("const definition")
+        _ => ?
+    }
+    assert refused
+}
+
+test "rust emit: non-scalar constants lower through LoadConstDef" {
+    provide { std.os.Libc } {
+        let src = "namespace rp;
+const TABLE: [u8; 4] = [3u8, 5u8, 7u8, 11u8]
+const PAIR: (u64, u8) = (5u64, 2u8)
+enum Kind { A(u64), B }
+const K: Kind = .A(3u64)
+pub fn main() -> u8 {
+    let x = match K { .A(v) => v, .B => 0u64 }
+    if TABLE[2] == 7u8 && TABLE.len == 4 && PAIR.0 == 5u64 && PAIR.1 == 2u8 && x == 3u64 { 7 } else { 0 }
+}
+"
+        let target = blood.drive_core.host_target_triple()
+        let prog = close_sample([("src/main.blood", src)], "rp.main", target)?
+        let text = emit_rust_source(prog)?
+        assert text.contains("Some([3u8, 5u8, 7u8, 11u8, ])")
+        assert text.contains("f0: 5u64, f1: 2u8,")
+        assert text.contains("::V0 { f0: 3u64,")
+    }
+}
+
+test "rust emit: string-bearing non-scalar constants emit owned values and nominals" {
+    provide { std.os.Libc } {
+        let src = "namespace rp;
+struct CliOpt { pub flag: str, pub what: str }
+const OPTIONS: [CliOpt; 2] = [CliOpt { flag: \"--drm\", what: \"take drm\" }, CliOpt { flag: \"--width\", what: \"width\" }]
+const NAMES: [str; 2] = [\"alpha\", \"beta\"]
+pub fn main() -> u8 {
+    let opt = OPTIONS[1]
+    if opt.flag.len == 7 && opt.what.len == 5 && NAMES[0].len == 5 && NAMES[1].len == 4 && NAMES.len == 2 { 7 } else { 0 }
+}
+"
+        let stub = "namespace std.rt;
+pub fn buf_flush() {}
+pub fn str_free_val(data: u64, cap: u64) {}
+pub fn str_clone_val(data: u64, len: u64, cap: u64) -> (u64, u64, u64) { (data, len, cap) }
+"
+        let target = blood.drive_core.host_target_triple()
+        let prog = close_sample([("src/main.blood", src), ("std/rt/stub.blood", stub)], "rp.main", target)?
+        let text = emit_rust_source(prog)?
+        assert text.contains("struct S")
+        assert text.contains("blood_rust_runtime::Text::from(\"--width\")")
+        assert text.contains("blood_rust_runtime::Text::from(\"beta\")")
+    }
+}

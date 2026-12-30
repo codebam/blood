@@ -1,0 +1,41 @@
+// diff: expect-exit 59
+// Fixed-array tables, tuples and enums with scalar and string payloads lower by value.
+const TABLE: [u8; 8] = [3u8, 5u8, 7u8, 11u8, 13u8, 17u8, 19u8, 23u8]
+const XML_CLASS: [u8; 8] = [0u8, 0u8, 4u8, 1u8, 4u8, 2u8, 0u8, 0u8]
+const PAIR: (u64, u8) = (9u64, 2u8)
+enum Mode {
+    Fast
+    Careful(u64)
+    Tagged(str)
+}
+const MODE: Mode = .Careful(4u64)
+const NAME_MODE: Mode = .Tagged("beta")
+
+fn is_space(i: u64) -> bool { (XML_CLASS[i] & 4u8) != 0u8 }
+
+fn mode_bonus(m: Mode) -> u64 {
+    match m {
+        .Fast => 1u64,
+        .Careful(n) => n,
+        .Tagged(s) => s.len,
+    }
+}
+
+fn mode_is_tagged(m: Mode) -> bool {
+    match m {
+        .Fast => false,
+        .Careful(_) => false,
+        .Tagged(s) => s == "beta",
+    }
+}
+
+pub fn main() -> u8 {
+    let ok = TABLE[0] == 3u8 && TABLE[3] == 11u8 && TABLE[7] == 23u8
+        && TABLE.len == 8
+        && PAIR.0 == 9u64 && PAIR.1 == 2u8
+        && mode_bonus(MODE) == 4u64
+        && mode_bonus(NAME_MODE) == 4u64
+        && mode_is_tagged(NAME_MODE)
+        && is_space(2) && is_space(4) && !is_space(1) && !is_space(5)
+    if ok { 59 } else { 0 }
+}
