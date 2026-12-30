@@ -507,6 +507,183 @@ pub fn main() -> u8 { provide { Native } { let _ = Native.clock(); 0u8 } }
     }
 }
 
+test "rust emit: vein loop, xwayland, wayland and seat host shims lower to safe Rust" {
+    provide { std.os.Libc } {
+        let src = "namespace rp;
+extern service Native {
+    fn epoll_create() -> i32 = \"vein_loop_epoll_create\";
+    fn epoll_add(epfd: i32, fd: i32, mask: u32, token: u64) -> i32 = \"vein_loop_epoll_add\";
+    fn epoll_del(epfd: i32, fd: i32) -> i32 = \"vein_loop_epoll_del\";
+    fn epoll_close(epfd: i32) = \"vein_loop_epoll_close\";
+    fn loop_close_fd(fd: i32) = \"vein_loop_close_fd\";
+    fn timer_create() -> i32 = \"vein_loop_timer_create\";
+    fn timer_set(tfd: i32, initial_ns: u64, interval_ns: u64) -> i32 = \"vein_loop_timer_set\";
+    fn signal_create(sig_mask: u32) -> i32 = \"vein_loop_signal_create\";
+    fn waker_create() -> i32 = \"vein_loop_waker_create\";
+    fn waker_drain(efd: i32) -> u64 = \"vein_loop_waker_drain\";
+    fn xw_socketpair(mut out_fd0: i32, mut out_fd1: i32) -> i32 = \"vein_xw_socketpair\";
+    fn xw_pipe(mut out_read_fd: i32, mut out_write_fd: i32) -> i32 = \"vein_xw_pipe\";
+    fn xw_waitpid(pid: i32, nohang: i32, mut out_status: i32) -> i32 = \"vein_xw_waitpid\";
+    fn xw_kill(pid: i32, sig: i32) -> i32 = \"vein_xw_kill\";
+    fn xw_sleep_ms(ms: i32) = \"vein_xw_sleep_ms\";
+    fn xw_close_fd(fd: i32) = \"vein_xw_close_fd\";
+    fn wl_close_fd(fd: i32) = \"vein_wl_close_fd\";
+    fn wl_is_listening(fd: i32) -> i32 = \"vein_wl_fd_is_unix_listening_socket\";
+    fn wl_is_watchable(fd: i32) -> i32 = \"vein_wl_fd_is_watchable_close_fd\";
+    fn seat_socketpair(mut out_fd0: i32, mut out_fd1: i32) -> i32 = \"vein_seat_socketpair_unix\";
+    fn seat_fd_close(fd: i32) = \"vein_seat_fd_close\";
+    fn pam_in_flight() -> i32 = \"artery_pam_async_in_flight\";
+    fn pam_poll(@ptr mut out_generation: [u64], @ptr mut out_ok: [i32], @ptr mut err_buf: [u8], err_cap: u64) -> i32 = \"artery_pam_async_poll\";
+}
+pub fn main() -> u8 {
+    let a: i32 = -1
+    let b: i32 = -1
+    let pr: i32 = -1
+    let pw: i32 = -1
+    let st: i32 = 0
+    let gen_buf: [u64; 1] = [0u64]
+    let ok_buf: [i32; 1] = [0i32]
+    let err_buf: [u8; 512] = [0u8; 512]
+    provide { Native } {
+        let ep = Native.epoll_create()
+        let _ = Native.epoll_add(ep, 0, 1u32, 7u64)
+        let _ = Native.epoll_del(ep, 0)
+        Native.epoll_close(ep)
+        Native.loop_close_fd(ep)
+        let tfd = Native.timer_create()
+        let _ = Native.timer_set(tfd, 1u64, 0u64)
+        let sfd = Native.signal_create(8u32)
+        let efd = Native.waker_create()
+        let _ = Native.waker_drain(efd)
+        let _ = Native.xw_socketpair(mut a, mut b)
+        let _ = Native.xw_pipe(mut pr, mut pw)
+        let _ = Native.xw_waitpid(0, 0, mut st)
+        let _ = Native.xw_kill(0, 0)
+        Native.xw_sleep_ms(0)
+        Native.xw_close_fd(pr)
+        Native.xw_close_fd(pw)
+        Native.wl_close_fd(a)
+        let _ = Native.wl_is_listening(b)
+        let _ = Native.wl_is_watchable(b)
+        let _ = Native.seat_socketpair(mut a, mut b)
+        Native.seat_fd_close(a)
+        Native.seat_fd_close(b)
+        let _ = Native.pam_in_flight()
+        let _ = Native.pam_poll(mut gen_buf, mut ok_buf, mut err_buf, 512u64)
+    }
+    0u8
+}
+"
+        let prog = close_sample([("src/main.blood", src)], "rp.main", blood.drive_core.host_target_triple())?
+        let text = emit_rust_source(prog)?
+        assert text.contains("#![forbid(unsafe_code)]")
+        for name in [
+            "loop_epoll_create()", "loop_epoll_add(", "loop_epoll_del(", "loop_epoll_close(",
+            "loop_close_fd(", "loop_timer_create()", "loop_timer_set(", "loop_signal_create(",
+            "loop_waker_create()", "loop_waker_drain(", "xw_socketpair(", "xw_pipe(",
+            "xw_waitpid(", "xw_kill(", "xw_sleep_ms(", "xw_close_fd(", "wl_close_fd(",
+            "wl_fd_is_unix_listening_socket(", "wl_fd_is_watchable_close_fd(",
+            "seat_socketpair_unix(", "seat_fd_close(", "pam_async_in_flight(", "pam_async_poll(",
+        ] {
+            assert text.contains("blood_rust_host::${name}")
+        }
+        assert !text.contains("unsafe {") && !text.contains("extern ")
+    }
+}
+
+test "rust emit: compositor pixel and keymap host shims lower to safe Rust" {
+    provide { std.os.Libc } {
+        let src = "namespace rp;
+extern service Render {
+    fn current_user(@ptr mut out_buf: [u8], out_cap: u64) -> i32 = \"artery_sys_current_user\";
+    fn create_keymap_fd(@ptr data: [u8], len: u64) -> i32 = \"artery_sys_create_keymap_fd\";
+    fn fill_bg(@ptr mut dst: [u8], dst_len: u64, b: u8, g: u8, r: u8) = \"artery_sys_fill_bg\";
+    fn fill_rect_alpha(@ptr mut dst: [u8], dst_len: u64, fw: i32, fh: i32, x: i32, y: i32, w: i32, h: i32, b: u8, g: u8, r: u8, a: u8) = \"artery_sys_fill_rect_alpha\";
+    fn rgba_to_bgra_region(@ptr mut dst: [u8], dst_len: u64, fb_w: i32, fb_h: i32, @ptr src: [u8], src_len: u64, dst_x: i32, dst_y: i32, w: i32, h: i32, flip_y: i32) = \"artery_sys_rgba_to_bgra_region\";
+    fn blit_surface(@ptr mut dst: [u8], dst_len: u64, fw: i32, fh: i32, @ptr src: [u8], src_len: u64, sw: i32, sh: i32, stride: u32, fmt: u32, dst_x: i32, dst_y: i32, src_x: i32, src_y: i32) = \"artery_sys_blit_surface\";
+    fn blit_surface_alpha(@ptr mut dst: [u8], dst_len: u64, fw: i32, fh: i32, @ptr src: [u8], src_len: u64, sw: i32, sh: i32, stride: u32, fmt: u32, dst_x: i32, dst_y: i32, src_x: i32, src_y: i32, alpha: u8) = \"artery_sys_blit_surface_alpha\";
+    fn blit_surface_scaled(@ptr mut dst: [u8], dst_len: u64, fw: i32, fh: i32, @ptr src: [u8], src_len: u64, sw: i32, sh: i32, stride: u32, fmt: u32, dst_x: i32, dst_y: i32, dst_w: i32, dst_h: i32, src_x: i32, src_y: i32, src_w: i32, src_h: i32, alpha: u8) = \"artery_sys_blit_surface_scaled\";
+}
+pub fn main() -> u8 {
+    let dst: [u8; 16] = [0; 16]
+    let src: [u8; 16] = [1; 16]
+    provide { Render } {
+        let _ = Render.current_user(mut dst, 16u64)
+        let _ = Render.create_keymap_fd(src, 16u64)
+        Render.fill_bg(mut dst, 16u64, 1u8, 2u8, 3u8)
+        Render.fill_rect_alpha(mut dst, 16u64, 2, 2, 0, 0, 2, 2, 10u8, 20u8, 30u8, 255u8)
+        Render.rgba_to_bgra_region(mut dst, 16u64, 2, 2, src, 16u64, 0, 0, 2, 2, 1)
+        Render.blit_surface(mut dst, 16u64, 2, 2, src, 16u64, 2, 2, 8u32, 0u32, 0, 0, 0, 0)
+        Render.blit_surface_alpha(mut dst, 16u64, 2, 2, src, 16u64, 2, 2, 8u32, 0u32, 0, 0, 0, 0, 128u8)
+        Render.blit_surface_scaled(mut dst, 16u64, 2, 2, src, 16u64, 2, 2, 8u32, 0u32, 0, 0, 2, 2, 0, 0, 2, 2, 255u8)
+    }
+    0u8
+}
+"
+        let prog = close_sample([("src/main.blood", src)], "rp.main", blood.drive_core.host_target_triple())?
+        let text = emit_rust_source(prog)?
+        assert text.contains("#![forbid(unsafe_code)]")
+        for name in [
+            "current_user(", "create_keymap_fd(", "fill_bg(", "fill_rect_alpha(",
+            "rgba_to_bgra_region(", "blit_surface(", "blit_surface_alpha(",
+            "blit_surface_scaled(",
+        ] {
+            assert text.contains("blood_rust_host::${name}")
+        }
+        assert !text.contains("unsafe {") && !text.contains("extern ")
+    }
+}
+
+test "rust emit: target-int C host shim reads the size word" {
+    let m = compiler.empty_module()
+    m.types = [
+        compiler.BirTypeNode.Struct { def: 9001u32 },
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.I64 },
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.I32 },
+        compiler.BirTypeNode.Slice { elem: 4u32 },
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U8 },
+    ]
+    m.structs = [compiler.BirStructDef {
+        def: 9001u32,
+        fields: [compiler.BirField { name: "bits", ty: 1u32 }],
+        field_ranges: [],
+        repr: compiler.BirRepr.TargetInt { kind: compiler.CTargetIntKind.Size, signed: false },
+    }]
+    let f = compiler.BirFunction {
+        def: 0, always_inline: false, budget: .None, overflow: .None,
+        params: [], return_type: 2u32,
+        slots: [compiler.BirSlot { id: 0, name: "data", ty: 3u32, kind: .Local }],
+        reg_types: [0u32, 2u32], uses_arena: false,
+        fails: .None, wired: [], needs: [], call_caps: [], blocks: [],
+    }
+    let sig = compiler.CSignature {
+        symbol: "vein_wl_create_memfd_with_bytes", kind: .Plain, errno: false,
+        ret: .Int { scalar: .I32 },
+        params: [
+            .SlicePtr { writable: false, nullable: false },
+            .TargetInt { kind: .Size, signed: false },
+        ],
+        variadic_from: .None, callbacks: [], target_mask: 255,
+    }
+    let args: Vec<compiler.BirCallArg> = [
+        compiler.BirCallArg.ByPlace { place: compiler.BirPlace { root: 0u32, projections: [] }, convention: .Read },
+        compiler.BirCallArg.ByValue { reg: 0u32, convention: .Read },
+    ]
+    let out = host_call(m, f, sig, args, "t")?
+    let .Some(expr) = out else { assert false; return }
+    assert expr.contains("blood_rust_host::wl_create_memfd_with_bytes(")
+    assert expr.contains("r0.as_ref().unwrap().f0")
+    let wrong = compiler.CSignature { params: [
+        .SlicePtr { writable: false, nullable: false },
+        .Int { scalar: .I32 },
+    ], ..sig.clone() }
+    let wrong_args: Vec<compiler.BirCallArg> = [
+        compiler.BirCallArg.ByPlace { place: compiler.BirPlace { root: 0u32, projections: [] }, convention: .Read },
+        compiler.BirCallArg.ByValue { reg: 1u32, convention: .Read },
+    ]
+    assert host_call(m, f, wrong, wrong_args, "t")? is .None
+}
+
 test "rust emit: masked cleanup saves and restores the depth" {
     provide { std.os.Libc } {
         let src = "namespace rp;

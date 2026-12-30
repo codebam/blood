@@ -80,6 +80,105 @@ const INOTIFY_EVENT_SIZE: usize = 16;
 const PATH_MAX: usize = 4096;
 const WNOHANG: c_int = 1;
 
+const EPIPE: i32 = 32;
+
+// Vein event-loop, Wayland/Xwayland and seat syscall helpers.
+// Constants mirror the pinned Linux userspace headers used by the Vein C shim.
+const EPOLLIN: u32 = 0x001;
+const EPOLLOUT: u32 = 0x004;
+const EPOLLERR: u32 = 0x008;
+const EPOLLHUP: u32 = 0x010;
+const EPOLL_CTL_ADD: c_int = 1;
+const EPOLL_CTL_DEL: c_int = 2;
+const TFD_NONBLOCK: c_int = O_NONBLOCK;
+const TFD_CLOEXEC: c_int = O_CLOEXEC;
+const SFD_NONBLOCK: c_int = O_NONBLOCK;
+const SFD_CLOEXEC: c_int = O_CLOEXEC;
+const EFD_NONBLOCK: c_int = O_NONBLOCK;
+const EFD_CLOEXEC: c_int = O_CLOEXEC;
+const MFD_CLOEXEC: c_uint = 1;
+const MFD_ALLOW_SEALING: c_uint = 2;
+const F_ADD_SEALS: c_int = 1033;
+const F_SEAL_ALL: c_int = 1 | 2 | 4 | 8;
+#[cfg(test)]
+const F_GET_SEALS: c_int = 1034;
+const F_SETFD: c_int = 2;
+const FD_CLOEXEC: c_int = 1;
+const SEEK_SET: c_int = 0;
+const MSG_DONTWAIT: c_int = 0x40;
+const MSG_NOSIGNAL: c_int = 0x4000;
+const SOL_SOCKET: c_int = 1;
+const SO_TYPE: c_int = 3;
+const SO_DOMAIN: c_int = 39;
+const SO_ACCEPTCONN: c_int = 30;
+const SCM_RIGHTS: c_int = 1;
+const SIG_BLOCK: c_int = 0;
+const SIG_SETMASK: c_int = 2;
+const SIGTERM: c_int = 15;
+const SIGINT: c_int = 2;
+const SIGCHLD: c_int = 17;
+const SIGUSR1: c_int = 10;
+const MAX_TRACKED_FDS: usize = 4096;
+const CMSG_SPACE_INT: usize = 24;
+const CMSG_LEN_INT: usize = 20;
+const SYS_GETPW_R_SIZE_MAX: c_int = 70;
+const R_OK: c_int = 4;
+
+// Linux epoll_event is packed on x86-64 and arm64: u32 events + u64 data.
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+struct EpollEvent {
+    events: u32,
+    data: u64,
+}
+
+const _: () = assert!(std::mem::size_of::<EpollEvent>() == 12);
+
+#[repr(C)]
+struct Itimerspec {
+    it_interval: Timespec,
+    it_value: Timespec,
+}
+
+#[repr(C)]
+struct IoVec {
+    base: *const c_void,
+    len: usize,
+}
+
+#[repr(C)]
+struct MsgHdr {
+    name: *mut c_void,
+    namelen: u32,
+    iov: *mut IoVec,
+    iovlen: usize,
+    control: *mut c_void,
+    controllen: usize,
+    flags: c_int,
+}
+
+#[repr(C)]
+struct CmsgRights {
+    len: usize,
+    level: c_int,
+    kind: c_int,
+    data: c_int,
+    pad: c_int,
+}
+
+const _: () = assert!(std::mem::size_of::<CmsgRights>() == CMSG_SPACE_INT);
+
+// glibc struct passwd (Linux x86-64 and arm64 share this layout).
+#[repr(C)]
+struct Passwd {
+    name: *mut c_char,
+    passwd: *mut c_char,
+    uid: c_uint,
+    gid: c_uint,
+    gecos: *mut c_char,
+    dir: *mut c_char,
+    shell: *mut c_char,
+}
 #[repr(C)]
 struct UnixAddress {
     family: u16,
@@ -208,6 +307,54 @@ unsafe extern \"C\" {
     fn pthread_sigmask(how: c_int, set: *const SigSet, old: *mut SigSet) -> c_int;
     fn sigpending(set: *mut SigSet) -> c_int;
     fn sigtimedwait(set: *const SigSet, info: *mut c_void, timeout: *const [i64; 2]) -> c_int;
+#[link_name = \"epoll_create1\"]
+    fn c_epoll_create1(flags: c_int) -> c_int;
+    #[link_name = \"epoll_ctl\"]
+    fn c_epoll_ctl(epfd: c_int, op: c_int, fd: c_int, event: *mut EpollEvent) -> c_int;
+    #[link_name = \"timerfd_create\"]
+    fn c_timerfd_create(clockid: c_int, flags: c_int) -> c_int;
+    #[link_name = \"timerfd_settime\"]
+    fn c_timerfd_settime(fd: c_int, flags: c_int, new_value: *const Itimerspec, old_value: *mut Itimerspec) -> c_int;
+    #[link_name = \"signalfd\"]
+    fn c_signalfd(fd: c_int, mask: *const SigSet, flags: c_int) -> c_int;
+    #[link_name = \"socketpair\"]
+    fn c_socketpair(domain: c_int, kind: c_int, protocol: c_int, sv: *mut c_int) -> c_int;
+    #[link_name = \"recv\"]
+    fn c_recv(fd: c_int, buf: *mut c_void, len: usize, flags: c_int) -> isize;
+    #[link_name = \"send\"]
+    fn c_send(fd: c_int, buf: *const c_void, len: usize, flags: c_int) -> isize;
+    #[link_name = \"sendmsg\"]
+    fn c_sendmsg(fd: c_int, msg: *const MsgHdr, flags: c_int) -> isize;
+    #[link_name = \"fstat\"]
+    fn c_fstat(fd: c_int, buf: *mut c_void) -> c_int;
+    #[link_name = \"memfd_create\"]
+    fn c_memfd_create(name: *const c_char, flags: c_uint) -> c_int;
+    #[link_name = \"mkstemp\"]
+    fn c_mkstemp(template: *mut c_char) -> c_int;
+    #[link_name = \"lseek\"]
+    fn c_lseek(fd: c_int, offset: i64, whence: c_int) -> i64;
+    #[link_name = \"getpwuid_r\"]
+    fn c_getpwuid_r(uid: c_uint, pwd: *mut Passwd, buf: *mut c_char, buflen: usize, result: *mut *mut Passwd) -> c_int;
+    #[link_name = \"sysconf\"]
+    fn c_sysconf(name: c_int) -> i64;
+    #[link_name = \"access\"]
+    fn c_access(path: *const c_char, mode: c_int) -> c_int;
+    #[link_name = \"dlopen\"]
+    fn c_dlopen(name: *const c_char, flags: c_int) -> *mut c_void;
+    #[link_name = \"dlsym\"]
+    fn c_dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    #[link_name = \"dlerror\"]
+    fn c_dlerror() -> *mut c_char;
+    #[link_name = \"dlclose\"]
+    fn c_dlclose(handle: *mut c_void) -> c_int;
+    #[link_name = \"malloc\"]
+    fn c_malloc(size: usize) -> *mut c_void;
+    #[link_name = \"calloc\"]
+    fn c_calloc(count: usize, size: usize) -> *mut c_void;
+    #[link_name = \"free\"]
+    fn c_free(ptr: *mut c_void);
+    #[link_name = \"strlen\"]
+    fn c_strlen(s: *const c_char) -> usize;
 }
 
 fn errno() -> i32 {
@@ -1850,7 +1997,1296 @@ fn sample_status(env: &ChildEnv) -> Vec<u8> {
     s.into_bytes()
 }
 
-#[cfg(test)]
+// ---- PAM async authenticator (pinned apps/artery/c/artery_sys.c) ----
+// libpam is loaded lazily with dlopen(\"libpam.so.0\") exactly like the C shim.
+// The worker thread and all PAM state live in this trusted crate; Blood only
+// passes checked C strings and receives fixed scalar results.
+
+const RTLD_LAZY: c_int = 1;
+const RTLD_LOCAL: c_int = 0;
+const PAM_SUCCESS: c_int = 0;
+const PAM_PROMPT_ECHO_OFF: c_int = 1;
+const PAM_PROMPT_ECHO_ON: c_int = 2;
+const PAM_CONV_ERR: c_int = 19;
+const PAM_SERVICE_CAP: usize = 64;
+const PAM_USER_CAP: usize = 256;
+const PAM_ERR_CAP: usize = 512;
+
+#[repr(C)]
+struct PamMessage {
+    msg_style: c_int,
+    msg: *const c_char,
+}
+
+#[repr(C)]
+struct PamResponse {
+    resp: *mut c_char,
+    resp_retcode: c_int,
+}
+
+type PamConvFn = unsafe extern \"C\" fn(
+    c_int, *const *const PamMessage, *mut *mut PamResponse, *mut c_void,
+) -> c_int;
+
+#[repr(C)]
+struct PamConv {
+    conv: Option<PamConvFn>,
+    appdata_ptr: *mut c_void,
+}
+
+type PamStartFn = unsafe extern \"C\" fn(
+    *const c_char, *const c_char, *const PamConv, *mut *mut c_void,
+) -> c_int;
+type PamAuthenticateFn = unsafe extern \"C\" fn(*mut c_void, c_int) -> c_int;
+type PamAcctMgmtFn = unsafe extern \"C\" fn(*mut c_void, c_int) -> c_int;
+type PamEndFn = unsafe extern \"C\" fn(*mut c_void, c_int) -> c_int;
+type PamStrerrorFn = unsafe extern \"C\" fn(*mut c_void, c_int) -> *const c_char;
+
+struct PamHandle {
+    dl: *mut c_void,
+    start: PamStartFn,
+    authenticate: PamAuthenticateFn,
+    acct_mgmt: PamAcctMgmtFn,
+    end: PamEndFn,
+    strerror: PamStrerrorFn,
+}
+
+struct PamJob {
+    generation: u64,
+    service: Vec<u8>,
+    user: Vec<u8>,
+    password: Vec<u8>,
+}
+
+struct PamAsyncState {
+    started: bool,
+    busy: bool,
+    has_job: bool,
+    has_result: bool,
+    job: Option<PamJob>,
+    result_generation: u64,
+    result_ok: i32,
+    result_err: [u8; PAM_ERR_CAP],
+}
+
+static PAM_ASYNC: Mutex<PamAsyncState> = Mutex::new(PamAsyncState {
+    started: false,
+    busy: false,
+    has_job: false,
+    has_result: false,
+    job: None,
+    result_generation: 0,
+    result_ok: 0,
+    result_err: [0u8; PAM_ERR_CAP],
+});
+static PAM_ASYNC_CV: Condvar = Condvar::new();
+
+fn write_err_bytes(buf: &mut [u8], cap: u64, msg: &[u8]) {
+    let cap = usize::try_from(cap).unwrap_or(usize::MAX).min(buf.len());
+    if cap == 0 { return; }
+    let end = msg.iter().position(|&b| b == 0).unwrap_or(msg.len());
+    let n = end.min(cap - 1);
+    buf[..n].copy_from_slice(&msg[..n]);
+    buf[n] = 0;
+}
+
+fn pam_service_valid(bytes: &[u8]) -> bool {
+    if bytes.is_empty() { return false; }
+    for i in 0..bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1] == b'.' { return false; }
+    }
+    for b in bytes {
+        let c = *b;
+        let ok = (c >= b'A' && c <= b'Z')
+            || (c >= b'a' && c <= b'z')
+            || (c >= b'0' && c <= b'9')
+            || c == b'.' || c == b'_' || c == b'-';
+        if !ok { return false; }
+    }
+    true
+}
+
+unsafe fn free_pam_answers(answers: *mut PamResponse, count: usize) {
+    for j in 0..count {
+        // SAFETY: j < count and answers holds count live PamResponse entries.
+        let entry = unsafe { &mut *answers.add(j) };
+        if !entry.resp.is_null() {
+            // SAFETY: resp is a NUL-terminated string allocated by c_malloc.
+            let len = unsafe { c_strlen(entry.resp) };
+            // SAFETY: the first len bytes belong to this allocation.
+            for k in 0..len {
+                // SAFETY: k < len.
+                unsafe { *entry.resp.add(k) = 0; }
+            }
+            // SAFETY: resp came from c_malloc.
+            unsafe { c_free(entry.resp.cast()); }
+        }
+    }
+    // SAFETY: answers came from c_calloc.
+    unsafe { c_free(answers.cast()); }
+}
+
+unsafe extern \"C\" fn pam_conversation_fn(
+    num_msg: c_int,
+    msg: *const *const PamMessage,
+    resp: *mut *mut PamResponse,
+    appdata_ptr: *mut c_void,
+) -> c_int {
+    if num_msg <= 0 || msg.is_null() || resp.is_null() { return PAM_CONV_ERR; }
+    let count = num_msg as usize;
+    // SAFETY: PAM borrows an array of num_msg message pointers for this call.
+    let answers = unsafe { c_calloc(count, std::mem::size_of::<PamResponse>()) } as *mut PamResponse;
+    if answers.is_null() { return PAM_CONV_ERR; }
+    let password = appdata_ptr as *const c_char;
+    for i in 0..count {
+        // SAFETY: i < count and msg has count entries.
+        let entry = unsafe { *msg.add(i) };
+        if entry.is_null() { continue; }
+        // SAFETY: entry is a live pam_message owned by PAM for this call.
+        let style = unsafe { (*entry).msg_style };
+        if style == PAM_PROMPT_ECHO_OFF || style == PAM_PROMPT_ECHO_ON {
+            if password.is_null() {
+                // SAFETY: only entries 0..i may have allocated responses.
+                unsafe { free_pam_answers(answers, i); }
+                return PAM_CONV_ERR;
+            }
+            // SAFETY: password is the NUL-terminated job password.
+            let len = unsafe { c_strlen(password) };
+            // SAFETY: malloc returns uninitialized storage for len+1 bytes.
+            let copy = unsafe { c_malloc(len + 1) };
+            if copy.is_null() {
+                // SAFETY: only entries 0..i may have allocated responses.
+                unsafe { free_pam_answers(answers, i); }
+                return PAM_CONV_ERR;
+            }
+            // SAFETY: copy has len+1 bytes and password has len+1 bytes with NUL.
+            unsafe {
+                std::ptr::copy_nonoverlapping(password.cast::<u8>(), copy.cast::<u8>(), len + 1);
+                (*answers.add(i)).resp = copy.cast::<c_char>();
+                (*answers.add(i)).resp_retcode = 0;
+            }
+        }
+    }
+    // SAFETY: resp is a live out pointer owned by PAM.
+    unsafe { *resp = answers; }
+    PAM_SUCCESS
+}
+
+fn pam_open(err_buf: &mut [u8]) -> Option<PamHandle> {
+    // SAFETY: dlerror clears/returns the thread-local dynamic-loader error.
+    unsafe { c_dlerror(); }
+    // SAFETY: the literal is NUL-terminated; dlopen copies the name.
+    let dl = unsafe { c_dlopen(c\"libpam.so.0\".as_ptr(), RTLD_LAZY | RTLD_LOCAL) };
+    if dl.is_null() {
+        // SAFETY: dlerror returns a thread-local C string or null.
+        let e = unsafe { c_dlerror() };
+        if e.is_null() {
+            write_err_bytes(err_buf, err_buf.len() as u64, b\"dlopen(libpam.so.0) failed\");
+        } else {
+            // SAFETY: e is a live NUL-terminated message until the next dl call.
+            let bytes = unsafe { CStr::from_ptr(e) }.to_bytes();
+            write_err_bytes(err_buf, err_buf.len() as u64, bytes);
+        }
+        return None;
+    }
+    // SAFETY: dl is a live handle; each literal is NUL-terminated.
+    let start = unsafe { c_dlsym(dl, c\"pam_start\".as_ptr()) };
+    // SAFETY: as above.
+    let authenticate = unsafe { c_dlsym(dl, c\"pam_authenticate\".as_ptr()) };
+    // SAFETY: as above.
+    let acct_mgmt = unsafe { c_dlsym(dl, c\"pam_acct_mgmt\".as_ptr()) };
+    // SAFETY: as above.
+    let end = unsafe { c_dlsym(dl, c\"pam_end\".as_ptr()) };
+    // SAFETY: as above.
+    let strerror = unsafe { c_dlsym(dl, c\"pam_strerror\".as_ptr()) };
+    if start.is_null() || authenticate.is_null() || acct_mgmt.is_null()
+        || end.is_null() || strerror.is_null() {
+        write_err_bytes(err_buf, err_buf.len() as u64, b\"missing required PAM symbol in libpam.so.0\");
+        // SAFETY: dl is our dlopen handle and no function pointer escaped.
+        unsafe { c_dlclose(dl); }
+        return None;
+    }
+    write_err_bytes(err_buf, err_buf.len() as u64, b\"\");
+    Some(PamHandle {
+        dl,
+        // SAFETY: each dlsym returned a non-null address of the named C symbol.
+        start: unsafe { std::mem::transmute::<*mut c_void, PamStartFn>(start) },
+        // SAFETY: as above.
+        authenticate: unsafe { std::mem::transmute::<*mut c_void, PamAuthenticateFn>(authenticate) },
+        // SAFETY: as above.
+        acct_mgmt: unsafe { std::mem::transmute::<*mut c_void, PamAcctMgmtFn>(acct_mgmt) },
+        // SAFETY: as above.
+        end: unsafe { std::mem::transmute::<*mut c_void, PamEndFn>(end) },
+        // SAFETY: as above.
+        strerror: unsafe { std::mem::transmute::<*mut c_void, PamStrerrorFn>(strerror) },
+    })
+}
+
+impl Drop for PamHandle {
+    fn drop(&mut self) {
+        // SAFETY: dl is this handle's own dlopen result and no PAM session is open.
+        unsafe { c_dlclose(self.dl); }
+    }
+}
+
+fn pam_authenticate_impl(
+    handle: &PamHandle,
+    service: &[u8],
+    user: &[u8],
+    password: &[u8],
+    err_buf: &mut [u8],
+) -> i32 {
+    let conv = PamConv {
+        conv: Some(pam_conversation_fn),
+        appdata_ptr: password.as_ptr() as *mut c_void,
+    };
+    let mut pamh: *mut c_void = std::ptr::null_mut();
+    // SAFETY: service and user are NUL-terminated; conv outlives the call.
+    let rc = unsafe { (handle.start)(service.as_ptr().cast(), user.as_ptr().cast(), &conv, &mut pamh) };
+    if rc != PAM_SUCCESS || pamh.is_null() {
+        // SAFETY: pamh may be null (PAM permits it) and rc is the PAM status.
+        let message = unsafe { (handle.strerror)(pamh, rc) };
+        let bytes: &[u8] = if message.is_null() {
+            b\"\"
+        } else {
+            // SAFETY: PAM owns a NUL-terminated message for this call.
+            unsafe { CStr::from_ptr(message) }.to_bytes()
+        };
+        write_err_bytes(err_buf, err_buf.len() as u64, bytes);
+        if !pamh.is_null() {
+            // SAFETY: pamh came from pam_start and is released exactly once.
+            unsafe { (handle.end)(pamh, rc); }
+        }
+        return rc;
+    }
+    // SAFETY: pamh is a live PAM handle from pam_start.
+    let mut rc = unsafe { (handle.authenticate)(pamh, 0) };
+    if rc == PAM_SUCCESS {
+        // SAFETY: pamh is still live and acct_mgmt runs only after authentication.
+        rc = unsafe { (handle.acct_mgmt)(pamh, 0) };
+    }
+    if rc != PAM_SUCCESS {
+        // SAFETY: pamh is live and rc is the failing PAM status.
+        let message = unsafe { (handle.strerror)(pamh, rc) };
+        let bytes: &[u8] = if message.is_null() {
+            b\"\"
+        } else {
+            // SAFETY: PAM owns a NUL-terminated message for this call.
+            unsafe { CStr::from_ptr(message) }.to_bytes()
+        };
+        write_err_bytes(err_buf, err_buf.len() as u64, bytes);
+    } else {
+        write_err_bytes(err_buf, err_buf.len() as u64, b\"\");
+    }
+    // SAFETY: pamh is released exactly once with the final status.
+    unsafe { (handle.end)(pamh, rc); }
+    rc
+}
+
+fn pam_async_worker() {
+    let mut handle: Option<PamHandle> = None;
+    let mut open_err = [0u8; PAM_ERR_CAP];
+    loop {
+        let mut job = {
+            let mut st = PAM_ASYNC.lock().unwrap();
+            while !st.has_job {
+                st = PAM_ASYNC_CV.wait(st).unwrap();
+            }
+            let job = st.job.take().unwrap();
+            st.has_job = false;
+            job
+        };
+        let mut err = [0u8; PAM_ERR_CAP];
+        let ok: i32;
+        if handle.is_none() {
+            handle = pam_open(&mut open_err);
+        }
+        match handle {
+            None => {
+                if open_err[0] != 0 {
+                    write_err_bytes(&mut err, PAM_ERR_CAP as u64, &open_err);
+                } else {
+                    write_err_bytes(&mut err, PAM_ERR_CAP as u64, b\"failed to open libpam.so.0\");
+                }
+                ok = 0;
+            }
+            Some(ref h) => {
+                let rc = pam_authenticate_impl(h, &job.service, &job.user, &job.password, &mut err);
+                ok = if rc == PAM_SUCCESS { 1 } else { 0 };
+            }
+        }
+        let generation = job.generation;
+        for b in job.password.iter_mut() { *b = 0; }
+        drop(job);
+        let mut st = PAM_ASYNC.lock().unwrap();
+        st.result_generation = generation;
+        st.result_ok = ok;
+        st.result_err = err;
+        st.has_result = true;
+        st.busy = false;
+    }
+}
+
+pub fn pam_async_submit(generation: u64, service: &CStr, user: &CStr, password: &CStr) -> i32 {
+    let service = service.to_bytes();
+    let user = user.to_bytes();
+    let password = password.to_bytes();
+    if service.len() >= PAM_SERVICE_CAP || user.len() >= PAM_USER_CAP { return -ENAMETOOLONG; }
+    if !pam_service_valid(service) { return -EINVAL; }
+    let mut st = PAM_ASYNC.lock().unwrap();
+    if st.busy || st.has_job || st.has_result { return 1; }
+    if !st.started {
+        match std::thread::Builder::new().name(\"blood-pam\".into()).spawn(pam_async_worker) {
+            Ok(_) => st.started = true,
+            Err(e) => return -e.raw_os_error().unwrap_or(EIO),
+        }
+    }
+    let mut svc = Vec::new();
+    if svc.try_reserve_exact(service.len() + 1).is_err() { return -ENOMEM; }
+    svc.extend_from_slice(service);
+    svc.push(0);
+    let mut usr = Vec::new();
+    if usr.try_reserve_exact(user.len() + 1).is_err() { return -ENOMEM; }
+    usr.extend_from_slice(user);
+    usr.push(0);
+    let mut pw = Vec::new();
+    if pw.try_reserve_exact(password.len() + 1).is_err() { return -ENOMEM; }
+    pw.extend_from_slice(password);
+    pw.push(0);
+    st.job = Some(PamJob { generation, service: svc, user: usr, password: pw });
+    st.busy = true;
+    st.has_job = true;
+    PAM_ASYNC_CV.notify_one();
+    0
+}
+
+pub fn pam_async_poll(
+    out_generation: &mut [u64],
+    out_ok: &mut [i32],
+    err_buf: &mut [u8],
+    err_cap: u64,
+) -> i32 {
+    let mut st = PAM_ASYNC.lock().unwrap();
+    if !st.has_result { return 0; }
+    if !out_generation.is_empty() { out_generation[0] = st.result_generation; }
+    if !out_ok.is_empty() { out_ok[0] = st.result_ok; }
+    write_err_bytes(err_buf, err_cap, &st.result_err);
+    st.has_result = false;
+    1
+}
+
+pub fn pam_async_in_flight() -> i32 {
+    let st = PAM_ASYNC.lock().unwrap();
+    if st.busy || st.has_job || st.has_result { 1 } else { 0 }
+}// ---- Vein and compositor syscall host wrappers ----
+// These port the syscall-only functions of the pinned Vein C shim
+// (pkg/vein/c/vein_loop.c, pkg/vein/c/vein_xwayland.c,
+// pkg/vein/c/vein_wl_core.c, pkg/vein/c/vein_session_udev.c) and the pure
+// helpers of apps/artery/c/artery_sys.c. Every descriptor they create joins
+// OWNED_FDS and is released exactly once through fd_close. Library-backed
+// Vein/Artery entry points (Wayland server/client, xcb, libdrm/gbm, EGL/GLES,
+// Vulkan, libinput, libxkbcommon, libudev, libseat, libpam, libdbus,
+// PipeWire and process launch) are intentionally not declared here.
+
+#[derive(Clone, Copy)]
+struct TrackedFd {
+    epfd: i32,
+    fd: i32,
+    token: u64,
+    in_use: bool,
+}
+
+static TRACKED_FDS: Mutex<Vec<TrackedFd>> = Mutex::new(Vec::new());
+
+fn track_fd(epfd: i32, fd: i32, token: u64) -> i32 {
+    let mut tracked = TRACKED_FDS.lock().unwrap();
+    for entry in tracked.iter_mut() {
+        if entry.in_use && entry.epfd == epfd && entry.fd == fd {
+            entry.token = token;
+            return 0;
+        }
+    }
+    for entry in tracked.iter_mut() {
+        if !entry.in_use {
+            *entry = TrackedFd { epfd, fd, token, in_use: true };
+            return 0;
+        }
+    }
+    if tracked.len() >= MAX_TRACKED_FDS { return -ENOSPC; }
+    tracked.push(TrackedFd { epfd, fd, token, in_use: true });
+    0
+}
+
+fn untrack_fd(epfd: i32, fd: i32) {
+    let mut tracked = TRACKED_FDS.lock().unwrap();
+    for entry in tracked.iter_mut() {
+        if entry.in_use && entry.epfd == epfd && entry.fd == fd {
+            entry.in_use = false;
+        }
+    }
+}
+
+fn untrack_epfd(epfd: i32) {
+    let mut tracked = TRACKED_FDS.lock().unwrap();
+    for entry in tracked.iter_mut() {
+        if entry.in_use && entry.epfd == epfd {
+            entry.in_use = false;
+        }
+    }
+}
+
+fn mask_to_epoll(mask: u32) -> u32 {
+    let mut ev = 0u32;
+    if mask & 0x01 != 0 { ev |= EPOLLIN; }
+    if mask & 0x02 != 0 { ev |= EPOLLOUT; }
+    if mask & 0x04 != 0 { ev |= EPOLLERR; }
+    if mask & 0x08 != 0 { ev |= EPOLLHUP; }
+    ev
+}
+
+pub fn loop_epoll_create() -> i32 {
+    // SAFETY: epoll_create1 takes flag bits and returns a fresh descriptor.
+    let fd = unsafe { c_epoll_create1(O_CLOEXEC) };
+    if fd < 0 { return -errno(); }
+    register_fd(fd);
+    fd
+}
+
+pub fn loop_epoll_add(epfd: i32, fd: i32, mask: u32, token: u64) -> i32 {
+    if epfd < 0 || fd < 0 { return -EINVAL; }
+    let mut ev = EpollEvent { events: mask_to_epoll(mask), data: token };
+    // SAFETY: ev is live, aligned storage for one Linux epoll_event.
+    if unsafe { c_epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &mut ev) } != 0 { return -errno(); }
+    let rc = track_fd(epfd, fd, token);
+    if rc != 0 {
+        // SAFETY: best-effort rollback of the registration we just made.
+        unsafe { c_epoll_ctl(epfd, EPOLL_CTL_DEL, fd, std::ptr::null_mut()) };
+        return rc;
+    }
+    0
+}
+
+pub fn loop_epoll_del(epfd: i32, fd: i32) -> i32 {
+    if epfd < 0 || fd < 0 { return -EINVAL; }
+    untrack_fd(epfd, fd);
+    // SAFETY: epoll_ctl ignores the event pointer for EPOLL_CTL_DEL.
+    if unsafe { c_epoll_ctl(epfd, EPOLL_CTL_DEL, fd, std::ptr::null_mut()) } != 0 { return -errno(); }
+    0
+}
+
+pub fn loop_epoll_close(epfd: i32) {
+    if epfd >= 0 {
+        untrack_epfd(epfd);
+        let _ = fd_close(epfd);
+    }
+}
+
+pub fn loop_close_fd(fd: i32) {
+    if fd >= 0 { let _ = fd_close(fd); }
+}
+
+pub fn loop_timer_create() -> i32 {
+    // SAFETY: timerfd_create takes integers and returns a fresh descriptor.
+    let fd = unsafe { c_timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC) };
+    if fd < 0 { return -errno(); }
+    register_fd(fd);
+    fd
+}
+
+pub fn loop_timer_set(tfd: i32, initial_ns: u64, interval_ns: u64) -> i32 {
+    if tfd < 0 { return -EINVAL; }
+    let its = Itimerspec {
+        it_interval: Timespec {
+            tv_sec: (interval_ns / 1_000_000_000) as i64,
+            tv_nsec: (interval_ns % 1_000_000_000) as i64,
+        },
+        it_value: Timespec {
+            tv_sec: (initial_ns / 1_000_000_000) as i64,
+            tv_nsec: (initial_ns % 1_000_000_000) as i64,
+        },
+    };
+    // SAFETY: its is live, aligned storage for struct itimerspec.
+    if unsafe { c_timerfd_settime(tfd, 0, &its, std::ptr::null_mut()) } != 0 { return -errno(); }
+    0
+}
+
+fn sigset_add(set: &mut SigSet, sig: c_int) {
+    let bit = (sig - 1) as usize;
+    set[bit / 64] |= 1u64 << (bit % 64);
+}
+
+pub fn loop_signal_create(sig_mask: u32) -> i32 {
+    const ALLOWED: u32 = 0x01 | 0x02 | 0x04 | 0x08;
+    if sig_mask == 0 || (sig_mask & !ALLOWED) != 0 { return -EINVAL; }
+    let mut set: SigSet = [0u64; 16];
+    if sig_mask & 0x01 != 0 { sigset_add(&mut set, SIGTERM); }
+    if sig_mask & 0x02 != 0 { sigset_add(&mut set, SIGINT); }
+    if sig_mask & 0x04 != 0 { sigset_add(&mut set, SIGCHLD); }
+    if sig_mask & 0x08 != 0 { sigset_add(&mut set, SIGUSR1); }
+    let mut old: SigSet = [0u64; 16];
+    // SAFETY: set and old are live glibc sigset_t storage.
+    let rc = unsafe { pthread_sigmask(SIG_BLOCK, &set, &mut old) };
+    if rc != 0 { return -rc; }
+    // SAFETY: set is a live sigset_t and -1 asks the kernel for a new descriptor.
+    let fd = unsafe { c_signalfd(-1, &set, SFD_NONBLOCK | SFD_CLOEXEC) };
+    if fd < 0 {
+        let err = errno();
+        // SAFETY: restore the caller's mask before reporting the failure.
+        unsafe { pthread_sigmask(SIG_SETMASK, &old, std::ptr::null_mut()) };
+        return -err;
+    }
+    register_fd(fd);
+    fd
+}
+
+pub fn loop_waker_create() -> i32 {
+    // SAFETY: eventfd takes integers and returns a fresh descriptor.
+    let fd = unsafe { c_eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC) };
+    if fd < 0 { return -errno(); }
+    register_fd(fd);
+    fd
+}
+
+pub fn loop_waker_drain(efd: i32) -> u64 {
+    if efd < 0 { return 0; }
+    let mut val: u64 = 0;
+    loop {
+        // SAFETY: val is 8 bytes of live exclusive storage.
+        let n = unsafe { c_read(efd, (&mut val as *mut u64).cast(), 8) };
+        if n < 0 {
+            if errno() == EINTR { continue; }
+            return 0;
+        }
+        if n != 8 { return 0; }
+        return val;
+    }
+}
+
+fn monotonic_ms() -> i64 {
+    let mut ts = Timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: ts is exclusive aligned storage for struct timespec.
+    if unsafe { c_clock_gettime(CLOCK_MONOTONIC, &mut ts) } != 0 { return -1; }
+    ts.tv_sec * 1000 + ts.tv_nsec / 1_000_000
+}
+
+pub fn xw_socketpair(out0: &mut i32, out1: &mut i32) -> i32 {
+    let mut fds: [c_int; 2] = [-1, -1];
+    // SAFETY: fds is live storage for two descriptors.
+    if unsafe { c_socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds.as_mut_ptr()) } != 0 {
+        return -errno();
+    }
+    register_fd(fds[0]);
+    register_fd(fds[1]);
+    *out0 = fds[0];
+    *out1 = fds[1];
+    0
+}
+
+pub fn xw_pipe(out_read: &mut i32, out_write: &mut i32) -> i32 {
+    let mut fds: [c_int; 2] = [-1, -1];
+    // SAFETY: fds is live storage for two descriptors.
+    if unsafe { c_pipe2(fds.as_mut_ptr(), O_CLOEXEC) } < 0 { return -1; }
+    if fd_set_nonblock(fds[0], 1) < 0 {
+        // SAFETY: both descriptors are fresh and not yet owned elsewhere.
+        unsafe {
+            c_close(fds[0]);
+            c_close(fds[1]);
+        }
+        return -1;
+    }
+    register_fd(fds[0]);
+    register_fd(fds[1]);
+    *out_read = fds[0];
+    *out_write = fds[1];
+    0
+}
+
+pub fn xw_read_display_fd(read_fd: i32, timeout_ms: i32, out_buf: &mut [u8], out_cap: i64) -> i32 {
+    let cap_u = out_cap as u64;
+    if read_fd < 0 || timeout_ms < 0 || cap_u == 0 || cap_u > out_buf.len() as u64 { return -1; }
+    let cap = cap_u as usize;
+    let start_ms = monotonic_ms();
+    let deadline_ms = if start_ms >= 0 { start_ms + timeout_ms as i64 } else { -1 };
+    let mut used: usize = 0;
+    let mut first_poll = true;
+    let mut timed_out = false;
+    let mut eof = false;
+    while used < cap {
+        let mut wait_ms = timeout_ms;
+        if !first_poll && deadline_ms >= 0 {
+            let now = monotonic_ms();
+            if now < 0 { return -1; }
+            let remaining = deadline_ms - now;
+            if remaining <= 0 {
+                timed_out = true;
+                break;
+            }
+            wait_ms = if remaining > i32::MAX as i64 { i32::MAX } else { remaining as i32 };
+        }
+        first_poll = false;
+        let mut pfd = PollFd { fd: read_fd, events: POLLIN, revents: 0 };
+        // SAFETY: pfd is live, aligned storage for one pollfd.
+        let pr = unsafe { c_poll(&mut pfd, 1, wait_ms) };
+        if pr < 0 {
+            if errno() == EINTR { continue; }
+            return -1;
+        }
+        if pr == 0 {
+            timed_out = true;
+            break;
+        }
+        if pfd.revents & (POLLERR | POLLNVAL) != 0 { return -1; }
+        if pfd.revents & POLLHUP != 0 { eof = true; }
+        if pfd.revents & (POLLIN | POLLHUP) == 0 { return -1; }
+        let mut complete = false;
+        loop {
+            if used >= cap { break; }
+            // SAFETY: out_buf[used..] is live exclusive storage of cap-used bytes.
+            let n = unsafe { c_read(read_fd, out_buf[used..].as_mut_ptr().cast(), cap - used) };
+            if n > 0 {
+                used += n as usize;
+                if let Some(pos) = out_buf[..used].iter().position(|&b| b == b'\\n') {
+                    used = pos;
+                    complete = true;
+                    break;
+                }
+                continue;
+            }
+            if n == 0 {
+                eof = true;
+                break;
+            }
+            let err = errno();
+            if err == EINTR { continue; }
+            if err == EAGAIN { break; }
+            return -1;
+        }
+        if complete || eof || used >= cap { break; }
+    }
+    if timed_out {
+        return if used == 0 { 0 } else { -1 };
+    }
+    while used > 0 && (out_buf[used - 1] == b'\\n' || out_buf[used - 1] == b'\\r') { used -= 1; }
+    if used > i32::MAX as usize { used = i32::MAX as usize; }
+    used as i32
+}
+
+pub fn xw_waitpid(pid: i32, nohang: i32, out_status: &mut i32) -> i32 {
+    if pid <= 0 { return -EINVAL; }
+    let mut status: c_int = 0;
+    let opts = if nohang != 0 { WNOHANG } else { 0 };
+    let mut r: c_int;
+    loop {
+        // SAFETY: status is live exclusive storage for a wait status word.
+        r = unsafe { c_waitpid(pid, &mut status, opts) };
+        if !(r < 0 && errno() == EINTR && nohang == 0) { break; }
+    }
+    let err = if r < 0 { errno() } else { 0 };
+    *out_status = status;
+    if r < 0 { return -err; }
+    r as i32
+}
+
+pub fn xw_kill(pid: i32, sig: i32) -> i32 {
+    if pid <= 0 || sig < 0 { return -EINVAL; }
+    // SAFETY: kill takes two plain integers and no pointer.
+    if unsafe { c_kill(pid, sig) } < 0 { return -errno(); }
+    0
+}
+
+pub fn xw_sleep_ms(ms: i32) {
+    if ms <= 0 { return; }
+    sleep_ms(ms as u32);
+}
+
+pub fn xw_close_fd(fd: i32) {
+    loop_close_fd(fd);
+}
+
+pub fn wl_close_fd(fd: i32) {
+    loop_close_fd(fd);
+}
+
+pub fn wl_fd_is_unix_listening_socket(fd: i32) -> i32 {
+    if fd < 0 { return 0; }
+    let mut domain: c_int = 0;
+    let mut dlen: c_uint = std::mem::size_of::<c_int>() as c_uint;
+    // SAFETY: domain/dlen are live storage for one getsockopt value.
+    if unsafe { c_getsockopt(fd, SOL_SOCKET, SO_DOMAIN, (&mut domain as *mut c_int).cast(), &mut dlen) } != 0 { return 0; }
+    if domain != AF_UNIX { return 0; }
+    let mut kind: c_int = 0;
+    let mut tlen: c_uint = std::mem::size_of::<c_int>() as c_uint;
+    // SAFETY: kind/tlen are live storage for one getsockopt value.
+    if unsafe { c_getsockopt(fd, SOL_SOCKET, SO_TYPE, (&mut kind as *mut c_int).cast(), &mut tlen) } != 0 { return 0; }
+    if kind != SOCK_STREAM { return 0; }
+    let mut acceptconn: c_int = 0;
+    let mut alen: c_uint = std::mem::size_of::<c_int>() as c_uint;
+    // SAFETY: acceptconn/alen are live storage for one getsockopt value.
+    if unsafe { c_getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, (&mut acceptconn as *mut c_int).cast(), &mut alen) } != 0 { return 0; }
+    if acceptconn == 1 { 1 } else { 0 }
+}
+
+#[cfg(target_arch = \"x86_64\")]
+const STAT_MODE_OFFSET: usize = 24;
+#[cfg(target_arch = \"aarch64\")]
+const STAT_MODE_OFFSET: usize = 16;
+
+pub fn wl_fd_is_watchable_close_fd(fd: i32) -> i32 {
+    if fd < 0 { return 0; }
+    // 256 bytes covers glibc's struct stat on the supported 64-bit targets.
+    let mut raw = [0u64; 32];
+    loop {
+        // SAFETY: raw is 256 bytes of live aligned storage, larger than struct stat.
+        if unsafe { c_fstat(fd, raw.as_mut_ptr().cast()) } == 0 { break; }
+        if errno() == EINTR { continue; }
+        return 0;
+    }
+    // SAFETY: fstat filled raw; st_mode is a 4-byte integer at the documented
+    // glibc offset for the target architecture.
+    let mode = unsafe {
+        std::ptr::read_unaligned(raw.as_ptr().cast::<u8>().add(STAT_MODE_OFFSET).cast::<u32>())
+    };
+    let ft = mode & 0o170000;
+    if ft == 0o010000 || ft == 0o140000 || ft == 0 { 1 } else { 0 }
+}
+
+pub fn wl_create_memfd_with_bytes(data: &[u8], len: i64) -> i32 {
+    let len_u = len as u64;
+    if len_u > data.len() as u64 { return -1; }
+    let len = len_u as usize;
+    // SAFETY: memfd_create reads the static NUL-terminated name.
+    let mut fd = unsafe { c_memfd_create(c\"vein-tbl\".as_ptr(), MFD_CLOEXEC | MFD_ALLOW_SEALING) };
+    let sealable = fd >= 0;
+    if fd < 0 {
+        let mut template = *b\"/tmp/vein-tbl-XXXXXX\\0\";
+        // SAFETY: template is a mutable NUL-terminated template for mkstemp.
+        fd = unsafe { c_mkstemp(template.as_mut_ptr().cast()) };
+        if fd < 0 { return -1; }
+        // SAFETY: the template now holds the created path; unlink it at once.
+        unsafe {
+            c_unlink(template.as_ptr().cast());
+            c_fcntl(fd, F_SETFD, FD_CLOEXEC);
+        }
+    }
+    let mut off = 0usize;
+    while off < len {
+        // SAFETY: data[off..] is live for at least len-off bytes.
+        let n = unsafe { c_write(fd, data[off..].as_ptr().cast(), len - off) };
+        if n < 0 {
+            if errno() == EINTR { continue; }
+            // SAFETY: fd is not exposed yet.
+            unsafe { c_close(fd); }
+            return -1;
+        }
+        if n == 0 {
+            // SAFETY: fd is not exposed yet.
+            unsafe { c_close(fd); }
+            return -1;
+        }
+        off += n as usize;
+    }
+    if sealable {
+        // SAFETY: seal the freshly written table so clients cannot resize it.
+        if unsafe { c_fcntl(fd, F_ADD_SEALS, F_SEAL_ALL) } < 0 {
+            // SAFETY: fd is not exposed yet.
+            unsafe { c_close(fd); }
+            return -1;
+        }
+    }
+    // SAFETY: rewind the descriptor for the first reader.
+    if unsafe { c_lseek(fd, 0, SEEK_SET) } < 0 {
+        // SAFETY: fd is not exposed yet.
+        unsafe { c_close(fd); }
+        return -1;
+    }
+    register_fd(fd);
+    fd
+}
+
+pub fn seat_socketpair_unix(out0: &mut i32, out1: &mut i32) -> i32 {
+    let mut fds: [c_int; 2] = [-1, -1];
+    // SAFETY: fds is live storage for two descriptors.
+    if unsafe { c_socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, fds.as_mut_ptr()) } != 0 {
+        return -errno();
+    }
+    register_fd(fds[0]);
+    register_fd(fds[1]);
+    *out0 = fds[0];
+    *out1 = fds[1];
+    0
+}
+
+pub fn seat_fd_read(fd: i32, buf: &mut [u8], cap: i64) -> i32 {
+    let cap_u = cap as u64;
+    if fd < 0 || cap_u > buf.len() as u64 { return -EINVAL; }
+    let len = if cap_u > i32::MAX as u64 { i32::MAX as usize } else { cap_u as usize };
+    loop {
+        // SAFETY: buf is live exclusive storage of at least len bytes.
+        let n = unsafe { c_recv(fd, buf.as_mut_ptr().cast(), len, MSG_DONTWAIT) };
+        if n < 0 {
+            let err = errno();
+            if err == EINTR { continue; }
+            if err == EAGAIN { return 0; }
+            return -err;
+        }
+        if n == 0 { return -EPIPE; }
+        return n as i32;
+    }
+}
+
+pub fn seat_fd_write(fd: i32, buf: &[u8], len: i64) -> i32 {
+    let len_u = len as u64;
+    if fd < 0 || len_u > buf.len() as u64 { return -EINVAL; }
+    let len = if len_u > i32::MAX as u64 { i32::MAX as usize } else { len_u as usize };
+    loop {
+        // SAFETY: buf is live shared storage of at least len bytes.
+        let n = unsafe { c_send(fd, buf.as_ptr().cast(), len, MSG_DONTWAIT | MSG_NOSIGNAL) };
+        if n < 0 {
+            let err = errno();
+            if err == EINTR { continue; }
+            if err == EAGAIN { return 0; }
+            return -err;
+        }
+        return n as i32;
+    }
+}
+
+pub fn seat_fd_write_with_fd(fd: i32, buf: &[u8], len: i64, attach_fd: i32) -> i32 {
+    if attach_fd < 0 { return seat_fd_write(fd, buf, len); }
+    let len_u = len as u64;
+    if fd < 0 || len_u > buf.len() as u64 { return -EINVAL; }
+    let len = if len_u > i32::MAX as u64 { i32::MAX as usize } else { len_u as usize };
+    let mut iov = IoVec { base: buf.as_ptr().cast(), len };
+    let mut cmsg = CmsgRights {
+        len: CMSG_LEN_INT,
+        level: SOL_SOCKET,
+        kind: SCM_RIGHTS,
+        data: attach_fd,
+        pad: 0,
+    };
+    let msg = MsgHdr {
+        name: std::ptr::null_mut(),
+        namelen: 0,
+        iov: &mut iov,
+        iovlen: 1,
+        control: (&mut cmsg as *mut CmsgRights).cast(),
+        controllen: CMSG_SPACE_INT,
+        flags: 0,
+    };
+    loop {
+        // SAFETY: iov and cmsg are live for the synchronous sendmsg call.
+        let n = unsafe { c_sendmsg(fd, &msg, MSG_DONTWAIT | MSG_NOSIGNAL) };
+        if n < 0 {
+            let err = errno();
+            if err == EINTR { continue; }
+            if err == EAGAIN { return 0; }
+            return -err;
+        }
+        return n as i32;
+    }
+}
+
+pub fn seat_fd_close(fd: i32) {
+    loop_close_fd(fd);
+}
+
+pub fn current_user(out_buf: &mut [u8], out_cap: u64) -> i32 {
+    if out_cap == 0 || out_cap > out_buf.len() as u64 { return -EINVAL; }
+    let cap = out_cap as usize;
+    // SAFETY: sysconf takes a constant name and returns a long.
+    let mut buf_len = unsafe { c_sysconf(SYS_GETPW_R_SIZE_MAX) };
+    if buf_len <= 0 || buf_len > 65536 { buf_len = 16384; }
+    let mut scratch = vec![0u8; buf_len as usize];
+    let mut pwd = Passwd {
+        name: std::ptr::null_mut(),
+        passwd: std::ptr::null_mut(),
+        uid: 0,
+        gid: 0,
+        gecos: std::ptr::null_mut(),
+        dir: std::ptr::null_mut(),
+        shell: std::ptr::null_mut(),
+    };
+    let mut result: *mut Passwd = std::ptr::null_mut();
+    // SAFETY: scratch, pwd and result are live for the call; getpwuid_r writes at
+    // most scratch.len() bytes into scratch.
+    let rc = unsafe {
+        c_getpwuid_r(c_geteuid(), &mut pwd, scratch.as_mut_ptr().cast(), scratch.len(), &mut result)
+    };
+    if rc != 0 || result.is_null() || pwd.name.is_null() {
+        return if rc != 0 { -rc } else { -ENOENT };
+    }
+    // SAFETY: pwd.name points at a NUL-terminated name inside scratch, which is
+    // still live.
+    let name = unsafe { CStr::from_ptr(pwd.name) }.to_bytes();
+    if name.len() >= cap { return -ENAMETOOLONG; }
+    out_buf[..name.len()].copy_from_slice(name);
+    out_buf[name.len()] = 0;
+    name.len() as i32
+}
+
+pub fn pam_service_exists(service: &CStr) -> i32 {
+    let bytes = service.to_bytes();
+    if !pam_service_valid(bytes) { return 0; }
+    // \"/etc/pam.d/\" is 11 bytes; snprintf's 256-byte buffer rejects >= 256.
+    if bytes.len() > 244 { return 0; }
+    let mut path: Vec<u8> = Vec::with_capacity(bytes.len() + 12);
+    path.extend_from_slice(b\"/etc/pam.d/\");
+    path.extend_from_slice(bytes);
+    path.push(0);
+    // SAFETY: path is NUL-terminated and live for the call.
+    if unsafe { c_access(path.as_ptr().cast(), R_OK) } == 0 { 1 } else { 0 }
+}
+
+pub fn create_keymap_fd(data: &[u8], len: u64) -> i32 {
+    if len == 0 || len > data.len() as u64 { return -EINVAL; }
+    let len = len as usize;
+    // SAFETY: memfd_create reads the static NUL-terminated name.
+    let fd = unsafe { c_memfd_create(c\"artery-keymap\".as_ptr(), MFD_CLOEXEC | MFD_ALLOW_SEALING) };
+    if fd < 0 { return -errno(); }
+    let mut off = 0usize;
+    while off < len {
+        // SAFETY: data[off..] is live for at least len-off bytes.
+        let n = unsafe { c_write(fd, data[off..].as_ptr().cast(), len - off) };
+        if n < 0 {
+            let err = errno();
+            if err == EINTR { continue; }
+            // SAFETY: fd is not exposed yet.
+            unsafe { c_close(fd); }
+            return -err;
+        }
+        if n == 0 {
+            // SAFETY: fd is not exposed yet.
+            unsafe { c_close(fd); }
+            return -EIO;
+        }
+        off += n as usize;
+    }
+    // SAFETY: lock the keymap contents before publishing the descriptor.
+    if unsafe { c_fcntl(fd, F_ADD_SEALS, F_SEAL_ALL) } != 0 {
+        let err = errno();
+        // SAFETY: fd is not exposed yet.
+        unsafe { c_close(fd); }
+        return -err;
+    }
+    // SAFETY: C leaves the descriptor at offset 0; its result is ignored.
+    unsafe { c_lseek(fd, 0, SEEK_SET); }
+    register_fd(fd);
+    fd
+}
+
+pub fn fill_bg(dst: &mut [u8], dst_len: u64, b: u8, g: u8, r: u8) {
+    if dst_len > dst.len() as u64 { return; }
+    let dst = &mut dst[..dst_len as usize];
+    if dst.len() < 4 { return; }
+    let n = dst.len() / 4;
+    for i in 0..n {
+        let p = i * 4;
+        dst[p] = b;
+        dst[p + 1] = g;
+        dst[p + 2] = r;
+        dst[p + 3] = 0xff;
+    }
+}
+
+pub fn fill_rect_alpha(
+    dst: &mut [u8], dst_len: u64, fw: i32, fh: i32,
+    x: i32, y: i32, w: i32, h: i32,
+    b: u8, g: u8, r: u8, a: u8,
+) {
+    if dst_len > dst.len() as u64 { return; }
+    let dst = &mut dst[..dst_len as usize];
+    if fw <= 0 || fh <= 0 || w <= 0 || h <= 0 || a == 0 { return; }
+    let x0 = if x < 0 { 0 } else { x };
+    let y0 = if y < 0 { 0 } else { y };
+    let x1 = if x as i64 + w as i64 > fw as i64 { fw } else { x.wrapping_add(w) };
+    let y1 = if y as i64 + h as i64 > fh as i64 { fh } else { y.wrapping_add(h) };
+    if x0 >= x1 || y0 >= y1 { return; }
+    if a == 255 {
+        for dy in y0..y1 {
+            let row_off = (dy as usize) * (fw as usize) * 4usize;
+            if row_off >= dst.len() { break; }
+            for dx in x0..x1 {
+                let off = row_off + (dx as usize) * 4usize;
+                if off + 4 > dst.len() { break; }
+                dst[off] = b;
+                dst[off + 1] = g;
+                dst[off + 2] = r;
+                dst[off + 3] = 0xff;
+            }
+        }
+        return;
+    }
+    let sa = a as u32;
+    let inv = 255u32 - sa;
+    let sb = b as u32 * sa;
+    let sg = g as u32 * sa;
+    let sr = r as u32 * sa;
+    for dy in y0..y1 {
+        let row_off = (dy as usize) * (fw as usize) * 4usize;
+        if row_off >= dst.len() { break; }
+        for dx in x0..x1 {
+            let off = row_off + (dx as usize) * 4usize;
+            if off + 4 > dst.len() { break; }
+            dst[off] = ((sb + dst[off] as u32 * inv) / 255) as u8;
+            dst[off + 1] = ((sg + dst[off + 1] as u32 * inv) / 255) as u8;
+            dst[off + 2] = ((sr + dst[off + 2] as u32 * inv) / 255) as u8;
+            dst[off + 3] = 0xff;
+        }
+    }
+}
+
+pub fn rgba_to_bgra_region(
+    dst_bgra: &mut [u8], dst_len: u64,
+    fb_w: i32, fb_h: i32,
+    src_rgba: &[u8], src_len: u64,
+    dst_x: i32, dst_y: i32, w: i32, h: i32, flip_y: i32,
+) {
+    if dst_len > dst_bgra.len() as u64 || src_len > src_rgba.len() as u64 { return; }
+    let dst = &mut dst_bgra[..dst_len as usize];
+    let src = &src_rgba[..src_len as usize];
+    if fb_w <= 0 || fb_h <= 0 || w <= 0 || h <= 0 { return; }
+    let dx0: i64 = if dst_x < 0 { 0 } else { dst_x as i64 };
+    let dy0: i64 = if dst_y < 0 { 0 } else { dst_y as i64 };
+    let dx1: i64 = if dst_x as i64 + w as i64 > fb_w as i64 { fb_w as i64 } else { dst_x as i64 + w as i64 };
+    let dy1: i64 = if dst_y as i64 + h as i64 > fb_h as i64 { fb_h as i64 } else { dst_y as i64 + h as i64 };
+    if dx0 >= dx1 || dy0 >= dy1 { return; }
+    let src_stride = (w as usize) * 4usize;
+    let dst_stride = (fb_w as usize) * 4usize;
+    for dy in dy0..dy1 {
+        let rel_y = dy - dst_y as i64;
+        let sy = if flip_y != 0 { h as i64 - 1 - rel_y } else { rel_y };
+        if sy < 0 || sy >= h as i64 { continue; }
+        let srow_off = (sy as usize) * src_stride;
+        let drow_off = (dy as usize) * dst_stride;
+        if srow_off >= src.len() || drow_off >= dst.len() { continue; }
+        for dx in dx0..dx1 {
+            let sx = dx - dst_x as i64;
+            let soff = srow_off + (sx as usize) * 4usize;
+            let doff = drow_off + (dx as usize) * 4usize;
+            if soff + 4 > src.len() || doff + 4 > dst.len() { break; }
+            dst[doff] = src[soff + 2];
+            dst[doff + 1] = src[soff + 1];
+            dst[doff + 2] = src[soff];
+            dst[doff + 3] = 0xff;
+        }
+    }
+}
+
+pub fn blit_surface_alpha(
+    dst: &mut [u8], dst_len: u64, fw: i32, fh: i32,
+    src: &[u8], src_len: u64, sw: i32, sh: i32,
+    stride: u32, fmt: u32,
+    dst_x: i32, dst_y: i32, src_x: i32, src_y: i32, alpha: u8,
+) {
+    if dst_len > dst.len() as u64 || src_len > src.len() as u64 { return; }
+    let dst = &mut dst[..dst_len as usize];
+    let src = &src[..src_len as usize];
+    if fw <= 0 || fh <= 0 || sw <= 0 || sh <= 0 || alpha == 0 { return; }
+    if (stride as u64) < (sw as u32 as u64) * 4u64 { return; }
+    let opaque = fmt == 1u32;
+    let ga = alpha as u32;
+    let y0: i64 = if dst_y < 0 { -(dst_y as i64) } else { 0 };
+    let mut y1: i64 = sh as i64;
+    if dst_y as i64 + y1 > fh as i64 { y1 = fh as i64 - dst_y as i64; }
+    let x0: i64 = if dst_x < 0 { -(dst_x as i64) } else { 0 };
+    let mut x1: i64 = sw as i64;
+    if dst_x as i64 + x1 > fw as i64 { x1 = fw as i64 - dst_x as i64; }
+    if x0 >= x1 || y0 >= y1 { return; }
+    let (y0, y1, x0, x1) = (y0 as i32, y1 as i32, x0 as i32, x1 as i32);
+    let count = (x1 - x0) as u64;
+    let nbytes = count * 4u64;
+    if (stride as u64) < nbytes { return; }
+    let dx_base = dst_x as i64 + x0 as i64;
+    if dx_base < 0 { return; }
+    let dcol_bytes = (dx_base as u64) * 4u64;
+    for row in y0..y1 {
+        let ry = src_y as i64 + row as i64;
+        if ry < 0 || ry >= sh as i64 { continue; }
+        let sx = src_x as i64 + x0 as i64;
+        if sx < 0 { continue; }
+        let dy = dst_y as i64 + row as i64;
+        if dy < 0 || dy >= fh as i64 { continue; }
+        let srow64 = (ry as u64) * (stride as u64) + (sx as u64) * 4u64;
+        let drow64 = (dy as u64) * (fw as u64) * 4u64 + dcol_bytes;
+        if srow64 > src.len() as u64 || drow64 > dst.len() as u64 { continue; }
+        if nbytes > (src.len() as u64) - srow64 || nbytes > (dst.len() as u64) - drow64 { continue; }
+        let srow = srow64 as usize;
+        let drow = drow64 as usize;
+        let count_sz = count as usize;
+        if opaque && ga == 255 {
+            dst[drow..drow + count_sz * 4].copy_from_slice(&src[srow..srow + count_sz * 4]);
+        } else if opaque {
+            let inv = 255u32 - ga;
+            for i in 0..count_sz {
+                let sp = srow + i * 4;
+                let dp = drow + i * 4;
+                let pb = (src[sp] as u32 * ga + dst[dp] as u32 * inv) / 255u32;
+                let pg = (src[sp + 1] as u32 * ga + dst[dp + 1] as u32 * inv) / 255u32;
+                let pr = (src[sp + 2] as u32 * ga + dst[dp + 2] as u32 * inv) / 255u32;
+                dst[dp] = if pb > 255 { 255 } else { pb as u8 };
+                dst[dp + 1] = if pg > 255 { 255 } else { pg as u8 };
+                dst[dp + 2] = if pr > 255 { 255 } else { pr as u8 };
+                dst[dp + 3] = 0xff;
+            }
+        } else if ga == 255 {
+            for i in 0..count_sz {
+                let sp = srow + i * 4;
+                let dp = drow + i * 4;
+                let sa = src[sp + 3] as u32;
+                if sa == 255 {
+                    dst[dp] = src[sp];
+                    dst[dp + 1] = src[sp + 1];
+                    dst[dp + 2] = src[sp + 2];
+                    dst[dp + 3] = 0xff;
+                } else if sa > 0 {
+                    let inv = 255u32 - sa;
+                    let pb = src[sp] as u32 + (dst[dp] as u32 * inv) / 255u32;
+                    let pg = src[sp + 1] as u32 + (dst[dp + 1] as u32 * inv) / 255u32;
+                    let pr = src[sp + 2] as u32 + (dst[dp + 2] as u32 * inv) / 255u32;
+                    dst[dp] = if pb > 255 { 255 } else { pb as u8 };
+                    dst[dp + 1] = if pg > 255 { 255 } else { pg as u8 };
+                    dst[dp + 2] = if pr > 255 { 255 } else { pr as u8 };
+                    dst[dp + 3] = 0xff;
+                }
+            }
+        } else {
+            for i in 0..count_sz {
+                let sp = srow + i * 4;
+                let dp = drow + i * 4;
+                let sp_a = src[sp + 3] as u32;
+                if sp_a > 0 {
+                    let sa = (sp_a * ga) / 255u32;
+                    let inv = 255u32 - sa;
+                    let pb = (src[sp] as u32 * ga + dst[dp] as u32 * inv) / 255u32;
+                    let pg = (src[sp + 1] as u32 * ga + dst[dp + 1] as u32 * inv) / 255u32;
+                    let pr = (src[sp + 2] as u32 * ga + dst[dp + 2] as u32 * inv) / 255u32;
+                    dst[dp] = if pb > 255 { 255 } else { pb as u8 };
+                    dst[dp + 1] = if pg > 255 { 255 } else { pg as u8 };
+                    dst[dp + 2] = if pr > 255 { 255 } else { pr as u8 };
+                    dst[dp + 3] = 0xff;
+                }
+            }
+        }
+    }
+}
+
+pub fn blit_surface(
+    dst: &mut [u8], dst_len: u64, fw: i32, fh: i32,
+    src: &[u8], src_len: u64, sw: i32, sh: i32,
+    stride: u32, fmt: u32,
+    dst_x: i32, dst_y: i32, src_x: i32, src_y: i32,
+) {
+    blit_surface_alpha(dst, dst_len, fw, fh, src, src_len, sw, sh, stride, fmt, dst_x, dst_y, src_x, src_y, 255);
+}
+
+pub fn blit_surface_scaled(
+    dst: &mut [u8], dst_len: u64, fw: i32, fh: i32,
+    src: &[u8], src_len: u64, sw: i32, sh: i32,
+    stride: u32, fmt: u32,
+    dst_x: i32, dst_y: i32, dst_w: i32, dst_h: i32,
+    src_x: i32, src_y: i32, src_w: i32, src_h: i32, alpha: u8,
+) {
+    if dst_len > dst.len() as u64 || src_len > src.len() as u64 { return; }
+    if fw <= 0 || fh <= 0 || sw <= 0 || sh <= 0
+        || dst_w <= 0 || dst_h <= 0 || src_w <= 0 || src_h <= 0
+        || stride < 4u32 || alpha == 0 {
+        return;
+    }
+    let swap_rb = fmt == 0x34324258u32 || fmt == 0x34324241u32;
+    let opaque = fmt == 1u32 || fmt == 0x34324258u32;
+    if !swap_rb && dst_w == src_w && dst_h == src_h
+        && src_x >= 0 && src_y >= 0
+        && src_x as i64 + src_w as i64 <= sw as i64
+        && src_y as i64 + src_h as i64 <= sh as i64 {
+        blit_surface_alpha(
+            dst, dst_len, fw, fh, src, src_len,
+            src_w, src_h, stride, fmt, dst_x, dst_y, src_x, src_y, alpha,
+        );
+        return;
+    }
+    let dst = &mut dst[..dst_len as usize];
+    let src = &src[..src_len as usize];
+    let dx0 = if dst_x < 0 { 0 } else { dst_x };
+    let dy0 = if dst_y < 0 { 0 } else { dst_y };
+    let dx1 = if dst_x as i64 + dst_w as i64 > fw as i64 { fw } else { dst_x.wrapping_add(dst_w) };
+    let dy1 = if dst_y as i64 + dst_h as i64 > fh as i64 { fh } else { dst_y.wrapping_add(dst_h) };
+    if dx0 >= dx1 || dy0 >= dy1 { return; }
+    let dx_step = ((src_w as u32 as u64) << 16) / (dst_w as u32 as u64);
+    let dy_step = ((src_h as u32 as u64) << 16) / (dst_h as u32 as u64);
+    let mut sy_fp = ((dy0.wrapping_sub(dst_y) as u32) as u64) * dy_step;
+    let ga = alpha as u32;
+    for dy in dy0..dy1 {
+        let mut sy = src_y + ((sy_fp >> 16) as i32);
+        sy_fp = sy_fp.wrapping_add(dy_step);
+        if sy < 0 { sy = 0; }
+        if sy >= sh { sy = sh - 1; }
+        let srow_off = (sy as usize) * (stride as usize);
+        let drow_off = (dy as usize) * (fw as usize) * 4usize;
+        if srow_off >= src.len() || drow_off >= dst.len() { continue; }
+        let mut sx_fp = ((dx0.wrapping_sub(dst_x) as u32) as u64) * dx_step;
+        for dx in dx0..dx1 {
+            let mut sx = src_x + ((sx_fp >> 16) as i32);
+            sx_fp = sx_fp.wrapping_add(dx_step);
+            if sx < 0 { sx = 0; }
+            if sx >= sw { sx = sw - 1; }
+            let soff = srow_off + (sx as usize) * 4usize;
+            let doff = drow_off + (dx as usize) * 4usize;
+            if soff + 4 > src.len() || doff + 4 > dst.len() { continue; }
+            let (sb, sg, sr);
+            if swap_rb {
+                sr = src[soff];
+                sg = src[soff + 1];
+                sb = src[soff + 2];
+            } else {
+                sb = src[soff];
+                sg = src[soff + 1];
+                sr = src[soff + 2];
+            }
+            let sa = if opaque { 255u32 } else { src[soff + 3] as u32 };
+            if opaque && ga == 255 {
+                dst[doff] = sb;
+                dst[doff + 1] = sg;
+                dst[doff + 2] = sr;
+                dst[doff + 3] = 0xff;
+            } else if opaque {
+                let inv = 255u32 - ga;
+                let pb = (sb as u32 * ga + dst[doff] as u32 * inv) / 255u32;
+                let pg = (sg as u32 * ga + dst[doff + 1] as u32 * inv) / 255u32;
+                let pr = (sr as u32 * ga + dst[doff + 2] as u32 * inv) / 255u32;
+                dst[doff] = if pb > 255 { 255 } else { pb as u8 };
+                dst[doff + 1] = if pg > 255 { 255 } else { pg as u8 };
+                dst[doff + 2] = if pr > 255 { 255 } else { pr as u8 };
+                dst[doff + 3] = 0xff;
+            } else if ga == 255 {
+                if sa == 255 {
+                    dst[doff] = sb;
+                    dst[doff + 1] = sg;
+                    dst[doff + 2] = sr;
+                    dst[doff + 3] = 0xff;
+                } else if sa > 0 {
+                    let inv = 255u32 - sa;
+                    let pb = sb as u32 + (dst[doff] as u32 * inv) / 255u32;
+                    let pg = sg as u32 + (dst[doff + 1] as u32 * inv) / 255u32;
+                    let pr = sr as u32 + (dst[doff + 2] as u32 * inv) / 255u32;
+                    dst[doff] = if pb > 255 { 255 } else { pb as u8 };
+                    dst[doff + 1] = if pg > 255 { 255 } else { pg as u8 };
+                    dst[doff + 2] = if pr > 255 { 255 } else { pr as u8 };
+                    dst[doff + 3] = 0xff;
+                }
+            } else if sa > 0 {
+                let eff_a = (sa * ga) / 255u32;
+                let inv = 255u32 - eff_a;
+                let pb = (sb as u32 * ga + dst[doff] as u32 * inv) / 255u32;
+                let pg = (sg as u32 * ga + dst[doff + 1] as u32 * inv) / 255u32;
+                let pr = (sr as u32 * ga + dst[doff + 2] as u32 * inv) / 255u32;
+                dst[doff] = if pb > 255 { 255 } else { pb as u8 };
+                dst[doff + 1] = if pg > 255 { 255 } else { pg as u8 };
+                dst[doff + 2] = if pr > 255 { 255 } else { pr as u8 };
+                dst[doff + 3] = 0xff;
+            }
+        }
+    }
+}#[cfg(test)]
 mod signal_tests {
     use super::*;
     use std::os::unix::net::UnixStream;
@@ -2292,5 +3728,409 @@ mod posix_host_tests {
         );
     }
 }
-")?
+
+#[cfg(test)]
+mod vein_host_tests {
+    use super::*;
+    use std::os::fd::AsRawFd;
+
+    unsafe extern \"C\" {
+        fn epoll_wait(epfd: c_int, events: *mut EpollEvent, maxevents: c_int, timeout: c_int) -> c_int;
+        fn recvmsg(fd: c_int, msg: *mut MsgHdr, flags: c_int) -> isize;
+    }
+
+    #[test]
+    fn loop_epoll_timer_signal_and_waker() {
+        let _test_guard = TEST_LOCK.lock().unwrap();
+        let ep = loop_epoll_create();
+        assert!(ep >= 0, \"epoll_create: {ep}\");
+        assert_ne!(unsafe { c_fcntl(ep, 1) } & FD_CLOEXEC, 0);
+        let wake = loop_waker_create();
+        assert!(wake >= 0, \"waker_create: {wake}\");
+        assert_ne!(unsafe { c_fcntl(wake, 1) } & FD_CLOEXEC, 0);
+        assert_ne!(unsafe { c_fcntl(wake, 3) } & O_NONBLOCK, 0);
+        assert_eq!(loop_epoll_add(-1, wake, 1, 7), -EINVAL);
+        assert_eq!(loop_epoll_add(ep, -1, 1, 7), -EINVAL);
+        assert_eq!(loop_epoll_add(ep, wake, 1, 7), 0);
+        assert_eq!(loop_epoll_add(ep, wake, 1, 8), -EEXIST);
+        let mut evs = [EpollEvent { events: 0, data: 0 }; 4];
+        let one: u64 = 1;
+        // SAFETY: one is live 8-byte storage; wake is a registered eventfd.
+        assert_eq!(unsafe { c_write(wake, (&one as *const u64).cast(), 8) }, 8);
+        // SAFETY: evs is live storage for four epoll events.
+        let n = unsafe { epoll_wait(ep, evs.as_mut_ptr(), 4, 1000) };
+        assert_eq!(n, 1);
+        let ev_data = evs[0].data;
+        let ev_events = evs[0].events;
+        assert_eq!(ev_data, 7);
+        assert_ne!(ev_events & EPOLLIN, 0);
+        assert_eq!(loop_waker_drain(wake), 1);
+        assert_eq!(loop_waker_drain(-1), 0);
+        assert_eq!(loop_epoll_del(ep, wake), 0);
+        assert_eq!(loop_epoll_del(ep, wake), -ENOENT);
+
+        let tfd = loop_timer_create();
+        assert!(tfd >= 0, \"timer_create: {tfd}\");
+        assert_ne!(unsafe { c_fcntl(tfd, 1) } & FD_CLOEXEC, 0);
+        assert_eq!(loop_timer_set(-1, 0, 0), -EINVAL);
+        assert_eq!(loop_timer_set(tfd, 0, 0), 0);
+        assert_eq!(loop_timer_set(tfd, 1_000_000, 0), 0);
+        sleep_ms(50);
+        let mut exp: u64 = 0;
+        // SAFETY: exp is live 8-byte storage; the timer fires after 1 ms.
+        assert_eq!(unsafe { c_read(tfd, (&mut exp as *mut u64).cast(), 8) }, 8);
+        assert!(exp >= 1);
+
+        assert_eq!(loop_signal_create(0), -EINVAL);
+        assert_eq!(loop_signal_create(0x10), -EINVAL);
+        let sfd = loop_signal_create(0x08);
+        assert!(sfd >= 0, \"signal_create: {sfd}\");
+        assert_ne!(unsafe { c_fcntl(sfd, 1) } & FD_CLOEXEC, 0);
+
+        loop_epoll_close(ep);
+        assert_eq!(fd_close(ep), -EBADF);
+        loop_close_fd(tfd);
+        loop_close_fd(sfd);
+        loop_close_fd(wake);
+        assert_eq!(fd_close(wake), -EBADF);
+    }
+
+    #[test]
+    fn xw_socketpair_pipe_and_display_fd() {
+        let _test_guard = TEST_LOCK.lock().unwrap();
+        let mut a = -1;
+        let mut b = -1;
+        assert_eq!(xw_socketpair(&mut a, &mut b), 0);
+        assert!(a >= 0 && b >= 0 && a != b);
+        assert_ne!(unsafe { c_fcntl(a, 1) } & FD_CLOEXEC, 0);
+        assert_eq!(unsafe { c_fcntl(a, 3) } & O_NONBLOCK, 0);
+        let mut pr = -1;
+        let mut pw = -1;
+        assert_eq!(xw_pipe(&mut pr, &mut pw), 0);
+        assert!(pr >= 0 && pw >= 0);
+        assert_ne!(unsafe { c_fcntl(pr, 1) } & FD_CLOEXEC, 0);
+        assert_ne!(unsafe { c_fcntl(pr, 3) } & O_NONBLOCK, 0);
+        assert_eq!(unsafe { c_fcntl(pw, 3) } & O_NONBLOCK, 0);
+        assert_eq!(unsafe { c_write(pw, b\"42\\n\".as_ptr().cast(), 3) }, 3);
+        let mut out = [0u8; 16];
+        assert_eq!(xw_read_display_fd(pr, 100, &mut out, 16), 2);
+        assert_eq!(&out[..2], b\"42\");
+        assert_eq!(xw_read_display_fd(pr, 0, &mut out, 16), 0);
+        assert_eq!(unsafe { c_write(pw, b\"7\".as_ptr().cast(), 1) }, 1);
+        assert_eq!(xw_read_display_fd(pr, 30, &mut out, 16), -1);
+        assert_eq!(xw_read_display_fd(-1, 0, &mut out, 16), -1);
+        assert_eq!(xw_read_display_fd(pr, -1, &mut out, 16), -1);
+        assert_eq!(xw_read_display_fd(pr, 0, &mut out, 0), -1);
+        let mut pr2 = -1;
+        let mut pw2 = -1;
+        assert_eq!(xw_pipe(&mut pr2, &mut pw2), 0);
+        assert_eq!(unsafe { c_write(pw2, b\"5\\r\\n\".as_ptr().cast(), 3) }, 3);
+        assert_eq!(xw_read_display_fd(pr2, 100, &mut out, 16), 1);
+        assert_eq!(out[0], b'5');
+        xw_close_fd(a);
+        xw_close_fd(b);
+        xw_close_fd(pr);
+        xw_close_fd(pw);
+        xw_close_fd(pr2);
+        xw_close_fd(pw2);
+        assert_eq!(fd_close(a), -EBADF);
+    }
+
+    #[test]
+    fn xw_waitpid_kill_and_sleep() {
+        let _test_guard = TEST_LOCK.lock().unwrap();
+        let child = std::process::Command::new(\"/bin/sh\").args([\"-c\", \"exit 9\"]).spawn().unwrap();
+        let pid = child.id() as i32;
+        let mut status = -1;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut r;
+        loop {
+            r = xw_waitpid(pid, 1, &mut status);
+            if r != 0 || std::time::Instant::now() >= deadline { break; }
+            xw_sleep_ms(1);
+        }
+        assert_eq!(r, pid);
+        assert_eq!(status >> 8, 9);
+        std::mem::forget(child);
+        assert_eq!(xw_waitpid(0, 0, &mut status), -EINVAL);
+        assert_eq!(xw_waitpid(-1, 0, &mut status), -EINVAL);
+
+        let sleeper = std::process::Command::new(\"/bin/sh\").args([\"-c\", \"exec sleep 30\"]).spawn().unwrap();
+        let spid = sleeper.id() as i32;
+        assert_eq!(xw_kill(spid, 0), 0);
+        assert_eq!(xw_kill(spid, 15), 0);
+        let mut s2 = -1;
+        let r2 = xw_waitpid(spid, 0, &mut s2);
+        assert_eq!(r2, spid);
+        assert_eq!(s2 & 0x7f, 15);
+        std::mem::forget(sleeper);
+        assert_eq!(xw_kill(0, 15), -EINVAL);
+        assert_eq!(xw_kill(getpid(), -1), -EINVAL);
+        xw_sleep_ms(0);
+        xw_sleep_ms(-5);
+        xw_sleep_ms(1);
+    }
+
+    #[test]
+    fn wl_fd_helpers_and_memfd() {
+        let _test_guard = TEST_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!(\"blood-rust-host-wl-{}\", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join(\"w.sock\");
+        let listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+        assert_eq!(wl_fd_is_unix_listening_socket(listener.as_raw_fd()), 1);
+        let mut fds = [-1i32; 2];
+        assert_eq!(pipe_fds(&mut fds), 0);
+        assert_eq!(wl_fd_is_unix_listening_socket(fds[0]), 0);
+        assert_eq!(wl_fd_is_unix_listening_socket(-1), 0);
+        assert_eq!(wl_fd_is_watchable_close_fd(fds[0]), 1);
+        assert_eq!(wl_fd_is_watchable_close_fd(-1), 0);
+        let reg = dir.join(\"reg\");
+        std::fs::write(&reg, b\"x\").unwrap();
+        let f = std::fs::File::open(&reg).unwrap();
+        assert_eq!(wl_fd_is_watchable_close_fd(f.as_raw_fd()), 0);
+
+        let payload = b\"table-bytes\";
+        let mfd = wl_create_memfd_with_bytes(payload, payload.len() as i64);
+        assert!(mfd >= 0, \"memfd: {mfd}\");
+        assert_ne!(unsafe { c_fcntl(mfd, 1) } & FD_CLOEXEC, 0);
+        assert_eq!(unsafe { c_fcntl(mfd, F_GET_SEALS) }, F_SEAL_ALL);
+        let mut got = [0u8; 32];
+        // SAFETY: got is live 32-byte storage and mfd was rewound to 0.
+        let n = unsafe { c_read(mfd, got.as_mut_ptr().cast(), 32) };
+        assert_eq!(n, payload.len() as isize);
+        assert_eq!(&got[..n as usize], payload);
+        assert_eq!(wl_create_memfd_with_bytes(payload, payload.len() as i64 + 1), -1);
+        assert_eq!(wl_create_memfd_with_bytes(payload, -1), -1);
+        let empty = wl_create_memfd_with_bytes(b\"\", 0);
+        assert!(empty >= 0);
+
+        wl_close_fd(mfd);
+        wl_close_fd(empty);
+        wl_close_fd(fds[0]);
+        wl_close_fd(fds[1]);
+        assert_eq!(fd_close(mfd), -EBADF);
+        drop(f);
+        drop(listener);
+        std::fs::remove_file(&sock_path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn seat_socketpair_and_fd_transfer() {
+        let _test_guard = TEST_LOCK.lock().unwrap();
+        let mut a = -1;
+        let mut b = -1;
+        assert_eq!(seat_socketpair_unix(&mut a, &mut b), 0);
+        assert!(a >= 0 && b >= 0 && a != b);
+        assert_ne!(unsafe { c_fcntl(a, 1) } & FD_CLOEXEC, 0);
+        assert_ne!(unsafe { c_fcntl(a, 3) } & O_NONBLOCK, 0);
+        let msg = b\"hello\";
+        assert_eq!(seat_fd_write(b, msg, msg.len() as i64), 5);
+        let mut buf = [0u8; 8];
+        assert_eq!(seat_fd_read(a, &mut buf, 8), 5);
+        assert_eq!(&buf[..5], msg);
+        assert_eq!(seat_fd_read(a, &mut buf, 8), 0);
+        assert_eq!(seat_fd_write(-1, msg, 0), -EINVAL);
+        assert_eq!(seat_fd_read(-1, &mut buf, 0), -EINVAL);
+
+        let file = std::fs::File::open(\"/dev/null\").unwrap();
+        let raw = file.as_raw_fd();
+        assert_eq!(seat_fd_write_with_fd(b, b\"fd\", 2, raw), 2);
+        let mut rbuf = [0u8; 8];
+        let mut iov = IoVec { base: rbuf.as_mut_ptr().cast(), len: 8 };
+        let mut cbuf = [0u64; 3];
+        let mut rmsg = MsgHdr {
+            name: std::ptr::null_mut(),
+            namelen: 0,
+            iov: &mut iov,
+            iovlen: 1,
+            control: cbuf.as_mut_ptr().cast(),
+            controllen: CMSG_SPACE_INT,
+            flags: 0,
+        };
+        // SAFETY: iov, cbuf and rmsg are live for the recvmsg call.
+        let n = unsafe { recvmsg(a, &mut rmsg, 0) };
+        assert_eq!(n, 2);
+        assert_eq!(&rbuf[..2], b\"fd\");
+        assert!(rmsg.controllen >= CMSG_LEN_INT);
+        // SAFETY: recvmsg filled the 24-byte control buffer with one SCM_RIGHTS header.
+        let cmsg = unsafe { &*(cbuf.as_ptr().cast::<CmsgRights>()) };
+        assert_eq!(cmsg.len, CMSG_LEN_INT);
+        assert_eq!(cmsg.level, SOL_SOCKET);
+        assert_eq!(cmsg.kind, SCM_RIGHTS);
+        assert_eq!(cmsg.pad, 0);
+        let got_fd = cmsg.data;
+        assert!(got_fd >= 0);
+        // SAFETY: the kernel installed a fresh descriptor only for this test.
+        unsafe { c_close(got_fd); }
+        drop(file);
+
+        assert_eq!(seat_fd_write_with_fd(b, b\"x\", 1, -1), 1);
+        assert_eq!(seat_fd_read(a, &mut buf, 8), 1);
+        seat_fd_close(b);
+        assert_eq!(seat_fd_read(a, &mut buf, 8), -EPIPE);
+        seat_fd_close(a);
+        assert_eq!(fd_close(a), -EBADF);
+    }
+
+    #[test]
+    fn artery_user_service_and_keymap() {
+        let _test_guard = TEST_LOCK.lock().unwrap();
+        let mut ubuf = [0u8; 256];
+        let n = current_user(&mut ubuf, 256);
+        assert!(n > 0, \"current_user: {n}\");
+        assert_eq!(ubuf[n as usize], 0);
+        assert!(!std::str::from_utf8(&ubuf[..n as usize]).unwrap().is_empty());
+        let mut tiny = [0u8; 1];
+        assert_eq!(current_user(&mut tiny, 1), -ENAMETOOLONG);
+        assert_eq!(current_user(&mut ubuf, 0), -EINVAL);
+        assert_eq!(current_user(&mut ubuf, 257), -EINVAL);
+
+        assert_eq!(pam_service_exists(&CString::new(\"\").unwrap()), 0);
+        assert_eq!(pam_service_exists(&CString::new(\"a/b\").unwrap()), 0);
+        assert_eq!(pam_service_exists(&CString::new(\"..\").unwrap()), 0);
+        assert_eq!(pam_service_exists(&CString::new(\"a..b\").unwrap()), 0);
+        assert_eq!(pam_service_exists(&CString::new(\"a b\").unwrap()), 0);
+        assert_eq!(pam_service_exists(&CString::new(\"a\".repeat(245)).unwrap()), 0);
+        assert_eq!(pam_service_exists(&CString::new(\"blood-rust-host-no-such-service\").unwrap()), 0);
+
+        let keymap = b\"xkb_keymap { };\\n\";
+        assert_eq!(create_keymap_fd(keymap, 0), -EINVAL);
+        assert_eq!(create_keymap_fd(keymap, keymap.len() as u64 + 1), -EINVAL);
+        let kfd = create_keymap_fd(keymap, keymap.len() as u64);
+        assert!(kfd >= 0, \"keymap fd: {kfd}\");
+        assert_ne!(unsafe { c_fcntl(kfd, 1) } & FD_CLOEXEC, 0);
+        assert_eq!(unsafe { c_fcntl(kfd, F_GET_SEALS) }, F_SEAL_ALL);
+        let mut kb = [0u8; 32];
+        // SAFETY: kb is live 32-byte storage and create_keymap_fd rewinds to 0.
+        let kn = unsafe { c_read(kfd, kb.as_mut_ptr().cast(), 32) };
+        assert_eq!(kn, keymap.len() as isize);
+        assert_eq!(&kb[..kn as usize], keymap);
+        assert_eq!(fd_close(kfd), 0);
+    }
+
+    #[test]
+    fn pixel_helpers_match_c_rules() {
+        let _test_guard = TEST_LOCK.lock().unwrap();
+        let mut bg = [0u8; 8];
+        fill_bg(&mut bg, 8, 0x11, 0x22, 0x33);
+        assert_eq!(&bg, &[0x11, 0x22, 0x33, 0xff, 0x11, 0x22, 0x33, 0xff]);
+        let mut too_small = [0u8; 3];
+        fill_bg(&mut too_small, 3, 1, 2, 3);
+        assert_eq!(&too_small, &[0, 0, 0]);
+        fill_bg(&mut bg, 9, 1, 2, 3);
+        assert_eq!(&bg, &[0x11, 0x22, 0x33, 0xff, 0x11, 0x22, 0x33, 0xff]);
+
+        let mut rect = [0u8; 16];
+        fill_rect_alpha(&mut rect, 16, 2, 2, 0, 0, 2, 2, 10, 20, 30, 255);
+        assert_eq!(&rect, &[10, 20, 30, 255, 10, 20, 30, 255, 10, 20, 30, 255, 10, 20, 30, 255]);
+        let mut blend = [0u8; 4];
+        fill_rect_alpha(&mut blend, 4, 1, 1, 0, 0, 1, 1, 100, 100, 100, 128);
+        assert_eq!(&blend, &[50, 50, 50, 255]);
+        let mut unchanged = [7u8; 4];
+        fill_rect_alpha(&mut unchanged, 4, 1, 1, 0, 0, 1, 1, 1, 2, 3, 0);
+        assert_eq!(&unchanged, &[7, 7, 7, 7]);
+
+        let src = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        let mut dst = [0u8; 8];
+        rgba_to_bgra_region(&mut dst, 8, 1, 2, &src, 8, 0, 0, 1, 2, 1);
+        assert_eq!(&dst, &[7, 6, 5, 255, 3, 2, 1, 255]);
+
+        let src_px = [10u8, 20, 30, 40];
+        let mut blit = [0u8; 8];
+        blit_surface(&mut blit, 8, 2, 1, &src_px, 4, 1, 1, 4, 0, 0, 0, 0, 0);
+        assert_eq!(&blit, &[10, 20, 30, 255, 0, 0, 0, 0]);
+        let mut blit_opaque = [100u8, 110, 120, 130, 0, 0, 0, 0];
+        blit_surface_alpha(&mut blit_opaque, 8, 2, 1, &[200, 150, 100, 0], 4, 1, 1, 4, 1, 0, 0, 0, 0, 128);
+        assert_eq!(&blit_opaque[0..4], &[150, 130, 109, 255]);
+        let mut scaled = [0u8; 16];
+        blit_surface_scaled(&mut scaled, 16, 2, 2, &[1, 2, 3, 4], 4, 1, 1, 4, 1, 0, 0, 2, 2, 0, 0, 1, 1, 255);
+        assert_eq!(scaled, [1, 2, 3, 255, 1, 2, 3, 255, 1, 2, 3, 255, 1, 2, 3, 255]);
+
+        let mut untouched = [9u8; 4];
+        fill_bg(&mut untouched, 5, 1, 1, 1);
+        assert_eq!(&untouched, &[9, 9, 9, 9]);
+        let mut untouched2 = [9u8; 4];
+        blit_surface(&mut untouched2, 4, 1, 1, &src_px, 5, 1, 1, 4, 0, 0, 0, 0, 0);
+        assert_eq!(&untouched2, &[9, 9, 9, 9]);
+    }
+}
+#[cfg(test)]
+mod pam_host_tests {
+    use super::*;
+    use std::ffi::CString;
+
+    #[test]
+    fn pam_async_state_and_validation() {
+        let _test_guard = TEST_LOCK.lock().unwrap();
+        assert_eq!(pam_async_in_flight(), 0);
+        let mut generation = [99u64; 1];
+        let mut ok = [-1i32; 1];
+        let mut err = [0u8; PAM_ERR_CAP];
+        assert_eq!(pam_async_poll(&mut generation, &mut ok, &mut err, PAM_ERR_CAP as u64), 0);
+        let empty = CString::new(\"\").unwrap();
+        let user = CString::new(\"u\").unwrap();
+        let password = CString::new(\"p\").unwrap();
+        assert_eq!(pam_async_submit(1, &empty, &user, &password), -EINVAL);
+        let slash = CString::new(\"a/b\").unwrap();
+        assert_eq!(pam_async_submit(1, &slash, &user, &password), -EINVAL);
+        let dotdot = CString::new(\"a..b\").unwrap();
+        assert_eq!(pam_async_submit(1, &dotdot, &user, &password), -EINVAL);
+        let login = CString::new(\"login\").unwrap();
+        let long_service = CString::new(\"a\".repeat(PAM_SERVICE_CAP)).unwrap();
+        assert_eq!(pam_async_submit(1, &long_service, &user, &password), -ENAMETOOLONG);
+        let long_user = CString::new(\"u\".repeat(PAM_USER_CAP)).unwrap();
+        assert_eq!(pam_async_submit(1, &login, &long_user, &password), -ENAMETOOLONG);
+        assert_eq!(pam_async_in_flight(), 0);
+    }
+
+    #[test]
+    fn pam_conversation_copies_password_for_prompts_only() {
+        let _test_guard = TEST_LOCK.lock().unwrap();
+        let password = b\"secret\\0\";
+        let msg_a = PamMessage { msg_style: PAM_PROMPT_ECHO_OFF, msg: std::ptr::null() };
+        let msg_b = PamMessage { msg_style: PAM_PROMPT_ECHO_ON, msg: std::ptr::null() };
+        let msg_c = PamMessage { msg_style: 3, msg: std::ptr::null() };
+        let msgs: [*const PamMessage; 3] = [&msg_a, &msg_b, &msg_c];
+        let mut resp: *mut PamResponse = std::ptr::null_mut();
+        // SAFETY: msgs is a live array, resp and password are live locals.
+        let rc = unsafe {
+            pam_conversation_fn(3, msgs.as_ptr(), &mut resp, password.as_ptr() as *mut c_void)
+        };
+        assert_eq!(rc, PAM_SUCCESS);
+        assert!(!resp.is_null());
+        // SAFETY: the callback allocated three answers.
+        let answers = unsafe { std::slice::from_raw_parts(resp, 3) };
+        for i in 0..2 {
+            assert!(!answers[i].resp.is_null());
+            // SAFETY: answers[i].resp is a NUL-terminated c_malloc string.
+            assert_eq!(unsafe { CStr::from_ptr(answers[i].resp) }.to_bytes(), b\"secret\");
+            assert_eq!(answers[i].resp_retcode, 0);
+        }
+        assert!(answers[2].resp.is_null());
+        // SAFETY: answers was allocated by the callback and is owned here now.
+        unsafe { free_pam_answers(resp, 3); }
+
+        let mut null_resp: *mut PamResponse = std::ptr::null_mut();
+        // SAFETY: null message array is rejected before any dereference.
+        let rc0 = unsafe {
+            pam_conversation_fn(0, std::ptr::null(), &mut null_resp, std::ptr::null_mut())
+        };
+        assert_eq!(rc0, PAM_CONV_ERR);
+        // SAFETY: a null message array is rejected before any dereference.
+        let rc1 = unsafe {
+            pam_conversation_fn(1, std::ptr::null(), &mut null_resp, std::ptr::null_mut())
+        };
+        assert_eq!(rc1, PAM_CONV_ERR);
+        let msg_one: [*const PamMessage; 1] = [&msg_a];
+        // SAFETY: messaging is valid but appdata (password) is null.
+        let rc2 = unsafe {
+            pam_conversation_fn(1, msg_one.as_ptr(), &mut null_resp, std::ptr::null_mut())
+        };
+        assert_eq!(rc2, PAM_CONV_ERR);
+        assert!(null_resp.is_null());
+    }
+}")?
 }

@@ -126,6 +126,81 @@ child environment (`WAYLAND_DISPLAY`, `ARTERY_SOCKET`, `VIEWPORT_SOCKET`,
 `VIEWPORT_LOG`) truncated to the C shim's buffer sizes; child processes receive these
 overrides without mutating the process environment.
 
+Vein event loop, Xwayland, Wayland descriptors, seat descriptors, compositor
+rendering and PAM:
+`vein_loop_epoll_create` calls `epoll_create1(EPOLL_CLOEXEC)` and registers the
+descriptor; `vein_loop_epoll_add` / `vein_loop_epoll_del` map Vein mask bits
+`1/2/4/8` to `EPOLLIN/OUT/ERR/HUP`, return `-EINVAL` for negative descriptors and
+`-errno` from `epoll_ctl`, and maintain the same `(epfd, fd) -> token` table (4096
+slots, `-ENOSPC` when full, rolling back the `add` on table exhaustion).
+`vein_loop_epoll_close` untracks every entry for the descriptor and releases it once;
+`vein_loop_close_fd` releases an owned descriptor. `vein_loop_timer_create` uses
+`timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC)` and
+`vein_loop_timer_set` splits nanoseconds into `tv_sec`/`tv_nsec` for interval and
+value. `vein_loop_signal_create` accepts only mask bits `1/2/4/8`
+(`SIGTERM/SIGINT/SIGCHLD/SIGUSR1`), blocks them with `pthread_sigmask`, creates a
+`signalfd(SFD_NONBLOCK | SFD_CLOEXEC)` and restores the previous mask if creation
+fails. `vein_loop_waker_create` uses
+`eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)`; `vein_loop_waker_drain` retries
+`EINTR` and returns the counter or `0`. All created descriptors join the owner map.
+
+`vein_xw_socketpair` creates `AF_UNIX` stream descriptors with `SOCK_CLOEXEC` (no
+non-blocking flag), writes both outputs and registers them. `vein_xw_pipe` uses
+`pipe2(O_CLOEXEC)`, makes only the read end non-blocking and returns `-1` on any
+failure (matching the C shim). `vein_xw_read_display_fd` mirrors the C poll/read loop:
+one deadline from `CLOCK_MONOTONIC`, `EINTR` retry, `POLLERR`/`POLLNVAL` failure,
+newline termination, `POLLHUP`/EOF handling, timeout returning `0` only when no bytes
+were read (otherwise `-1`), and trailing `\r`/`\n` removal. `vein_xw_waitpid`
+preserves `WNOHANG`, blocking `EINTR` retry, output status on error and the
+`pid`/`0`/`-errno` result. `vein_xw_kill` rejects non-positive pids and negative
+signals with `-EINVAL` and otherwise returns `0` or `-errno`. `vein_xw_sleep_ms`
+is a no-op for non-positive durations and `vein_xw_close_fd` releases an owned descriptor.
+
+`vein_wl_close_fd` releases an owned descriptor.
+`vein_wl_fd_is_unix_listening_socket` returns `1` only for an `AF_UNIX`
+`SOCK_STREAM` descriptor with `SO_ACCEPTCONN == 1`.
+`vein_wl_fd_is_watchable_close_fd` returns `1` for `S_IFIFO`, `S_IFSOCK` and
+anonymous-inode descriptors (using the glibc `struct stat` mode offsets for x86-64 and
+AArch64) and `0` otherwise. `vein_wl_create_memfd_with_bytes` mirrors the C
+`"vein-tbl"` memfd with `MFD_CLOEXEC | MFD_ALLOW_SEALING`, `/tmp/vein-tbl-XXXXXX`
+fallback, full write loop, sealing, rewind and registration, returning `-1` on failure.
+`vein_seat_socketpair_unix` adds `SOCK_NONBLOCK`; `vein_seat_fd_read`/`vein_seat_fd_write`
+use `recv`/`send` with `MSG_DONTWAIT` (`MSG_NOSIGNAL` on write), retry `EINTR`,
+map `EAGAIN` to `0`, map EOF read to `-EPIPE`, cap at `INT32_MAX`, and reject a
+capacity larger than the borrowed slice with `-EINVAL`. `vein_seat_fd_write_with_fd`
+sends one descriptor with `SCM_RIGHTS` via `sendmsg`, or falls back to the plain send
+path when `attach_fd < 0`; `vein_seat_fd_close` releases an owned descriptor.
+
+`artery_sys_current_user` uses `getpwuid_r(geteuid())` with
+`sysconf(_SC_GETPW_R_SIZE_MAX)` (clamped to the C shim's `16384` default and
+`65536` maximum), NUL-terminates the name and returns its length or `-rc`,
+`-ENOENT`, `-ENAMETOOLONG` or `-EINVAL`. `artery_sys_pam_service_exists` applies
+the C allowlist (`[A-Za-z0-9._-]+`, no `".."`, at most 244 bytes so
+`/etc/pam.d/<service>` fits the 256-byte C buffer) and tests `access(..., R_OK)`.
+`artery_sys_create_keymap_fd` creates the sealed `"artery-keymap"` memfd, writes the
+exact byte range, applies `F_SEAL_GROW|F_SEAL_SHRINK|F_SEAL_WRITE|F_SEAL_SEAL`,
+rewinds to zero and registers the descriptor.
+`artery_sys_fill_bg`, `artery_sys_fill_rect_alpha`,
+`artery_sys_rgba_to_bgra_region`, `artery_sys_blit_surface`,
+`artery_sys_blit_surface_alpha` and `artery_sys_blit_surface_scaled` are exact ports
+of the C pixel routines: identical rectangle/image clipping, format handling
+(`XRGB8888=1`, `ABGR8888=0x34324241`, `XBGR8888=0x34324258`), 16.16 scaling steps,
+integer alpha arithmetic and early returns. Lengths larger than the borrowed destination
+or source slice are rejected as no-ops rather than reading or writing out of bounds.
+`artery_pam_async_submit`, `artery_pam_async_poll` and `artery_pam_async_in_flight`
+port the C PAM worker: `dlopen("libpam.so.0")` with `pam_start`,
+`pam_authenticate`, `pam_acct_mgmt`, `pam_end` and `pam_strerror` resolved lazily, a
+single detached `blood-pam` worker, the same service allowlist and 64/256-byte job
+limits, one queued job, result polling that clears the slot, and an `in_flight` report
+of `busy || has_job || has_result`. The PAM conversation callback copies the password
+only for `PAM_PROMPT_ECHO_OFF`/`PAM_PROMPT_ECHO_ON` and returns
+`PAM_CONV_ERR` on null arguments or allocation failure.
+
+A `std.ffi.CSize`-style target integer crosses only as a single 64-bit word: the
+emitter now represents its one-field `@repr(transparent)`/`TargetInt` nominal as a
+Rust value type and reads its word as a scalar argument. No Rust struct crosses a
+native ABI.
+
 The Linux stdio path has dedicated bindings for write, pthread_sigmask,
 sigpending and a zero-timeout SIGPIPE wait. Only the matching standard-library
 call sites can use those bindings. The host borrows exactly the slice extent,
@@ -133,9 +208,37 @@ marshals fixed-size signal sets, and returns errno separately when requested.
 The Blood code still decides when to retry a write, drain a signal and unmask.
 These primitives alone do not provide general Stdio or scheduler support.
 
-Not covered by this boundary: process spawn (`artery_sys_spawn_sh`,
-`artery_sys_spawn_shell`), desktop-app launch/scan, PAM, D-Bus, keymap memfd and
-surface-blitting/rendering calls remain explicit unsupported-CCall refusals.
+Not covered by this boundary, and still explicit unsupported-CCall refusals:
+- **Vein Wayland server and nested clients:** `vein_wl_display_create/destroy/get_fd`,
+  `vein_wl_display_add_socket_auto`, `vein_wl_client_create_fd/get_creds/destroy`,
+  `vein_wl_global_create/destroy`, `vein_wl_resource_create_server/destroy`,
+  `vein_wl_obj_*`, `vein_wl_post_event/error/no_memory`,
+  `vein_wl_set_default_output`, `vein_wl_set_dmabuf_feedback`,
+  `vein_wl_set_output_hdr/scale`, `vein_wl_set_surface_output`,
+  `vein_wl_add_output_global`, `vein_wl_upsert_toplevel_snap`,
+  `vein_wl_remove_toplevel_snap`, `vein_wl_shm_*`, `vein_wl_dispatch_once`,
+  `vein_wl_event_count`, `vein_wl_pop_event`, `vein_wl_flush_clients`, and
+  `vein_nested_create/destroy/get_fd/dispatch/pop_event/present_shm`. These functions
+  own `libwayland-server`/`libwayland-client` objects and protocol state from
+  Vein's C shim; a safe host wrapper would have to link and re-implement the Wayland
+  server and nested-client state machine, which is an app-source/architecture change.
+  `vein_loop_poll` is refused as well because its multi-word `RawLoopEvent` C record is
+  not a scalar crossing.
+- **Xwayland WM and launchers:** `vein_xw_wm_*` (all functions, including
+  `vein_xw_wm_ungrab_keyboard`) depend on an `xcb_connection_t` and EWMH/ICCCM state
+  created by `vein_xw_wm_connect`; `vein_xw_probe_ei_portal` and `vein_xw_spawn`
+  fork/exec Xwayland. These need `libxcb` linkage/state or process launch.
+- **DRM/GBM, GLES, Vulkan, input, xkb, udev and seat:** `vein_drm_*`,
+  `vein_gles_*`, `vein_vk_*`, `vein_input_*`, `vein_xkb_*`, `vein_udev_*` and the
+  stateful `vein_seat_open/close/get_fd/dispatch/switch_session/open_device/close_device/pop_event/name/is_active`
+  functions are thin Blood bindings over libdrm/gbm, EGL/GLESv2, Vulkan, libinput/
+  libxkbcommon, libudev and libseat objects.
+- **D-Bus, PipeWire, desktop launch/scan and shell spawn:** `artery_dbus_*`
+  (libdbus-1 via `dlopen`), `artery_pw_video_*` (PipeWire), and
+  `artery_sys_scan_desktop_apps`, `artery_sys_launch_desktop_app_env`,
+  `artery_sys_spawn_sh`, `artery_sys_spawn_shell` remain refused. Launch and process
+  spawning stay outside the host boundary. `artery_sys_setenv` is intentionally not
+  attempted (separate policy card).
 
 For programs using these bindings, generate the trusted crate from the checkout
 (never from application input), review it, then link it separately:
@@ -155,10 +258,15 @@ status argument. The application cannot pass a pointer or choose a C symbol.
 
 The host crate's own test suite (compiled with `rustc --test`) exercises every wrapper
 against the kernel: flags, errno mapping, descriptor ownership, inotify events,
-listen/accept/peercred, file modes and atomic writes, process wait/kill and the async
-status worker. `bash tests/rust-backend/host/run.sh BLOOD_BIN` generates the crate, runs
-that suite, builds the rlib, and compiles/runs the focused fixtures in
-`tests/rust-backend/host/fixtures/` with `-F unsafe-code`, including a refusal case.
+listen/accept/peercred, file modes and atomic writes, process wait/kill, the async
+status worker, Vein epoll/timer/signalfd/eventfd, Xwayland socketpair/pipe/display-fd/waitpid/kill,
+Wayland descriptor classification and sealed memfds, seat SCM_RIGHTS transfer, current-user
+lookup, PAM service validation and conversion, compositor pixel math, and PAM async state.
+`bash tests/rust-backend/host/run.sh BLOOD_BIN` generates the crate, runs that suite, builds
+the rlib, and compiles/runs the focused fixtures in `tests/rust-backend/host/fixtures/` with
+`-F unsafe-code`, including `host_vein.blood` (all new syscall wrappers),
+`host_vein_refusal.blood` (library-backed Vein refusal with no output) and the
+signature-mismatch refusal.
 
 ## Supported subset
 

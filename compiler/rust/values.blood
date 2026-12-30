@@ -764,7 +764,7 @@ priv fn emit_nominals(m: compiler.BirModule, mut types: Vec<u32>, mut out: str) 
                 // No Rust struct crosses a native ABI. A scoped address of an
                 // all-word C record exposes an independent atomic word region.
                 let word_value = word_record(m, s)
-                if (!(s.repr is .Default) && !signal_set_shape(m, s) && !timespec_shape(m, s) && !word_value)
+                if (!(s.repr is .Default) && !signal_set_shape(m, s) && !timespec_shape(m, s) && !word_value && !target_int_shape(m, s))
                     || s.linear || (s.interior_mut && !word_value) {
                     fail RustEmitError.Unsupported { item: item.clone(), message: "non-value struct" }
                 }
