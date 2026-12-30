@@ -1,0 +1,15 @@
+namespace smoke_argv;
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let .Some(good) = std.sys.Env.arg(0u64) else { return 1u8 }
+        let .Some(lossy) = std.sys.Env.arg(1u64) else { return 2u8 }
+        let .Some(raw) = std.sys.Env.arg_bytes(1u64) else { return 3u8 }
+        let .Some(empty) = std.sys.Env.arg(2u64) else { return 4u8 }
+        if good != "0123456789-abcdefghijk-é" { return 5u8 }
+        if lossy != "abcdefghijkl�z" { return 6u8 }
+        if raw.len() != 15u64 || raw.byte(12u64) != 0xe2u8 || raw.byte(13u64) != 0x82u8 { return 7u8 }
+        if empty.len() != 0u64 || std.sys.Env.arg(3u64) is .Some { return 8u8 }
+        79u8
+    }
+}

@@ -20,6 +20,22 @@ priv fn host_call(m: compiler.BirModule, f: compiler.BirFunction, sig: compiler.
     if !(sig.kind is .Plain) || sig.variadic_from is .Some || sig.callbacks.len() != 0
         || sig.ctx_params.len() != 0 || args.len() != sig.params.len() { return .None }
     if sig.errno || sig.target_mask != 255 { return stdio_call(m, f, sig, args, item)? }
+    if (item == "std.rt.rt_arg_span" || item == "std.rt.arg0_bytes") && sig.symbol == "strlen"
+        && sig.ret is .Int { scalar: .U64 } && args.len() == 1 && sig.params[0] is .Handle { nullable: false } {
+        let ty = call_arg_ty(m, f, args[0])
+        let .Enum { def } = m.types[ty.to_u64()] else { return .None }
+        let row = compiler.enum_at(m, def) ?? return .None
+        let e = m.enums[row.to_u64()]
+        if e.variants.len() != 1 || e.variants[0].name != "Raw" || e.variants[0].fields.len() != 1
+            || e.variants[0].fields[0].name != "addr" || !e.copy
+            || !(m.types[e.variants[0].fields[0].ty.to_u64()] is .Scalar { scalar: .U64 }) { return .None }
+        let raw = match args[0] {
+            .ByPlace { place, convention: .Read } => place_read_ref(m, f, place, item)?,
+            .ByValue { reg, convention: .Read } => ref_from_reg_for_param(m, f, reg, ty, item)?,
+            _ => return .None,
+        }
+        return .Some("{ let E${def}::V0 { f0: key } = $raw; blood_rust_runtime::arg_strlen(*key) }")
+    }
     if sig.ret is .Void && sig.symbol == "artery_sys_flush_stdio" && args.len() == 0 {
         return .Some("blood_rust_host::flush_stdio()")
     }

@@ -74,6 +74,17 @@ status argument. The application cannot pass a pointer or choose a C symbol.
   strings. Copyable handles are unique keys, never addresses. A scoped borrow
   cannot outlive its frame. Restoring a mark or unwinding drops the allocations.
   This does not support arbitrary arena pointers or pointer arithmetic.
+- **Runtime words and argument text:** program arguments use a scoped table of raw
+  OS bytes, excluding the executable name from ordinary argument indexing. The
+  existing Blood UTF-8 validation and lossy decode still decide how text is read;
+  raw-byte reads preserve invalid sequences. Rust materializes inline and borrowed
+  string parts as owned UTF-8 `String` values, so they cannot outlive their backing
+  storage accidentally. The emitter does not adopt arbitrary heap owners or pointers.
+  The runtime root is shared, TLS is thread-local, and eligible stack word slots
+  have scoped storage that is dropped on return or unwind. These use checked
+  integer keys and byte offsets, with acquire loads and release stores on real
+  atomic words. Native pointer operations, arbitrary runtime state slots, native
+  scheduler hooks, and heap/copy performance counter accounting are not supported.
 - **Scalars:** `u8`, `u16`, `u32`, `u64`, `i8`, `i16`, `i32`, `i64`, `bool`, `f32`, `f64`;
   checked and wrapping integer arithmetic, bitwise operators, checked/wrapping shifts,
   rotations, high-width multiply, count/zero/swap-byte integer intrinsics,
@@ -141,8 +152,8 @@ status argument. The application cannot pass a pointer or choose a C symbol.
 ## Limitations
 
 - **No `f16`:** `f16` types, literals, casts and SIMD lanes are refused; use `f32`/`f64`.
-- **Unsupported language features:** general arena allocation, runtime cells, threads/tasks,
-  general FFI, `@budget`/contracts, and host I/O or `std.sys` services (including `Stdio`)
+- **Unsupported language features:** general arena allocation, arbitrary raw memory, threads/tasks,
+  general FFI, x60@budgetx60/contracts, and general host I/O or x60std.sysx60 services (including x60Stdiox60)
   are outside the MVP. A rejected foreign call (`CCall`) reports the C symbol and the calling
   Blood item. The `unsupported` fixture group keeps required rejections for fallible
   Stdio-dependent programs (an `f64` program, `Map` lookups and a tuple program); any BIR

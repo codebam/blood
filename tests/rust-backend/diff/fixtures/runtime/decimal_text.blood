@@ -1,0 +1,10 @@
+// diff: expect-exit 73
+pub fn main() -> u8 {
+    let text: str = "value="
+    text.push_i64(std.i64.MIN)
+    text.push("/")
+    text.push_i64(-12345i64)
+    text.push("/")
+    text.push_i64(42i64)
+    if text == "value=-9223372036854775808/-12345/42" { 73u8 } else { 1u8 }
+}

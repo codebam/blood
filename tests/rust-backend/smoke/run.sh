@@ -78,6 +78,7 @@ build_native() {
 run_case() {
   local fixture="$1"
   local ns="$2"
+  shift 2
   local dir="$work/$fixture"
   stage_pkg "$fixture" "$ns" "$dir"
   echo "== $fixture ($ns.main)"
@@ -109,12 +110,16 @@ run_case() {
   fi
 
   set +e
-  "$dir/native" >"$dir/native.stdout" 2>"$dir/native.stderr"
+  "$dir/native" "$@" >"$dir/native.stdout" 2>"$dir/native.stderr"
   local native_rc=$?
-  "$dir/rust-bin" >"$dir/rust.stdout" 2>"$dir/rust.stderr"
+  "$dir/rust-bin" "$@" >"$dir/rust.stdout" 2>"$dir/rust.stderr"
   local rust_rc=$?
   set -e
 
+  if [ "$fixture" = argv_text ] && [ "$native_rc" -ne 79 ]; then
+    echo "FAIL: argv fixture did not pass its assertions: exit=$native_rc"
+    exit 1
+  fi
   if [ "$native_rc" -ne "$rust_rc" ]; then
     echo "FAIL: exit status mismatch for $fixture: native=$native_rc rust=$rust_rc"
     exit 1
@@ -139,6 +144,7 @@ run_case scalar_arith smoke_arith
 run_case scalar_bits smoke_bits
 run_case scalar_float smoke_float
 run_case scalar_closure smoke_closure
+run_case argv_text smoke_argv '0123456789-abcdefghijk-é' $'abcdefghijkl\xe2\x82z' ''
 
 if cmp -s "$work/scalar_arith/out.rs" "$work/scalar_bits/out.rs"; then
   echo "FAIL: the two emitted Rust fixtures are identical"
@@ -170,4 +176,4 @@ fi
 echo "PASS unsupported_float: rc=$u_rc, no output written"
 sed 's/^/  /' "$udir/unsupported.log"
 
-echo "ok: rust backend smoke (4 fixtures + 1 refusal)"
+echo "ok: rust backend smoke (5 fixtures + 1 refusal)"

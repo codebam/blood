@@ -467,17 +467,18 @@ pub fn emit_rust_source(prog: blood.query.ClosedBundle) -> str fails { RustEmitE
         fail RustEmitError.Unsupported { item: item.clone(), message: "entry parameters" }
     }
     out.push(runtime_prelude())
-    emit_functions(m, linked.wire.target, mut out)?
+    let args = emit_functions(m, linked.wire.target, mut out)?
     out.push("
 fn main() {
 ")
+    if args { out.push("    let args = blood_rust_runtime::ArgScope::new();\n") }
     if ret_ty == "()" {
         out.push("    __blood_entry();
 ")
     } else {
-        out.push("    let code: u8 = __blood_entry();
-    std::process::exit(i32::from(code));
-")
+        out.push("    let code: u8 = __blood_entry();\n")
+        if args { out.push("    drop(args);\n") }
+        out.push("    std::process::exit(i32::from(code));\n")
     }
     out.push("}
 ")

@@ -192,12 +192,12 @@ test "rust emit: target folding eliminates unreachable operations before emissio
     }
     m.functions = [compiler.BirFunctionEntry { def: 0, function: f }]
     let out = ""
-    emit_functions(m, "x86_64-unknown-linux-gnu", mut out)?
+    let _ = emit_functions(m, "x86_64-unknown-linux-gnu", mut out)?
     assert out.contains("r0 = true;")
     assert out.contains("r1 = 0u8;")
     assert !out.contains("pc = if")
     let refused = try {
-        emit_functions(m, "aarch64-apple-darwin", mut out)?
+        let _ = emit_functions(m, "aarch64-apple-darwin", mut out)?
         false
     } catch {
         RustEmitError.Unsupported { message, .. } => message.contains("const definition")
@@ -745,6 +745,56 @@ test "rust emit: moving out of an indexed owned element is refused" {
         _ => ?
     }
     assert rejected
+}
+
+test "rust emit: runtime word loads retain acquire order and scoped addresses" {
+    let m = compiler.empty_module()
+    m.types = [.Scalar { scalar: .U64 }]
+    let place = compiler.BirPlace { root: 0, projections: [] }
+    let slot = compiler.BirSlot { id: 0, name: "word", ty: 0, kind: .Local }
+    let ops: Vec<compiler.BirOp> = [
+        .AtomicAddr { dst: 0, place: place.clone() },
+        .PerfCounter { dst: 1, counter: .Steps },
+        .RtAtomicLoadU64 { dst: 2, base: 0, off: 1 },
+    ]
+    let insts = [compiler.BirInst { origin: .None, ownership: .None, op: op.clone(), body_start: 0, body_len: 0 } for op in ops]
+    let f = compiler.BirFunction {
+        def: 0, always_inline: false, budget: .None, overflow: .None,
+        params: [], return_type: 0, slots: [slot], reg_types: [0, 0, 0], uses_arena: false,
+        fails: .None, wired: [], needs: [], call_caps: [],
+        blocks: [compiler.BirBlock { id: 0, label: "runtime", insts, term: .Return { value: 2, origin: .None }, loop_origin: .None }],
+    }
+    let out = ""
+    let pending: Vec<u32> = []
+    let types: Vec<u32> = []
+    emit_function(m, f, mut types, mut pending, mut out)?
+    assert out.contains("LocalWords::new([slot0])")
+    assert out.contains("atomic_load(r0, r1, std::sync::atomic::Ordering::Acquire)")
+    assert out.contains("r1 = 0u64;")
+
+    f.blocks[0].insts[1].op = .AtomicAddr { dst: 1, place }
+    let alias = try {
+        let bad = ""
+        emit_function(m, f, mut types, mut pending, mut bad)?
+        false
+    } catch { RustEmitError.Unsupported { message, .. } => message.contains("aliased or non-word local"), _ => ? }
+    assert alias
+}
+
+test "rust emit: runtime cell addresses require the verified root or TLS word layout" {
+    let m = compiler.empty_module()
+    m.types = [.Scalar { scalar: .U64 }, .Array { elem: 0, len: 128 }, .Array { elem: 0, len: 64 }, .Struct { def: 10 }, .Struct { def: 11 }]
+    m.structs = [
+        compiler.BirStructDef { def: 10, fields: [compiler.BirField { name: "words", ty: 1 }], field_ranges: [], repr: .C { nopad: false } },
+        compiler.BirStructDef { def: 11, fields: [compiler.BirField { name: "words", ty: 2 }], field_ranges: [], repr: .C { nopad: false } },
+    ]
+    assert runtime_cell_words(m, 3, .Root, "root")? == 128u64
+    assert runtime_cell_words(m, 4, .Tls, "tls")? == 64u64
+    let wrong = try {
+        let _ = runtime_cell_words(m, 4, .Root, "root")?
+        false
+    } catch { RustEmitError.Unsupported { message, .. } => message == "runtime cell layout", _ => ? }
+    assert wrong
 }
 
 test "rust emit: byte loads use checked little-endian helpers" {

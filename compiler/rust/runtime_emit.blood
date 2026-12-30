@@ -1,17 +1,299 @@
 namespace blood.rust;
 
+priv fn uses_arg_state(f: compiler.BirFunction) -> bool {
+    for block in f.blocks {
+        for inst in block.insts { if inst.op is .RtStateGet { return true } }
+    }
+    false
+}
+
+/// The last definition in a checked block, not a guess across a join.
+priv fn preceding_reg_def(f: compiler.BirFunction, bi: u64, ii: u64, reg: u32) -> Option<compiler.BirOp> {
+    let i = ii
+    while i != 0u64 {
+        i -= 1u64
+        let op = f.blocks[bi].insts[i].op
+        if op_writes_reg(f, op, reg) { return .Some(op.clone()) }
+    }
+    .None
+}
+
+priv fn runtime_scalar_const(m: compiler.BirModule, f: compiler.BirFunction, bi: u64, ii: u64, reg: u32) -> Option<u64> {
+    match preceding_reg_def(f, bi, ii, reg) {
+        .Some(.Const { value: .Scalar { bits, .. }, .. }) => .Some(bits),
+        .Some(.LoadConstDef { def_hash, .. }) => {
+            let ty = f.reg_types[reg.to_u64()]
+            if compiler.baked_const_literal(m, def_hash, ty) is .Some(.Scalar { bits, .. }) { .Some(bits) } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+priv fn word_record(m: compiler.BirModule, layout: compiler.BirStructDef) -> bool {
+    (layout.repr is .C) && !layout.linear && layout.align <= 8u32 && layout.fields.len() != 0u64
+        && layout.fields.all({ f => m.types[f.ty.to_u64()] is .Scalar { scalar: .U64 } })
+}
+
+/// Transfer a plain word slot to addressable storage. The original slot cannot
+/// be borrowed, read or updated separately; only a whole initializer may reach it.
+priv fn local_word_values(m: compiler.BirModule, f: compiler.BirFunction, dst: u32, place: compiler.BirPlace, bi: u64, ii: u64, item: str) -> str fails { RustEmitError } {
+    let gap = RustEmitError.Unsupported { item: item.clone(), message: "AtomicAddr of an aliased or non-word local" }
+    let root = place.root
+    let slot = f.slots[root.to_u64()]
+    if !(slot.kind is .Local || slot.kind is .Temp) || place.projections.len() != 0u64 { fail gap }
+    // Re-entering the address site could overwrite storage still named by an
+    // earlier key. Until the backend tracks loop-carried raw loans, refuse it.
+    let pending = term_succs(f, f.blocks[bi].term)
+    let next = 0u64
+    while next < pending.len() {
+        let b = pending[next].to_u64()
+        if b == bi { fail gap }
+        next += 1u64
+        for s in term_succs(f, f.blocks[b].term) { set_add(mut pending, s) }
+    }
+    for b in 0..f.blocks.len() {
+        for i in 0..f.blocks[b].insts.len() {
+            if b == bi && i == ii { continue }
+            let op = f.blocks[b].insts[i].op
+            if op_writes_reg(f, op, dst) { fail gap }
+            let operands = compiler.local_operands(op)
+            if !(operands.slots.contains(root) || operands.places.any({ p => p.root == root })) { continue }
+            if b == bi && i < ii && op is .StorePlace { place: init, .. }
+                && init.root == root && init.projections.len() == 0u64 { continue }
+            fail gap
+        }
+    }
+    let acc = place_access(m, f, place, false, item)?
+    if m.types[slot.ty.to_u64()] is .Scalar { scalar: .U64 } { return "[${acc.raw}]" }
+    let .Struct { def } = m.types[slot.ty.to_u64()] else { fail gap }
+    let row = compiler.struct_at(m, def) ?? fail gap
+    let layout = m.structs[row.to_u64()]
+    if !word_record(m, layout) { fail gap }
+    let words = "["
+    for i in 0..layout.fields.len() {
+        words.push("(${acc.ro}).f$i, ")
+    }
+    words.push("]")
+    words
+}
+
+priv fn is_u64_register(m: compiler.BirModule, f: compiler.BirFunction, reg: u32) -> bool {
+    m.types[f.reg_types[reg.to_u64()].to_u64()] is .Scalar { scalar: .U64 }
+}
+
+priv fn address_load_order(f: compiler.BirFunction, bi: u64, ii: u64, reg: u32) -> str {
+    // As in the native emitter, a dynamic ordering uses SeqCst. A local
+    // definition lets us use the requested load order without weakening it.
+    let tag = match preceding_reg_def(f, bi, ii, reg) {
+        .Some(.Const { value: .Scalar { bits, .. }, .. }) => bits,
+        .Some(.MakeEnum { variant_idx, fields, .. }) if fields.len() == 0u64 => variant_idx.to_u64(),
+        _ => 4u64,
+    }
+    match tag { 0u64 => "Relaxed", 1u64 => "Acquire", _ => "SeqCst" }
+}
+
+priv fn runtime_cell_words(m: compiler.BirModule, ty: u32, cell: compiler.RtCell, item: str) -> u64 fails { RustEmitError } {
+    let gap = RustEmitError.Unsupported { item: item.clone(), message: "runtime cell layout" }
+    let .Struct { def } = m.types[ty.to_u64()] else { fail gap }
+    let row = compiler.struct_at(m, def) ?? fail gap
+    let s = m.structs[row.to_u64()]
+    if !(s.repr is .C) || s.fields.len() != 1 { fail gap }
+    let .Array { elem, len } = m.types[s.fields[0].ty.to_u64()] else { fail gap }
+    if !(m.types[elem.to_u64()] is .Scalar { scalar: .U64 }) { fail gap }
+    let words = len.to_u64()
+    if words != (if cell is .Root { 128u64 } else { std.rt.TLS_BYTES / 8u64 }) { fail gap }
+    words
+}
+
 priv fn runtime_prelude() -> str {
     "mod blood_rust_runtime {
     use std::ops::Range;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     pub type Text = String;
     pub type Bytes = Vec<u8>;
 
-    // Only the low 32 bits are nesting depth. Pending and shield bits may
-    // change during cleanup, so unwind_end must read the current word.
-    std::thread_local! {
-        static MASK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    // Addresses in this module are checked region keys plus byte offsets, never host pointers.
+    // A region key is never recycled, even when its thread or owning scope exits.
+    const REGION: u64 = 1 << 32;
+    const ROOT: u64 = REGION;
+    const ARGV: u64 = 2 * REGION;
+    fn region_key(count: u64) -> u64 {
+        static NEXT: AtomicU64 = AtomicU64::new(3);
+        NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
+            |id| id.checked_add(count).filter(|&end| end <= REGION))
+            .expect(\"runtime_address_space\") * REGION
     }
+
+    static ROOT_WORDS: [AtomicU64; 128] = [const { AtomicU64::new(0) }; 128];
+    std::thread_local! {
+        static TLS: (u64, [AtomicU64; 64]) = (region_key(1), [const { AtomicU64::new(0) }; 64]);
+    }
+    pub fn cell_addr(root: bool, words: usize) -> u64 {
+        if root {
+            assert_eq!(words, ROOT_WORDS.len());
+            ROOT
+        } else {
+            TLS.with(|(key, cells)| { assert_eq!(words, cells.len()); *key })
+        }
+    }
+
+    // Stack addresses point into this thread's arena of exposed word slots.
+    // The guard owns its entry, including on unwind; integer tokens do not.
+    std::thread_local! {
+        static LOCALS: std::cell::RefCell<std::collections::BTreeMap<u64, Vec<AtomicU64>>> =
+            const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+    }
+    pub struct LocalWords(u64, std::marker::PhantomData<std::rc::Rc<()>>);
+    impl LocalWords {
+        pub fn new<const N: usize>(words: [u64; N]) -> Self {
+            let key = region_key(1);
+            let values = words.into_iter().map(AtomicU64::new).collect();
+            LOCALS.with_borrow_mut(|locals| locals.insert(key, values));
+            Self(key, std::marker::PhantomData)
+        }
+        pub fn addr(&self) -> u64 { self.0 }
+    }
+    impl Drop for LocalWords {
+        fn drop(&mut self) { LOCALS.with_borrow_mut(|locals| locals.remove(&self.0)); }
+    }
+
+    fn with_cells<T>(addr: u64, f: impl FnOnce(&[AtomicU64], usize) -> T) -> T {
+        let key = addr & !(REGION - 1);
+        let off = (addr % REGION) as usize;
+        if key == ROOT { return f(&ROOT_WORDS, off); }
+        let tls = TLS.with(|(tls_key, _)| *tls_key == key);
+        if tls { return TLS.with(|(_, words)| f(words, off)); }
+        LOCALS.with_borrow(|locals| f(locals.get(&key).expect(\"invalid_runtime_address\"), off))
+    }
+    fn cell_offset(base: u64, off: u64) -> u64 {
+        let within = (base % REGION).checked_add(off).filter(|&n| n < REGION).expect(\"bounds_check\");
+        (base & !(REGION - 1)) + within
+    }
+    pub fn atomic_load(base: u64, off: u64, order: Ordering) -> u64 {
+        with_cells(cell_offset(base, off), |cells, off| {
+            assert_eq!(off % 8, 0, \"unaligned_atomic\");
+            cells[off / 8].load(order)
+        })
+    }
+    pub fn atomic_store(base: u64, off: u64, val: u64, order: Ordering) {
+        with_cells(cell_offset(base, off), |cells, off| {
+            assert_eq!(off % 8, 0, \"unaligned_atomic\");
+            cells[off / 8].store(val, order);
+        })
+    }
+
+    struct Args { first: u64, entries: Vec<Vec<u8>> }
+    static ARGS: std::sync::RwLock<Option<Args>> = std::sync::RwLock::new(None);
+    pub struct ArgScope;
+    impl ArgScope {
+        pub fn new() -> Self {
+            let entries: Vec<_> = std::env::args_os().map(|arg| {
+                let mut bytes = arg.into_encoded_bytes();
+                assert!(bytes.len() < (REGION - 1) as usize);
+                bytes.push(0);
+                bytes
+            }).collect();
+            let first = region_key(entries.len() as u64);
+            *ARGS.write().unwrap() = Some(Args { first, entries });
+            Self
+        }
+    }
+    impl Drop for ArgScope {
+        fn drop(&mut self) { *ARGS.write().unwrap() = None; }
+    }
+    pub fn state_get(slot: u8) -> u64 {
+        let guard = ARGS.read().unwrap();
+        match slot {
+            ${std.rt.STATE_ARGC} => guard.as_ref().map_or(0, |args| args.entries.len() as u64),
+            ${std.rt.STATE_ARGV} => if guard.is_some() { ARGV } else { 0 },
+            _ => panic!(\"unsupported_runtime_state\"),
+        }
+    }
+    fn arg_bytes<T>(args: &Args, addr: u64, f: impl FnOnce(&[u8]) -> T) -> Option<T> {
+        let index = usize::try_from((addr & !(REGION - 1)).checked_sub(args.first)? / REGION).ok()?;
+        let bytes = args.entries.get(index)?.get((addr % REGION) as usize..)?;
+        Some(f(bytes))
+    }
+    pub fn arg_strlen(addr: u64) -> u64 {
+        let guard = ARGS.read().unwrap();
+        guard.as_ref().and_then(|args| arg_bytes(args, addr, |bytes| {
+            bytes.iter().position(|&b| b == 0).expect(\"unterminated_argument\") as u64
+        })).expect(\"invalid_argument_address\")
+    }
+    pub fn load_word(base: u64, off: u64) -> u64 {
+        let addr = cell_offset(base, off);
+        if let Some(args) = ARGS.read().unwrap().as_ref() {
+            if let Some(pos) = addr.checked_sub(ARGV).filter(|&n| n < REGION) {
+                assert_eq!(pos % 8, 0, \"unaligned_argv\");
+                let index = pos / 8;
+                assert!(index <= args.entries.len() as u64, \"bounds_check\");
+                return if index == args.entries.len() as u64 { 0 } else { args.first + index * REGION };
+            }
+            if let Some(word) = arg_bytes(args, addr, |bytes| {
+                u64::from_ne_bytes(bytes.get(..8).expect(\"bounds_check\").try_into().unwrap())
+            }) { return word; }
+        }
+        with_cells(addr, |cells, off| {
+            let first = cells[off / 8].load(Ordering::Relaxed).to_ne_bytes();
+            let start = off % 8;
+            if start == 0 { return u64::from_ne_bytes(first); }
+            let second = cells[off / 8 + 1].load(Ordering::Relaxed).to_ne_bytes();
+            let mut word = [0; 8];
+            word[..8 - start].copy_from_slice(&first[start..]);
+            word[8 - start..].copy_from_slice(&second[..start]);
+            u64::from_ne_bytes(word)
+        })
+    }
+    pub fn store_word(base: u64, off: u64, value: u64) {
+        with_cells(cell_offset(base, off), |cells, off| {
+            let start = off % 8;
+            if start == 0 { cells[off / 8].store(value, Ordering::Relaxed); return; }
+            // Sanity-check the full span before touching either word.
+            let tail = &cells[off / 8 + 1];
+            let bytes = value.to_ne_bytes();
+            let keep = |word: &AtomicU64, start, src: &[u8]| {
+                word.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+                    let mut next = old.to_ne_bytes();
+                    next[start..start + src.len()].copy_from_slice(src);
+                    Some(u64::from_ne_bytes(next))
+                }).unwrap();
+            };
+            keep(&cells[off / 8], start, &bytes[..8 - start]);
+            keep(tail, 0, &bytes[8 - start..]);
+        })
+    }
+    pub fn load_byte(base: u64, off: u64) -> u8 {
+        let addr = cell_offset(base, off);
+        if let Some(args) = ARGS.read().unwrap().as_ref() {
+            if let Some(byte) = arg_bytes(args, addr, |bytes| bytes[0]) { return byte; }
+        }
+        with_cells(addr, |cells, off| cells[off / 8].load(Ordering::Relaxed).to_ne_bytes()[off % 8])
+    }
+    pub fn text_from_bytes(bytes: &[u8]) -> Text {
+        std::str::from_utf8(bytes).expect(\"utf8_boundary\").to_owned()
+    }
+    pub fn text_from_parts(data: u64, len: u64, owner: u64) -> Text {
+        if (owner as i64) < (${std.rt.SSO_CEIL}u64 as i64) {
+            let count = ((owner >> 56) & 31) as usize;
+            assert!(count <= 23, \"invalid_string_parts\");
+            let mut inline = [0u8; 24];
+            inline[..8].copy_from_slice(&data.to_ne_bytes());
+            inline[8..16].copy_from_slice(&len.to_ne_bytes());
+            inline[16..].copy_from_slice(&owner.to_ne_bytes());
+            return text_from_bytes(&inline[..count]);
+        }
+        if data == 0 { return Text::new(); }
+        assert!(owner == 0 || owner == ${std.rt.STR_CAP_BORROWED}u64, \"unsupported_string_owner\");
+        let len = usize::try_from(len).expect(\"bounds_check\");
+        let guard = ARGS.read().unwrap();
+        guard.as_ref().and_then(|args| arg_bytes(args, data, |bytes| {
+            text_from_bytes(bytes.get(..len).expect(\"bounds_check\"))
+        })).expect(\"invalid_argument_address\")
+    }
+
+    // Unwind operations and raw TLS reads share the same mask word.
+    const MASK_WORD: usize = ${std.rt.TLS_MASK_DEPTH / 8u64};
 
     // A Blood CStr is Copy. Give it a non-reusable key, never a pointer or a
     // reusable vector index. Only a scoped callback can borrow the allocation.
@@ -73,16 +355,21 @@ priv fn runtime_prelude() -> str {
     }
 
     pub fn unwind_begin() -> i32 {
-        MASK.with(|mask| {
-            let word = mask.get();
+        TLS.with(|(_, words)| {
+            let mask = &words[MASK_WORD];
+            let word = mask.load(Ordering::Relaxed);
             let depth = word as u32;
-            mask.set(set_depth(word, depth.saturating_add(1)));
+            mask.store(set_depth(word, depth.saturating_add(1)), Ordering::Relaxed);
             depth as i32
         })
     }
 
     pub fn unwind_end(prev: i32) {
-        MASK.with(|mask| mask.set(set_depth(mask.get(), prev as u32)));
+        TLS.with(|(_, words)| {
+            let mask = &words[MASK_WORD];
+            // Cleanup may have changed pending and shield bits.
+            mask.store(set_depth(mask.load(Ordering::Relaxed), prev as u32), Ordering::Relaxed);
+        });
     }
 
     fn offsets(from: u64, to: u64) -> Option<Range<usize>> {

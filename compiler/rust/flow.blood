@@ -155,6 +155,17 @@ priv fn direct_call(m: compiler.BirModule, f: compiler.BirFunction, callee: u32,
         fail RustEmitError.Malformed { item: item.clone(), at: 0u64 }
     }
     if args.len() == 1 && stdio_blocking(m, f, cf, args[0], item)? is .Some(expr) { return expr }
+    // Byte argument collection uses this uncounted replacement when growing
+    // its owned buffer. A Rust mutable borrow cannot be temporarily moved out
+    // of; replace exchanges the values without copying or dropping either.
+    let label = function_label(m, cf)
+    if args.len() == 2 && (label == "std.rt.mem_replace" || label.starts_with("std.rt.mem_replace#"))
+        && cf.params[0].convention is .Inout && cf.params[1].convention is .Move
+        && cf.params[0].ty == cf.return_type && cf.params[1].ty == cf.return_type && cf.fails is .None {
+        let destination = arg_expr_for_param(m, f, args[0], cf.params[0], item)?
+        let value = arg_expr_for_param(m, f, args[1], cf.params[1], item)?
+        return "{ let replacement = $value; std::mem::replace($destination, replacement) }"
+    }
     // Only the linked standard runtime constructor can mint an arena key.
     // Keep CStr.from_str's NUL check and Malformed result in Blood.
     let name = if args.len() == 1 && cf.params[0].convention is .Read
@@ -187,6 +198,8 @@ priv fn emit_term(m: compiler.BirModule, f: compiler.BirFunction, term: compiler
         .Return { value, .. } => {
             let expr = match reg_kind(m, f, value) {
                 .Scalar => "r$value",
+                .SharedBox if m.types[f.return_type.to_u64()] is .Str =>
+                    "blood_rust_runtime::Text::from(${reg_text_ref(m, f, value, item)?})",
                 _ => "r$value.take().unwrap()",
             }
             out.push("    return $expr;
@@ -250,6 +263,15 @@ priv fn emit_function_collect(m: compiler.BirModule, f: compiler.BirFunction, mu
     if f.uses_arena {
         out.push("    let mut arena = blood_rust_runtime::ArenaScope::new();\n")
     }
+    let exposed: Vec<u32> = []
+    for block in f.blocks {
+        for inst in block.insts {
+            if inst.op is .AtomicAddr { dst, .. } && !exposed.contains(dst) {
+                exposed.push(dst)
+                out.push("    let mut exposed$dst: Option<blood_rust_runtime::LocalWords> = None;\n")
+            }
+        }
+    }
     for s in f.slots {
         let pk = f.params.any { p => p.slot == s.id }
         let tn = ""
@@ -307,13 +329,14 @@ priv fn emit_function_collect(m: compiler.BirModule, f: compiler.BirFunction, mu
 ")
 }
 
-priv fn emit_functions(m: compiler.BirModule, target: str, mut out: str) fails { RustEmitError } {
+priv fn emit_functions(m: compiler.BirModule, target: str, mut out: str) -> bool fails { RustEmitError } {
     let pending: Vec<u32> = [m.entry]
     let rows = Map.new<u32, u64>()
     for i in 0..m.functions.len() { rows.insert(m.functions[i].def, i) }
     let types: Vec<u32> = []
     let variants: Vec<ClosureVariantInfo> = []
     let i = 0u64
+    let args = false
     while i < pending.len() {
         let def = pending[i]
         i += 1
@@ -326,13 +349,16 @@ priv fn emit_functions(m: compiler.BirModule, target: str, mut out: str) fails {
             compiler.prune_target_blocks(mut folded, m.types, spec.llvm_target(), target) catch {
                 compiler.BodyGap { reason } => fail RustEmitError.Unsupported { item: function_label(m, f), message: reason },
             }
+            if uses_arg_state(folded) { args = true }
             emit_function_collect(m, folded, mut types, mut pending, mut variants, mut out)?
         } else {
+            if uses_arg_state(f) { args = true }
             emit_function_collect(m, f, mut types, mut pending, mut variants, mut out)?
         }
     }
     emit_closure_tables(m, mut types, variants, mut out)?
     emit_nominals(m, mut types, mut out)?
+    args
 }
 priv fn place_text_mut(m: compiler.BirModule, f: compiler.BirFunction, place: compiler.BirPlace, item: str) -> str fails { RustEmitError } {
     let acc = place_access(m, f, place, true, item)?
@@ -891,6 +917,39 @@ priv fn emit_inst_collect(m: compiler.BirModule, item: str, f: compiler.BirFunct
                 fail RustEmitError.Unsupported { item: item.clone(), message: "operation CCall (${sig.symbol})" }
             }
         },
+        .RtStateGet { dst, slot } => {
+            let gap = RustEmitError.Unsupported { item: item.clone(), message: "RtStateGet slot outside argument state" }
+            let .Some(bits) = runtime_scalar_const(m, f, bi, ii, slot) else { fail gap }
+            if bits != std.rt.STATE_ARGC.to_u64() && bits != std.rt.STATE_ARGV.to_u64() { fail gap }
+            write_reg_expr(f, m, dst, "blood_rust_runtime::state_get(r$slot)", mut out)
+        },
+        .AtomicAddr { dst, place } => {
+            let words = local_word_values(m, f, dst, place, bi, ii, item)?
+            out.push("    exposed$dst = Some(blood_rust_runtime::LocalWords::new($words));\n")
+            write_reg_expr(f, m, dst, "exposed$dst.as_ref().unwrap().addr()", mut out)
+        },
+        .AtomicLoad { dst, target: .Addr { addr }, width: .U64, order } => {
+            if !is_u64_register(m, f, dst) { fail RustEmitError.Unsupported { item: item.clone(), message: "atomic address load type" } }
+            let ordering = address_load_order(f, bi, ii, order)
+            write_reg_expr(f, m, dst, "blood_rust_runtime::atomic_load(r$addr, 0, std::sync::atomic::Ordering::$ordering)", mut out)
+        },
+        .RtLoadU64 { dst, base, off } => write_reg_expr(f, m, dst, "blood_rust_runtime::load_word(r$base, r$off)", mut out),
+        .RtLoadU8 { dst, base, off } => write_reg_expr(f, m, dst, "blood_rust_runtime::load_byte(r$base, r$off)", mut out),
+        .RtAtomicLoadU64 { dst, base, off } => write_reg_expr(f, m, dst, "blood_rust_runtime::atomic_load(r$base, r$off, std::sync::atomic::Ordering::Acquire)", mut out),
+        .RtStoreU64 { base, off, val } => out.push("    blood_rust_runtime::store_word(r$base, r$off, r$val);\n"),
+        .RtAtomicStoreU64 { base, off, val } => out.push("    blood_rust_runtime::atomic_store(r$base, r$off, r$val, std::sync::atomic::Ordering::Release);
+"),
+        .RtCellAddr { dst, ty, cell } => {
+            let words = runtime_cell_words(m, ty, cell, item)?
+            let root = if cell is .Root { "true" } else { "false" }
+            write_reg_expr(f, m, dst, "blood_rust_runtime::cell_addr($root, $words)", mut out)
+        },
+        .RtStrFromParts { dst, data, len, owner } => {
+            let gap = RustEmitError.Unsupported { item: item.clone(), message: "RtStrFromParts owner outside inline/borrowed storage" }
+            let .Some(bits) = runtime_scalar_const(m, f, bi, ii, owner) else { fail gap }
+            if !(bits == 0u64 || bits == std.rt.STR_CAP_BORROWED || bits.to_i64() < std.rt.SSO_CEIL.to_i64()) { fail gap }
+            write_reg_expr(f, m, dst, "blood_rust_runtime::text_from_parts(r$data, r$len, r$owner)", mut out)
+        },
         // Like native code, there is no VM step counter in a Rust binary.
         .PerfCounter { dst, counter: .Steps } => write_reg_expr(f, m, dst, "0u64", mut out),
         .ArenaSave { dst } => write_reg_expr(f, m, dst, "arena.save()", mut out),
@@ -1073,13 +1132,17 @@ priv fn emit_inst_collect(m: compiler.BirModule, item: str, f: compiler.BirFunct
         },
         .StrFromUtf8Unchecked { dst, src } => {
             let sty = f.reg_types[src.to_u64()]
-            let bytes = if m.types[sty.to_u64()] is .Slice { .. } {
-                reg_slice_ref(m, f, src, item)?
-            } else {
-                fail RustEmitError.Unsupported { item: item.clone(), message: "utf8 byte source type" }
+            let bytes = match m.types[sty.to_u64()] {
+                .Slice { elem } if is_u8_type(m, elem) => reg_slice_ref(m, f, src, item)?,
+                .View { elem } => match m.types[elem.to_u64()] {
+                    .Str => "(${reg_text_ref(m, f, src, item)?}).as_bytes()",
+                    .Slice { elem: e } if is_u8_type(m, e) && reg_kind(m, f, src) is .SharedBox => "(*r$src.as_ref().unwrap())",
+                    _ => fail RustEmitError.Unsupported { item: item.clone(), message: "utf8 byte view type" },
+                },
+                _ => fail RustEmitError.Unsupported { item: item.clone(), message: "utf8 byte source type" },
             }
             let checked = "std::str::from_utf8(${bytes}).unwrap_or_else(|_| panic!(\"utf8_boundary\"))"
-            let raw = if reg_kind(m, f, dst) is .OwnedBox { "blood_rust_runtime::Text::from(${checked})" } else { checked }
+            let raw = if reg_kind(m, f, dst) is .OwnedBox { "blood_rust_runtime::text_from_bytes($bytes)" } else { checked }
             write_reg_expr(f, m, dst, raw, mut out)
         },
         .BufPop { dst, place, .. } => {
