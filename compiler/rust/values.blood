@@ -24,9 +24,19 @@ priv fn scalar_like(m: compiler.BirModule, ty: u32) -> bool {
     if ty.to_u64() >= m.types.len() { return false }
     match m.types[ty.to_u64()] {
         .Unit | .Bool => true,
-        .Scalar { scalar } => !compiler.is_float(scalar),
+        .Scalar { .. } => true,
         _ => false,
     }
+}
+
+priv fn zero_expr(m: compiler.BirModule, ty: u32, item: str) -> str fails { RustEmitError } {
+    if ty.to_u64() < m.types.len() {
+        match m.types[ty.to_u64()] {
+            .Scalar { scalar } => if compiler.is_float(scalar) { return scalar_literal(scalar, 0u64, item)? },
+            _ => (),
+        }
+    }
+    zero_value(basic_type(m, ty, item)?)
 }
 
 priv fn elem_slot_type(m: compiler.BirModule, elem: u32, item: str) -> str fails { RustEmitError } {
@@ -286,7 +296,7 @@ priv fn cell_storage_type(m: compiler.BirModule, kind: CellKind, ty: u32, lifeti
 
 priv fn default_cell(m: compiler.BirModule, kind: CellKind, ty: u32, item: str) -> str fails { RustEmitError } {
     match kind {
-        .Scalar => zero_value(basic_type(m, ty, item)?),
+        .Scalar => zero_expr(m, ty, item)?,
         _ => "None",
     }
 }

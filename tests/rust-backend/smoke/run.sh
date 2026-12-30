@@ -137,6 +137,7 @@ echo "rustc: $("$RUSTC" --version 2>/dev/null || echo unknown)"
 
 run_case scalar_arith smoke_arith
 run_case scalar_bits smoke_bits
+run_case scalar_float smoke_float
 
 if cmp -s "$work/scalar_arith/out.rs" "$work/scalar_bits/out.rs"; then
   echo "FAIL: the two emitted Rust fixtures are identical"
@@ -168,4 +169,4 @@ fi
 echo "PASS unsupported_float: rc=$u_rc, no output written"
 sed 's/^/  /' "$udir/unsupported.log"
 
-echo "ok: rust backend smoke (2 fixtures + 1 refusal)"
+echo "ok: rust backend smoke (3 fixtures + 1 refusal)"

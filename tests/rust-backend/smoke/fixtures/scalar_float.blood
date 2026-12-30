@@ -1,0 +1,10 @@
+namespace smoke_float;
+
+/// Floating-point arithmetic and IEEE-754 classification: round(2.5) * 4 - 3 = 9.
+pub fn main() -> u8 {
+    let x: f64 = 2.5
+    let rounded = std.f64.round(x)
+    let y: f64 = rounded * 4.0 - 3.0
+    let nan = 0.0 / 0.0
+    if std.f64.is_nan(nan) && y == 9.0 { 73 } else { 0 }
+}

@@ -1,5 +1,5 @@
 // diff: expect-exit 0
-// Valid Blood using f64 math; the Rust backend should reject it explicitly.
+// Valid Blood using f64 math and fallible Stdio; the Rust backend still rejects fallible Stdio entries.
 pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
   let a: f64 = 1.5
   let b: f64 = 2.25

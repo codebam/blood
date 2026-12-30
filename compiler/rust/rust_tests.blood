@@ -97,11 +97,13 @@ test "rust emit: integer and bool literals mask and spell exactly" {
     assert literal_text(compiler.BirLiteral.Scalar { scalar: compiler.BirScalar.U8, bits: 255u64 }, "t")? == "255u8"
     assert literal_text(compiler.BirLiteral.Scalar { scalar: compiler.BirScalar.I8, bits: 255u64 }, "t")? == "(255u64 as i8)"
     assert literal_text(compiler.BirLiteral.Scalar { scalar: compiler.BirScalar.I64, bits: 0xFFFF_FFFF_FFFF_FFFFu64 }, "t")? == "(18446744073709551615u64 as i64)"
+    assert literal_text(compiler.BirLiteral.Scalar { scalar: compiler.BirScalar.F32, bits: 0x8000_0000u64 }, "t")? == "f32::from_bits(0x80000000u32)"
+    assert literal_text(compiler.BirLiteral.Scalar { scalar: compiler.BirScalar.F64, bits: 0x8000_0000_0000_0000u64 }, "t")? == "f64::from_bits(0x8000000000000000u64)"
     let rejected = try {
-        let _ = literal_text(compiler.BirLiteral.Scalar { scalar: compiler.BirScalar.F32, bits: 0u64 }, "t")?
+        let _ = literal_text(compiler.BirLiteral.Scalar { scalar: compiler.BirScalar.F16, bits: 0u64 }, "t")?
         false
     } catch {
-        RustEmitError.Unsupported { message, .. } => message.contains("float")
+        RustEmitError.Unsupported { message, .. } => message.contains("f16")
         _ => ?
     }
     assert rejected
@@ -335,11 +337,57 @@ fn main() { provide { Native } { Native.flush() } }
     }
 }
 
-test "rust emit: unsupported float refuses without writing output" {
+test "rust emit: floating-point operations lower to IEEE-754 Rust" {
     provide { std.os.Libc } {
         let src = "namespace rp;
 fn main() -> u8 {
     let x: f64 = 3.5
+    let y: f64 = 2.5
+    let sum = x + y
+    let half = y / 2.0
+    let rounded = std.f64.round(x)
+    let nan = std.f64.is_nan(0.0 / 0.0)
+    let inf = std.f64.is_infinite(1.0 / 0.0)
+    let bits = x.to_bits()
+    let back = std.f64.from_bits(bits)
+    let small: f32 = back.to_f32()
+    let guard = std.f64.black_box(x)
+    let abs = guard.abs()
+    if nan && inf && sum == 6.0 && half == 1.25 && rounded == 4.0 && small == 3.5f32 && abs == 3.5 { 1u8 } else { 0u8 }
+}
+"
+        let std_src = "namespace std;
+pub fn std.f64.from_bits(x: u64) -> f64 = @intrinsic(\"bitcast\");
+pub fn std.f64.to_bits(x: f64) -> u64 = @intrinsic(\"bitcast\");
+pub fn std.f64.to_f32(x: f64) -> f32 = @intrinsic(\"cast\");
+pub fn std.f64.is_nan(x: f64) -> bool { (std.f64.to_bits(x) & 0x7fff_ffff_ffff_ffffu64) > 0x7ff0_0000_0000_0000u64 }
+pub fn std.f64.is_infinite(x: f64) -> bool { (std.f64.to_bits(x) & 0x7fff_ffff_ffff_ffffu64) == 0x7ff0_0000_0000_0000u64 }
+pub fn std.f64.trunc(x: f64) -> f64 = @intrinsic(\"f64_trunc\");
+pub fn std.f64.round(x: f64) -> f64 { let w: f64 = std.f64.trunc(x); let f: f64 = x - w; if f >= 0.5 { w + 1.0 } else if f <= -0.5 { w - 1.0 } else { w } }
+pub fn std.f64.black_box(x: f64) -> f64 = @intrinsic(\"black_box\");
+pub fn std.f64.abs(x: f64) -> f64 = @intrinsic(\"f64_abs\");
+"
+        let target = blood.drive_core.host_target_triple()
+        let prog = close_sample([("src/main.blood", src), ("std/f64.blood", std_src)], "rp.main", target)?
+        let text = emit_rust_source(prog)?
+        assert text.contains("f64::from_bits(0x400c000000000000u64)")
+        assert text.contains("f32::from_bits(")
+        assert text.contains(" + ")
+        assert text.contains(" / ")
+        assert text.contains(".to_bits()")
+        assert text.contains(" as f32")
+        assert text.contains(".trunc()")
+        assert text.contains(".abs()")
+        assert text.contains("std::hint::black_box(")
+        assert !text.contains("unsafe {")
+    }
+}
+
+test "rust emit: unsupported f16 refuses without writing output" {
+    provide { std.os.Libc } {
+        let src = "namespace rp;
+fn main() -> u8 {
+    let x: f16 = 3.5
     if x < 5.5 { 1u8 } else { 0u8 }
 }
 "
@@ -350,7 +398,7 @@ fn main() -> u8 {
             let _ = emit_rust_export(mut mem, prog, "/out.rs")?
             false
         } catch {
-            RustEmitError.Unsupported { message, .. } => message.contains("f64")
+            RustEmitError.Unsupported { message, .. } => message.contains("f16")
             _ => ?
         }
         assert rejected

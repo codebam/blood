@@ -74,9 +74,16 @@ status argument. The application cannot pass a pointer or choose a C symbol.
   strings. Copyable handles are unique keys, never addresses. A scoped borrow
   cannot outlive its frame. Restoring a mark or unwinding drops the allocations.
   This does not support arbitrary arena pointers or pointer arithmetic.
-- **Scalars:** `u8`, `u16`, `u32`, `u64`, `i8`, `i16`, `i32`, `i64`, `bool`;
+- **Scalars:** `u8`, `u16`, `u32`, `u64`, `i8`, `i16`, `i32`, `i64`, `bool`, `f32`, `f64`;
   checked and wrapping integer arithmetic, bitwise operators, checked/wrapping shifts,
-  comparisons, boolean operators, and integer casts.
+  rotations, high-width multiply, count/zero/swap-byte integer intrinsics,
+  comparisons, boolean operators, integer casts, and IEEE-754 floating-point arithmetic,
+  comparisons, bitcasts (`to_bits`/`from_bits`), saturating float/integer conversions
+  (NaN maps to zero), `f32`/`f64` widening and narrowing, and the `sqrt`, `abs`, `floor`,
+  `ceil` and `trunc` intrinsics (which back `std.f64.round` and friends). Float literals
+  and constants lower through `from_bits` with exact IEEE-754 bits, preserving signed zero,
+  subnormals, infinities and NaN payloads. `std.f64.black_box` lowers to
+  `std::hint::black_box`.
 - **Owned aggregates:** tuples and value `struct`s and `enum`s (default representation, non-linear,
   no interior mutability, non-recursive, no enum groups) with positional, named and unit
   payloads; construction, field reads/writes, consuming matches, explicit clone and move.
@@ -87,7 +94,10 @@ status argument. The application cannot pass a pointer or choose a C symbol.
   check bounds but may split a UTF-8 character. The backend supports `buf<u8>` (Rust
   `Vec<u8>`), `buf<T>`/`Vec<T>` and `[T; N]`/`[T]` with scalar-like elements, including
   length, indexing, mutation, growth, truncation, sub-slices and checked little-endian
-  `u32`/`u64` loads (`std.bytes.load_u32_le` / `std.bytes.load_u64_le`). Owned
+  `u32`/`u64` loads (`std.bytes.load_u32_le` / `std.bytes.load_u64_le`) plus
+  `u16`/`u32`/`u64` stores (`std.bytes.store_*_le_slice`). Shortest `f64`/`f32`
+  formatting (`std.text.push_f64_shortest`, `push_f64_shortest_compact`,
+  `push_f32_shortest`) lowers through the same scalar and integer bit operations. Owned
   elements are stored in Rust `Option<T>` buffer and fixed-array slots so consuming
   iteration can move each item out, fixed-array literals of owned values lend their
   elements by index, and `buf_drop_from` releases the remaining items and frees the block.
@@ -107,14 +117,17 @@ status argument. The application cannot pass a pointer or choose a C symbol.
 
 ## Limitations
 
-- **No floats:** `f16`/`f32`/`f64` types, literals, arithmetic and casts are refused.
+- **No `f16`:** `f16` types, literals and casts are refused; use `f32`/`f64`. SIMD lane
+  operations also remain outside the MVP; `std.num.parse_f64` lowers its `f64` interface
+  but its `parse_f64_bytes` body still reaches the SIMD refusal.
 - **Unsupported language features:** closures, function values,
-  SIMD/lane operations, general arena allocation, runtime cells, threads/tasks, general FFI, `@budget`/contracts,
+  general arena allocation, runtime cells, threads/tasks, general FFI, `@budget`/contracts,
   and host I/O or `std.sys` services (including `Stdio`) are outside the MVP. A rejected
   foreign call (`CCall`) reports the C symbol and the calling Blood item. The
-  `unsupported` fixture group keeps closures, floats, `Map` lookups and a tuple program requiring Stdio as required
-  rejections; any BIR operation or type outside the implemented list fails emission with
-  an explicit unsupported diagnostic.
+  `unsupported` fixture group keeps required rejections for closures, a fallible
+  Stdio-dependent float program, `Map` lookups and a tuple program requiring Stdio; any BIR
+  operation or type outside the implemented list fails emission with an explicit
+  unsupported diagnostic.
 - **Entry command shape:** `main` must take no parameters and return `u8` or `()`. An
   entry that declares `fails`/`needs` returns a result/service shape and is refused; exit
   status (or unit) is the MVP observation channel, so programs do not print.
@@ -162,9 +175,10 @@ library:
     bash tests/rust-backend/diff/run.sh --blood "$WORK/blood-new" --rustc "$RUSTC" \
       --emit-rust --groups scalar,control,aggregate,effects,borrow,runtime,unsupported
 
-`smoke/run.sh` emits and compares two scalar fixtures, requires distinct Rust sources and
-rustc `-F unsafe-code`, compares native and Rust exit status/stdout/stderr, and requires a
-floating-point fixture to be refused with no partial output. `diff/run.sh` runs all seven
+`smoke/run.sh` emits and compares three scalar fixtures (including floating-point
+arithmetic), requires distinct Rust sources and rustc `-F unsafe-code`, compares native and
+Rust exit status/stdout/stderr, and requires an `f16` fixture to be refused with no partial
+output. `diff/run.sh` runs all seven
 MVP groups (including expected rejections) and fails on any missing output, mismatch,
 timeout, skip or accepted unsupported case. See the
 [differential harness README](../tests/rust-backend/diff/README.md) for options and the

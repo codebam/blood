@@ -39,7 +39,7 @@ Fixtures are standalone .blood scripts under fixtures/, one directory per group:
 | runtime | Vec growth/iteration, string interpolation, Option, fixed arrays |
 | unsupported | valid native Blood the Rust backend must explicitly reject |
 
-Current examples: closures, floats, Map lookups and tuples.
+Current examples: closures, a Stdio-dependent float program, Map lookups and tuples.
 
 All supported fixtures use exit statuses as result oracles so they do not require Stdio
 or string formatting. All fixtures must have deterministic stdout/stderr (which may be
@@ -58,9 +58,10 @@ this lets later work add expected-rejection cases inside its own group directory
 Fixture source files are run as standalone scripts with no package/workspace membership
 required.
 
-The unsupported group holds valid Blood programs (for example closures, floats, Map
-lookups and tuples) that exercise native behavior but are expected to be rejected by the
-Rust emitter. Native mode still runs and validates them like any other fixture.
+The unsupported group holds valid Blood programs (for example closures, a
+Stdio-dependent float program, Map lookups and tuples) that exercise native behavior but
+are expected to be rejected by the Rust emitter. Native mode still runs and validates
+them like any other fixture.
 
 Use --groups (comma-separated) and --only (exact name, group/name or shell glob; repeatable
 and comma-separated) to narrow the run. Selecting zero fixtures always fails with exit 2

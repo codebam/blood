@@ -1,0 +1,58 @@
+// diff: expect-exit 79
+// Floating-point values inside constants, structs, enums, tuples, arrays and buffers.
+const SCALE: f64 = 2.5f64
+const WEIGHTS: [f64; 4] = [0.25f64, 0.5f64, 1.0f64, 2.0f64]
+const PAIR32: (f32, f32) = (1.5f32, -2.25f32)
+
+pub struct BoxF {
+    pub x: f64
+    pub y: f32
+}
+
+pub enum Val {
+    Num(f64)
+    Empty
+}
+
+pub struct Cfg {
+    pub factor: Option<f64>
+}
+
+priv fn sumf(xs: [f64]) -> f64 {
+    let acc: f64 = 0.0
+    for x in xs { acc += x }
+    acc
+}
+
+priv fn bump(mut b: BoxF) {
+    b.x += SCALE
+    b.y = b.y * 2.0f32
+}
+
+priv fn value(v: Val) -> f64 {
+    match v {
+        .Num(x) => x,
+        .Empty => 0.0,
+    }
+}
+
+pub fn main() -> u8 {
+    let arr: [f64; 4] = WEIGHTS
+    let total = sumf(arr)
+    let pair = PAIR32
+    let (lo, hi) = pair
+    let b = BoxF { x: 1.5, y: 0.75 }
+    bump(mut b)
+    let cfg = Cfg { factor: .Some(1.25) }
+    let factor = cfg.factor ?? 9.0
+    let v = value(.Num(4.5))
+    let xs: Vec<f64> = []
+    for i in 0..arr.len { xs.push(arr[i]) }
+    xs[1] = 0.75
+    let mut_ok = total == 3.75 && arr[0] == 0.25 && arr[3] == 2.0
+        && xs.len() == 4 && xs[0] == 0.25 && xs[1] == 0.75 && xs[3] == 2.0
+        && lo == 1.5f32 && hi == -2.25f32
+        && b.x == 4.0 && b.y == 1.5f32
+        && factor == 1.25 && v == 4.5 && value(.Empty) == 0.0
+    if mut_ok { 79 } else { 0 }
+}

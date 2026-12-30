@@ -1,0 +1,22 @@
+// diff: expect-exit 83
+// Shortest f64/f32 decimal formatting uses exact IEEE-754 bits and rounding.
+pub fn main() -> u8 {
+    let a: str = ""
+    std.text.push_f64_shortest(mut a, 0.1)
+    let b: str = ""
+    std.text.push_f64_shortest(mut b, 100.0)
+    let c: str = ""
+    std.text.push_f64_shortest(mut c, std.f64.NEG_INFINITY)
+    let d: str = ""
+    std.text.push_f64_shortest(mut d, std.f64.NAN)
+    let e: str = ""
+    std.text.push_f64_shortest(mut e, std.f64.from_bits(std.f64.SIGN))
+    let f: str = ""
+    std.text.push_f32_shortest(mut f, 0.1f32)
+    let g: str = ""
+    std.text.push_f64_shortest_compact(mut g, 100.0)
+    if a == "0.1" && b == "100.0" && c == "-inf" && d == "NaN"
+        && e == "-0.0" && f == "0.1" && g == "100" {
+        83
+    } else { 0 }
+}

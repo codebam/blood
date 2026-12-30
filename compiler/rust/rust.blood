@@ -32,7 +32,9 @@ priv fn scalar_type_name(scalar: compiler.BirScalar) -> Option<str> {
         compiler.BirScalar.I16 => .Some("i16"),
         compiler.BirScalar.I32 => .Some("i32"),
         compiler.BirScalar.I64 => .Some("i64"),
-        compiler.BirScalar.F32 | compiler.BirScalar.F64 | compiler.BirScalar.F16 => Option<str>.None,
+        compiler.BirScalar.F32 => .Some("f32"),
+        compiler.BirScalar.F64 => .Some("f64"),
+        compiler.BirScalar.F16 => Option<str>.None,
     }
 }
 
@@ -88,6 +90,32 @@ priv fn is_signed_int_type(m: compiler.BirModule, ty: u32) -> bool {
     }
 }
 
+priv fn is_unsigned_int_type(m: compiler.BirModule, ty: u32) -> bool {
+    is_int_type(m, ty) && !is_signed_int_type(m, ty)
+}
+
+priv fn supported_float_scalar(scalar: compiler.BirScalar) -> bool {
+    match scalar {
+        compiler.BirScalar.F32 | compiler.BirScalar.F64 => true,
+        _ => false,
+    }
+}
+
+priv fn scalar_of_type(m: compiler.BirModule, ty: u32) -> Option<compiler.BirScalar> {
+    if ty.to_u64() >= m.types.len() { return Option<compiler.BirScalar>.None }
+    match m.types[ty.to_u64()] {
+        .Scalar { scalar } => .Some(scalar),
+        _ => Option<compiler.BirScalar>.None,
+    }
+}
+
+priv fn is_float_type(m: compiler.BirModule, ty: u32) -> bool {
+    match scalar_of_type(m, ty) {
+        .Some(scalar) => supported_float_scalar(scalar),
+        .None => false,
+    }
+}
+
 priv fn is_bool_type(m: compiler.BirModule, ty: u32) -> bool {
     if ty.to_u64() >= m.types.len() { return false }
     m.types[ty.to_u64()] is .Bool
@@ -100,17 +128,27 @@ priv fn zero_value(ty: str) -> str {
 }
 
 priv fn scalar_literal(scalar: compiler.BirScalar, bits: u64, item: str) -> str fails { RustEmitError } {
-    if compiler.is_float(scalar) {
-        fail RustEmitError.Unsupported { item: item.clone(), message: "float constant ${compiler.scalar_spelling(scalar)}".clone() }
-    }
     let width = compiler.bit_width(scalar)
     let mask: u64 = if width >= 64u64 { std.u64.MAX } else { (1u64 << width) - 1u64 }
     let raw = bits & mask
     let spelling = compiler.scalar_spelling(scalar)
-    if compiler.is_signed_int(scalar) {
-        "(${raw}u64 as $spelling)"
-    } else {
-        "${raw}$spelling"
+    match scalar {
+        .F64 => {
+            let digits = ""
+            std.text.push_hex_u64(mut digits, raw, 16u64)
+            "f64::from_bits(0x${digits}u64)"
+        },
+        .F32 => {
+            let digits = ""
+            std.text.push_hex_u64(mut digits, raw, 8u64)
+            "f32::from_bits(0x${digits}u32)"
+        },
+        .F16 => fail RustEmitError.Unsupported { item: item.clone(), message: "float constant f16".clone() },
+        _ => if compiler.is_signed_int(scalar) {
+            "(${raw}u64 as $spelling)"
+        } else {
+            "${raw}$spelling"
+        },
     }
 }
 
@@ -171,7 +209,26 @@ priv fn unary_expr(m: compiler.BirModule, ty: u32, op: compiler.BirUnaryOp, src:
         } else {
             fail RustEmitError.Unsupported { item: item.clone(), message: "unary operation ${op_name} on ${type_description(m, ty)}".clone() }
         },
-        .FloatNeg | .TrailingZeros | .LeadingZeros | .PopCount | .SwapBytes => fail RustEmitError.Unsupported { item: item.clone(), message: "unary operation ${op_name} on ${type_description(m, ty)}".clone() },
+        .FloatNeg => if is_float_type(m, ty) { "-${r}" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "unary operation ${op_name} on ${type_description(m, ty)}".clone() } },
+        .TrailingZeros => if is_int_type(m, ty) {
+            let dst = type_name(m, ty) ?? fail RustEmitError.Unsupported { item: item.clone(), message: "unary operation ${op_name} on ${type_description(m, ty)}".clone() }
+            "${r}.trailing_zeros() as $dst"
+        } else {
+            fail RustEmitError.Unsupported { item: item.clone(), message: "unary operation ${op_name} on ${type_description(m, ty)}".clone() }
+        },
+        .LeadingZeros => if is_int_type(m, ty) {
+            let dst = type_name(m, ty) ?? fail RustEmitError.Unsupported { item: item.clone(), message: "unary operation ${op_name} on ${type_description(m, ty)}".clone() }
+            "${r}.leading_zeros() as $dst"
+        } else {
+            fail RustEmitError.Unsupported { item: item.clone(), message: "unary operation ${op_name} on ${type_description(m, ty)}".clone() }
+        },
+        .PopCount => if is_int_type(m, ty) {
+            let dst = type_name(m, ty) ?? fail RustEmitError.Unsupported { item: item.clone(), message: "unary operation ${op_name} on ${type_description(m, ty)}".clone() }
+            "${r}.count_ones() as $dst"
+        } else {
+            fail RustEmitError.Unsupported { item: item.clone(), message: "unary operation ${op_name} on ${type_description(m, ty)}".clone() }
+        },
+        .SwapBytes => if is_int_type(m, ty) { "${r}.swap_bytes()" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "unary operation ${op_name} on ${type_description(m, ty)}".clone() } },
     }
 }
 
@@ -181,17 +238,23 @@ priv fn require_int_type(m: compiler.BirModule, ty: u32, op_name: str, item: str
     }
 }
 
+priv fn require_float_type(m: compiler.BirModule, ty: u32, op_name: str, item: str) fails { RustEmitError } {
+    if !is_float_type(m, ty) {
+        fail RustEmitError.Unsupported { item: item.clone(), message: "binary operation ${op_name} on ${type_description(m, ty)}".clone() }
+    }
+}
+
 priv fn binary_expr(m: compiler.BirModule, ty: u32, op: compiler.BirBinOp, lhs: u32, rhs: u32, item: str) -> str fails { RustEmitError } {
     let l = "r$lhs"
     let r = "r$rhs"
     let op_name = binary_name(op)
     match op {
-        .Eq => if is_bool_type(m, ty) || is_int_type(m, ty) { "${l} == ${r}" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "binary operation ${op_name} on ${type_description(m, ty)}".clone() } },
-        .Ne => if is_bool_type(m, ty) || is_int_type(m, ty) { "${l} != ${r}" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "binary operation ${op_name} on ${type_description(m, ty)}".clone() } },
-        .Lt => if is_int_type(m, ty) { "${l} < ${r}" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "binary operation ${op_name} on ${type_description(m, ty)}".clone() } },
-        .Le => if is_int_type(m, ty) { "${l} <= ${r}" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "binary operation ${op_name} on ${type_description(m, ty)}".clone() } },
-        .Gt => if is_int_type(m, ty) { "${l} > ${r}" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "binary operation ${op_name} on ${type_description(m, ty)}".clone() } },
-        .Ge => if is_int_type(m, ty) { "${l} >= ${r}" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "binary operation ${op_name} on ${type_description(m, ty)}".clone() } },
+        .Eq => if is_bool_type(m, ty) || is_int_type(m, ty) || is_float_type(m, ty) { "${l} == ${r}" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "binary operation ${op_name} on ${type_description(m, ty)}".clone() } },
+        .Ne => if is_bool_type(m, ty) || is_int_type(m, ty) || is_float_type(m, ty) { "${l} != ${r}" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "binary operation ${op_name} on ${type_description(m, ty)}".clone() } },
+        .Lt => if is_int_type(m, ty) || is_float_type(m, ty) { "${l} < ${r}" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "binary operation ${op_name} on ${type_description(m, ty)}".clone() } },
+        .Le => if is_int_type(m, ty) || is_float_type(m, ty) { "${l} <= ${r}" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "binary operation ${op_name} on ${type_description(m, ty)}".clone() } },
+        .Gt => if is_int_type(m, ty) || is_float_type(m, ty) { "${l} > ${r}" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "binary operation ${op_name} on ${type_description(m, ty)}".clone() } },
+        .Ge => if is_int_type(m, ty) || is_float_type(m, ty) { "${l} >= ${r}" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "binary operation ${op_name} on ${type_description(m, ty)}".clone() } },
         .BitAnd => if is_bool_type(m, ty) || is_int_type(m, ty) { "${l} & ${r}" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "binary operation ${op_name} on ${type_description(m, ty)}".clone() } },
         .BitOr => if is_bool_type(m, ty) || is_int_type(m, ty) { "${l} | ${r}" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "binary operation ${op_name} on ${type_description(m, ty)}".clone() } },
         .BitXor => if is_bool_type(m, ty) || is_int_type(m, ty) { "${l} ^ ${r}" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "binary operation ${op_name} on ${type_description(m, ty)}".clone() } },
@@ -217,10 +280,38 @@ priv fn binary_expr(m: compiler.BirModule, ty: u32, op: compiler.BirBinOp, lhs: 
         }
         .ShlWrap => { require_int_type(m, ty, op_name, item)?; "${l}.wrapping_shl(${r} as u32)" }
         .ShrWrap => { require_int_type(m, ty, op_name, item)?; "${l}.wrapping_shr(${r} as u32)" }
-        .FloatAdd | .FloatSub | .FloatMul | .IntMulHigh | .RotateRight | .RotateLeft | .FloatDiv
-        | .FloatRem | .Clmul | .CompressBits | .ExpandBits | .Crc32cRawU64 => fail RustEmitError.Unsupported {
+        .RotateLeft => { require_int_type(m, ty, op_name, item)?; "${l}.rotate_left(${r} as u32)" }
+        .RotateRight => { require_int_type(m, ty, op_name, item)?; "${l}.rotate_right(${r} as u32)" }
+        .IntMulHigh => {
+            if !is_unsigned_int_type(m, ty) {
+                fail RustEmitError.Unsupported { item: item.clone(), message: "binary operation ${op_name} on ${type_description(m, ty)}".clone() }
+            }
+            let width = scalar_width(m, ty)
+            let dst = type_name(m, ty) ?? fail RustEmitError.Unsupported { item: item.clone(), message: "binary operation ${op_name} on ${type_description(m, ty)}".clone() }
+            "((((${l} as u128) * (${r} as u128)) >> ${width}u32) as $dst)"
+        },
+        .FloatAdd => { require_float_type(m, ty, op_name, item)?; "${l} + ${r}" }
+        .FloatSub => { require_float_type(m, ty, op_name, item)?; "${l} - ${r}" }
+        .FloatMul => { require_float_type(m, ty, op_name, item)?; "${l} * ${r}" }
+        .FloatDiv => { require_float_type(m, ty, op_name, item)?; "${l} / ${r}" }
+        .FloatRem => { require_float_type(m, ty, op_name, item)?; "${l} % ${r}" }
+        .Clmul | .CompressBits | .ExpandBits | .Crc32cRawU64 => fail RustEmitError.Unsupported {
             item: item.clone(), message: "binary operation ${op_name} on ${type_description(m, ty)}".clone()
         },
+    }
+}
+
+priv fn math_unary_expr(m: compiler.BirModule, scalar: compiler.BirScalar, op: compiler.BirMathOp, src: u32, item: str) -> str fails { RustEmitError } {
+    if !supported_float_scalar(scalar) {
+        fail RustEmitError.Unsupported { item: item.clone(), message: "math operation on ${compiler.scalar_spelling(scalar)}".clone() }
+    }
+    let r = "r$src"
+    match op {
+        .Sqrt => "${r}.sqrt()",
+        .Abs => "${r}.abs()",
+        .Floor => "${r}.floor()",
+        .Ceil => "${r}.ceil()",
+        .Trunc => "${r}.trunc()",
     }
 }
 
@@ -231,19 +322,68 @@ priv fn scalar_width(m: compiler.BirModule, ty: u32) -> u64 {
     }
 }
 
+priv fn cast_unsupported(m: compiler.BirModule, kind_name: str, src_ty: u32, dst_ty: u32, item: str) -> RustEmitError {
+    RustEmitError.Unsupported { item: item.clone(), message: "cast ${kind_name} from ${type_description(m, src_ty)} to ${type_description(m, dst_ty)}".clone() }
+}
+
 priv fn cast_expr(m: compiler.BirModule, src_ty: u32, dst_ty: u32, kind: compiler.BirCastKind, src: u32, item: str) -> str fails { RustEmitError } {
     let kind_name = cast_name(kind)
     match kind {
-        .IntExtendSigned | .IntExtendUnsigned | .IntTrunc | .Bitcast => {
-            if !(is_int_type(m, src_ty) && is_int_type(m, dst_ty)) {
-                fail RustEmitError.Unsupported { item: item.clone(), message: "cast ${kind_name} from ${type_description(m, src_ty)} to ${type_description(m, dst_ty)}".clone() }
-            }
-            let dst = type_name(m, dst_ty) ?? fail RustEmitError.Unsupported { item: item.clone(), message: "cast target ${type_description(m, dst_ty)}".clone() }
+        .IntExtendSigned | .IntExtendUnsigned | .IntTrunc => {
+            if !(is_int_type(m, src_ty) && is_int_type(m, dst_ty)) { fail cast_unsupported(m, kind_name, src_ty, dst_ty, item) }
+            let dst = type_name(m, dst_ty) ?? fail cast_unsupported(m, kind_name, src_ty, dst_ty, item)
             "r$src as $dst"
-        }
-        .IntToFloatSigned | .IntToFloatUnsigned | .FloatToIntSatSigned | .FloatToIntSatUnsigned
-        | .FloatExtend | .FloatTrunc => fail RustEmitError.Unsupported {
-            item: item.clone(), message: "cast ${kind_name} from ${type_description(m, src_ty)} to ${type_description(m, dst_ty)}".clone()
+        },
+        .Bitcast => {
+            let src_scalar = scalar_of_type(m, src_ty) ?? fail cast_unsupported(m, kind_name, src_ty, dst_ty, item)
+            let dst_scalar = scalar_of_type(m, dst_ty) ?? fail cast_unsupported(m, kind_name, src_ty, dst_ty, item)
+            if compiler.bit_width(src_scalar) != compiler.bit_width(dst_scalar) { fail cast_unsupported(m, kind_name, src_ty, dst_ty, item) }
+            let src_float = compiler.is_float(src_scalar)
+            let dst_float = compiler.is_float(dst_scalar)
+            let dst = type_name(m, dst_ty) ?? fail cast_unsupported(m, kind_name, src_ty, dst_ty, item)
+            if !src_float && !dst_float {
+                "r$src as $dst"
+            } else if src_float && dst_float {
+                if !(supported_float_scalar(src_scalar) && supported_float_scalar(dst_scalar)) { fail cast_unsupported(m, kind_name, src_ty, dst_ty, item) }
+                "r$src as $dst"
+            } else if src_float {
+                if !supported_float_scalar(src_scalar) { fail cast_unsupported(m, kind_name, src_ty, dst_ty, item) }
+                "r$src.to_bits() as $dst"
+            } else {
+                if !supported_float_scalar(dst_scalar) { fail cast_unsupported(m, kind_name, src_ty, dst_ty, item) }
+                let bits_ty = if compiler.bit_width(dst_scalar) == 32u64 { "u32" } else { "u64" }
+                "${dst}::from_bits(r$src as $bits_ty)"
+            }
+        },
+        .IntToFloatSigned | .IntToFloatUnsigned => {
+            let src_scalar = scalar_of_type(m, src_ty) ?? fail cast_unsupported(m, kind_name, src_ty, dst_ty, item)
+            let dst_scalar = scalar_of_type(m, dst_ty) ?? fail cast_unsupported(m, kind_name, src_ty, dst_ty, item)
+            let want_signed = kind is .IntToFloatSigned
+            if compiler.is_float(src_scalar) || !supported_float_scalar(dst_scalar) || compiler.is_signed_int(src_scalar) != want_signed {
+                fail cast_unsupported(m, kind_name, src_ty, dst_ty, item)
+            }
+            let dst = type_name(m, dst_ty) ?? fail cast_unsupported(m, kind_name, src_ty, dst_ty, item)
+            "r$src as $dst"
+        },
+        .FloatToIntSatSigned | .FloatToIntSatUnsigned => {
+            let src_scalar = scalar_of_type(m, src_ty) ?? fail cast_unsupported(m, kind_name, src_ty, dst_ty, item)
+            let dst_scalar = scalar_of_type(m, dst_ty) ?? fail cast_unsupported(m, kind_name, src_ty, dst_ty, item)
+            let want_signed = kind is .FloatToIntSatSigned
+            if !supported_float_scalar(src_scalar) || compiler.is_float(dst_scalar) || compiler.is_signed_int(dst_scalar) != want_signed {
+                fail cast_unsupported(m, kind_name, src_ty, dst_ty, item)
+            }
+            let dst = type_name(m, dst_ty) ?? fail cast_unsupported(m, kind_name, src_ty, dst_ty, item)
+            "r$src as $dst"
+        },
+        .FloatExtend | .FloatTrunc => {
+            let src_scalar = scalar_of_type(m, src_ty) ?? fail cast_unsupported(m, kind_name, src_ty, dst_ty, item)
+            let dst_scalar = scalar_of_type(m, dst_ty) ?? fail cast_unsupported(m, kind_name, src_ty, dst_ty, item)
+            if !(supported_float_scalar(src_scalar) && supported_float_scalar(dst_scalar)) { fail cast_unsupported(m, kind_name, src_ty, dst_ty, item) }
+            let sw = compiler.bit_width(src_scalar)
+            let dw = compiler.bit_width(dst_scalar)
+            if (kind is .FloatExtend && sw >= dw) || (kind is .FloatTrunc && sw <= dw) { fail cast_unsupported(m, kind_name, src_ty, dst_ty, item) }
+            let dst = type_name(m, dst_ty) ?? fail cast_unsupported(m, kind_name, src_ty, dst_ty, item)
+            "r$src as $dst"
         },
     }
 }

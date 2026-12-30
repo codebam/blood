@@ -415,6 +415,17 @@ priv fn emit_inst(m: compiler.BirModule, item: str, f: compiler.BirFunction, bi:
             out.push("    r$dst = $expr;
 ")
         },
+        .MathUnary { dst, scalar, op, src } => {
+            let expr = math_unary_expr(m, scalar, op, src, item)?
+            out.push("    r$dst = $expr;
+")
+        },
+        .BlackBox { dst, ty, src } => {
+            if !scalar_like(m, ty) {
+                fail RustEmitError.Unsupported { item: item.clone(), message: "black box on ${type_description(m, ty)}".clone() }
+            }
+            write_reg_expr(f, m, dst, "std::hint::black_box(r$src)", mut out)
+        },
         .LendPlace { dst, place } => {
             let expr = place_ref_for_param(m, f, place, f.reg_types[dst.to_u64()], item)?
             write_reg_expr(f, m, dst, expr, mut out)
@@ -797,7 +808,7 @@ priv fn emit_inst(m: compiler.BirModule, item: str, f: compiler.BirFunction, bi:
             if !(bounds is .Proved) {
                 raw.push(" assert!(r$at <= __blood_len, \"bounds_check\"); assert!(r$at <= __blood_extent && r$count <= __blood_extent - r$at, \"bounds_check\");")
             }
-            let fill = if scalar_like(m, elem_ty) { zero_value(basic_type(m, elem_ty, item)?) } else { "None" }
+            let fill = if scalar_like(m, elem_ty) { zero_expr(m, elem_ty, item)? } else { "None" }
             match src {
                 .None => {
                     if !(bounds is .Proved) {
@@ -878,11 +889,20 @@ priv fn emit_inst(m: compiler.BirModule, item: str, f: compiler.BirFunction, bi:
             let raw = "blood_rust_runtime::${helper}(${bytes}, r$index)"
             write_reg_expr(f, m, dst, raw, mut out)
         },
-        .QuoteDef { .. } | .MathUnary { .. } | .BlackBox { .. }
+        .StoreLe { place, width, value, index, .. } => {
+            let acc = place_access(m, f, place, true, item)?
+            let helper = match width {
+                compiler.WordWidth.U16 => "store_u16_le",
+                compiler.WordWidth.U32 => "store_u32_le",
+                compiler.WordWidth.U64 => "store_u64_le",
+            }
+            out.push("    blood_rust_runtime::${helper}(${acc.ro}, r$index, r$value);\n")
+        },
+        .QuoteDef { .. }
         | .LaneBinary { .. } | .LaneSplat { .. } | .LaneGet { .. } | .LaneOp { .. } | .ContractBegin { .. }
         | .ContractEnd { .. } | .TraceFail { .. } | .MonotonicNs { .. }
         | .WallNs { .. } | .PerfCounter { .. } | .TestCheck { .. } | .SiteHere { .. } | .HostIo { .. }
-        | .ConstructRec { .. } | .TakeRec { .. } | .ReadRecTag { .. } | .StoreLe { .. }
+        | .ConstructRec { .. } | .TakeRec { .. } | .ReadRecTag { .. }
         | .StrFromChar { .. } => fail RustEmitError.Unsupported { item: item.clone(), message: "operation ${compiler.bir_op_name(inst.op)}".clone() },
         _ => fail RustEmitError.Unsupported { item: item.clone(), message: "operation ${compiler.bir_op_name(inst.op)}".clone() },
     }

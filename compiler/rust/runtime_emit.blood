@@ -130,6 +130,13 @@ priv fn runtime_prelude() -> str {
         u64::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3], bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7]])
     }
 
+    pub fn store_u16_le(bytes: &mut [u8], at: u64, value: u16) {
+        let end = at.checked_add(2).expect(\"bounds_check\");
+        assert!(end <= bytes.len() as u64, \"bounds_check\");
+        let i = at as usize;
+        bytes[i..i + 2].copy_from_slice(&value.to_le_bytes());
+    }
+
     pub fn store_u32_le(bytes: &mut [u8], at: u64, value: u32) {
         let end = at.checked_add(4).expect(\"bounds_check\");
         assert!(end <= bytes.len() as u64, \"bounds_check\");
