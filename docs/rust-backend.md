@@ -82,9 +82,14 @@ status argument. The application cannot pass a pointer or choose a C symbol.
   `view str` borrows. Text can lend a read-only `[u8]` without copying. Byte sub-slices
   check bounds but may split a UTF-8 character. The backend supports `buf<u8>` (Rust
   `Vec<u8>`), `buf<T>`/`Vec<T>` and `[T; N]`/`[T]` with scalar-like elements, including
-  length, indexing, mutation, growth, iteration and sub-slices.
-  The `runtime` fixtures cover `std.buf.slice_u8` / `std.buf.slice_u8_mut` and fixed
-  arrays.
+  length, indexing, mutation, growth, truncation, sub-slices and checked little-endian
+  `u32`/`u64` loads (`std.bytes.load_u32_le` / `std.bytes.load_u64_le`). Owned
+  elements are stored in Rust `Option<T>` buffer slots so consuming iteration can move
+  each item out, and `buf_drop_from` releases the remaining items and frees the block.
+  Non-owning elements support `buf_copy_bytes` (`copy_from_slice` / `copy_from_str` /
+  `copy_within`), `buf_grow_u8` and `buf_truncate`; `std.Box.into_inner` lowers
+  through `buf_pop` and `buf_drop_from`. The `runtime` fixtures cover the byte-buffer,
+  owned-buffer drain, box and fixed-array paths.
 - **Ownership and borrows:** read parameters lower to `&T` / `&str` / `&[T]`, mutable
   parameters to `&mut`, and `move` parameters own their value. Explicit `.clone()` copies
   owners. Returned views and borrowed returns get explicit `<'a>` lifetimes derived from
@@ -106,9 +111,11 @@ status argument. The application cannot pass a pointer or choose a C symbol.
 - **Entry command shape:** `main` must take no parameters and return `u8` or `()`. An
   entry that declares `fails`/`needs` returns a result/service shape and is refused; exit
   status (or unit) is the MVP observation channel, so programs do not print.
-- **Owned elements in containers:** array, slice and buffer indexing/fill/repeat
-  operations require scalar-like elements. Containers/fills of owned elements, owned
-  elements projected through indexes, and const buffer sources are refused.
+- **Owned elements in containers:** buffers and slices of owned elements support
+  indexed borrows and explicit clones, pushed/set items, consuming iteration and drop. Fills
+  and repeats of owned elements, fixed arrays of owned elements, moving out of an indexed
+  owned element (rather than consuming the whole buffer), buffer copies over owning
+  elements, and const buffer sources are refused.
 - **Nominal restrictions:** structs with explicit `@repr`, linear resources or interior
   mutability, and recursive, linear, repr or grouped enums, are refused.
 - **Strict ownership lowering:** implicit copies of owned values, moves from borrowed

@@ -115,6 +115,54 @@ priv fn runtime_prelude() -> str {
             .and_then(|range| bytes.get_mut(range))
             .expect(\"bounds_check\")
     }
+
+    pub fn load_u32_le(bytes: &[u8], at: u64) -> u32 {
+        let end = at.checked_add(4).expect(\"bounds_check\");
+        assert!(end <= bytes.len() as u64, \"bounds_check\");
+        let i = at as usize;
+        u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]])
+    }
+
+    pub fn load_u64_le(bytes: &[u8], at: u64) -> u64 {
+        let end = at.checked_add(8).expect(\"bounds_check\");
+        assert!(end <= bytes.len() as u64, \"bounds_check\");
+        let i = at as usize;
+        u64::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3], bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7]])
+    }
+
+    pub fn store_u32_le(bytes: &mut [u8], at: u64, value: u32) {
+        let end = at.checked_add(4).expect(\"bounds_check\");
+        assert!(end <= bytes.len() as u64, \"bounds_check\");
+        let i = at as usize;
+        bytes[i..i + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    pub fn store_u64_le(bytes: &mut [u8], at: u64, value: u64) {
+        let end = at.checked_add(8).expect(\"bounds_check\");
+        assert!(end <= bytes.len() as u64, \"bounds_check\");
+        let i = at as usize;
+        bytes[i..i + 8].copy_from_slice(&value.to_le_bytes());
+    }
+
+    pub fn buf_copy_from<T: Clone>(dst: &mut Vec<T>, at: u64, src: &[T], from: u64, count: u64, fill: T) {
+        let from_i = from as usize;
+        let at_i = at as usize;
+        let count_i = count as usize;
+        let chunk: Vec<T> = src[from_i..from_i + count_i].to_vec();
+        let end = at_i + count_i;
+        if end > dst.len() { dst.resize(end, fill); }
+        dst[at_i..end].clone_from_slice(&chunk);
+    }
+
+    pub fn buf_copy_within<T: Clone>(dst: &mut Vec<T>, at: u64, from: u64, count: u64, fill: T) {
+        let from_i = from as usize;
+        let at_i = at as usize;
+        let count_i = count as usize;
+        let chunk: Vec<T> = dst[from_i..from_i + count_i].to_vec();
+        let end = at_i + count_i;
+        if end > dst.len() { dst.resize(end, fill); }
+        dst[at_i..end].clone_from_slice(&chunk);
+    }
 }
 "
 }

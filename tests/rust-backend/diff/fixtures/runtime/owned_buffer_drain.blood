@@ -1,0 +1,19 @@
+// diff: expect-exit 51
+// Consuming iteration over an owned buffer moves items out, releases the
+// remainder on early return, and frees the backing block.
+priv fn score(move xs: Vec<str>, stop: str) -> u64 {
+    let total: u64 = 0u64
+    for x in move xs {
+        total += x.len
+        if x == stop { return total + x.len }
+    }
+    total
+}
+
+pub fn main() -> u8 {
+    let xs: Vec<str> = ["alpha", "beta", "gamma"]
+    let a = score(move xs, "beta")
+    let ys: Vec<str> = ["a", "bb"]
+    let b = score(move ys, "zzz")
+    if a == 13u64 && b == 3u64 { 51 } else { 0u8 }
+}

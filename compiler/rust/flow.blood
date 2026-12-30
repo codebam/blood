@@ -623,7 +623,7 @@ priv fn emit_inst(m: compiler.BirModule, item: str, f: compiler.BirFunction, bi:
             let raw = if is_u8_type(m, elem_ty) {
                 "blood_rust_runtime::Bytes::new()"
             } else {
-                "Vec::<${basic_type(m, elem_ty, item)?}>::new()"
+                "Vec::<${elem_slot_type(m, elem_ty, item)?}>::new()"
             }
             write_reg_expr(f, m, dst, raw, mut out)
         },
@@ -637,30 +637,55 @@ priv fn emit_inst(m: compiler.BirModule, item: str, f: compiler.BirFunction, bi:
             let raw = "(${base}).len() as u64"
             write_reg_expr(f, m, dst, raw, mut out)
         },
-        .BufGet { dst, source, index, .. } => {
-            let base = buf_source_ref(m, f, source, item)?
-            let raw = "(*(${base}).get(r$index as usize).expect(\"bounds_check\"))"
-            write_reg_expr(f, m, dst, raw, mut out)
+        .BufGet { dst, source, index, take, .. } => {
+            let place = match source {
+                .Place { place } => place.clone(),
+                .Const { .. } => fail RustEmitError.Unsupported { item: item.clone(), message: "const buffer source" },
+            }
+            let probe = place_access(m, f, place, false, item)?
+            let elem_ty = buf_elem_type(m, probe.ty, item)?
+            let dk = reg_kind(m, f, dst)
+            if scalar_like(m, elem_ty) {
+                let acc = place_access(m, f, place, false, item)?
+                let raw = "(*(${acc.ro}).get(r$index as usize).expect(\"bounds_check\"))"
+                write_reg_expr(f, m, dst, raw, mut out)
+            } else if take {
+                let acc = place_access(m, f, place, true, item)?
+                if acc.kind is .SharedBox || acc.kind is .SharedDirect {
+                    fail RustEmitError.Unsupported { item: item.clone(), message: "mutable buffer element take" }
+                }
+                let raw = "{ let __blood_i = r$index as usize; assert!(__blood_i < (${acc.ro}).len(), \"bounds_check\"); (${acc.ro})[__blood_i].take().expect(\"bounds_check\") }"
+                write_reg_expr(f, m, dst, raw, mut out)
+            } else {
+                match dk {
+                    .SharedBox => {
+                        let acc = place_access(m, f, place, false, item)?
+                        let ref_raw = "(${acc.ro}).get(r$index as usize).expect(\"bounds_check\").as_ref().expect(\"bounds_check\")"
+                        let raw = if m.types[elem_ty.to_u64()] is .Str { "${ref_raw}.as_str()" } else { ref_raw }
+                        write_reg_expr(f, m, dst, raw, mut out)
+                    },
+                    .MutBox => {
+                        let acc = place_access(m, f, place, true, item)?
+                        let raw = "(${acc.ro}).get_mut(r$index as usize).expect(\"bounds_check\").as_mut().expect(\"bounds_check\")"
+                        write_reg_expr(f, m, dst, raw, mut out)
+                    },
+                    _ => fail RustEmitError.Unsupported { item: item.clone(), message: "owned buffer element read without an explicit copy" },
+                }
+            }
         },
         .BufSet { place, index, elem, .. } => {
             let acc = place_access(m, f, place, true, item)?
-            let elem_ty = match m.types[acc.ty.to_u64()] {
-                .Buf { elem: elem_type } => elem_type,
-                _ => fail RustEmitError.Unsupported { item: item.clone(), message: "buffer store on a non-buffer place" },
-            }
+            let elem_ty = buf_elem_type(m, acc.ty, item)?
             let ev = owned_elem_value(m, f, elem, elem_ty, dead_register(m, f, bi, ii, elem), item)?
-            out.push("    { let __blood_i = r$index as usize; assert!(__blood_i < (${acc.ro}).len(), \"bounds_check\"); (${acc.ro})[__blood_i] = $ev; }
-")
+            let stored = if buf_elem_optional(m, acc.ty, elem_ty) { "Some($ev)" } else { ev }
+            out.push("    { let __blood_i = r$index as usize; assert!(__blood_i < (${acc.ro}).len(), \"bounds_check\"); (${acc.ro})[__blood_i] = $stored; }\n")
         },
         .BufPush { place, elem } => {
             let acc = place_access(m, f, place, true, item)?
-            let elem_ty = match m.types[acc.ty.to_u64()] {
-                .Buf { elem: elem_type } => elem_type,
-                _ => fail RustEmitError.Unsupported { item: item.clone(), message: "buffer push on a non-buffer place" },
-            }
+            let elem_ty = buf_elem_type(m, acc.ty, item)?
             let ev = owned_elem_value(m, f, elem, elem_ty, dead_register(m, f, bi, ii, elem), item)?
-            out.push("    (${acc.ro}).push($ev);
-")
+            let stored = if buf_elem_optional(m, acc.ty, elem_ty) { "Some($ev)" } else { ev }
+            out.push("    (${acc.ro}).push($stored);\n")
         },
         .BufSlice { dst, elem_ty, place, start, end, writable, .. } => {
             let acc = place_access(m, f, place, writable, item)?
@@ -726,12 +751,128 @@ priv fn emit_inst(m: compiler.BirModule, item: str, f: compiler.BirFunction, bi:
             let raw = "[r$elem; ${len}]"
             write_reg_expr(f, m, dst, raw, mut out)
         },
-        .StrFromUtf8Unchecked { .. } | .BufPop { .. } | .BufTruncate { .. } | .BufCopyBytes { .. }
-        | .BufGrowU8 { .. } | .QuoteDef { .. } | .MathUnary { .. } | .BlackBox { .. }
+        .StrFromUtf8Unchecked { dst, src } => {
+            let sty = f.reg_types[src.to_u64()]
+            let bytes = if m.types[sty.to_u64()] is .Slice { .. } {
+                reg_slice_ref(m, f, src, item)?
+            } else {
+                fail RustEmitError.Unsupported { item: item.clone(), message: "utf8 byte source type" }
+            }
+            let checked = "std::str::from_utf8(${bytes}).unwrap_or_else(|_| panic!(\"utf8_boundary\"))"
+            let raw = if reg_kind(m, f, dst) is .OwnedBox { "blood_rust_runtime::Text::from(${checked})" } else { checked }
+            write_reg_expr(f, m, dst, raw, mut out)
+        },
+        .BufPop { dst, place, .. } => {
+            let acc = place_access(m, f, place, true, item)?
+            let elem_ty = buf_elem_type(m, acc.ty, item)?
+            let raw = if scalar_like(m, elem_ty) {
+                "(${acc.ro}).pop().expect(\"bounds_check\")"
+            } else {
+                "(${acc.ro}).pop().expect(\"bounds_check\").expect(\"bounds_check\")"
+            }
+            write_reg_expr(f, m, dst, raw, mut out)
+        },
+        .BufTruncate { place, len } => {
+            let acc = place_access(m, f, place, true, item)?
+            out.push("    { let __blood_buf = ${acc.ro}; if r$len < (__blood_buf.len() as u64) { __blood_buf.truncate(r$len as usize); } }\n")
+        },
+        .BufCopyBytes { place, at, src, from, count, bounds } => {
+            let acc = place_access(m, f, place, true, item)?
+            let elem_ty = buf_elem_type(m, acc.ty, item)?
+            if type_owns_heap(m, elem_ty, 0u64) {
+                fail RustEmitError.Unsupported { item: item.clone(), message: "buffer copy over an element that owns memory" }
+            }
+            let base = acc.ro
+            let raw = "{ let __blood_dst = ${base}; let __blood_len = __blood_dst.len() as u64; let __blood_cap = __blood_dst.capacity() as u64; let __blood_extent = if __blood_cap == 0u64 { __blood_len } else { __blood_cap };"
+            if !(bounds is .Proved) {
+                raw.push(" assert!(r$at <= __blood_len, \"bounds_check\"); assert!(r$at <= __blood_extent && r$count <= __blood_extent - r$at, \"bounds_check\");")
+            }
+            let fill = if scalar_like(m, elem_ty) { zero_value(basic_type(m, elem_ty, item)?) } else { "None" }
+            match src {
+                .None => {
+                    if !(bounds is .Proved) {
+                        raw.push(" assert!(r$from <= __blood_len && r$count <= __blood_len - r$from, \"bounds_check\");")
+                    }
+                    raw.push(" blood_rust_runtime::buf_copy_within(__blood_dst, r$at, r$from, r$count, ${fill}); }")
+                },
+                .Some(sreg) => {
+                    let sty = f.reg_types[sreg.to_u64()]
+                    let src_expr = if m.types[sty.to_u64()] is .Str || compiler.is_view_str(m, sty) {
+                        "${reg_text_ref(m, f, sreg, item)?}.as_bytes()"
+                    } else if m.types[sty.to_u64()] is .Slice { .. } {
+                        reg_slice_ref(m, f, sreg, item)?
+                    } else {
+                        fail RustEmitError.Unsupported { item: item.clone(), message: "buffer copy source type" }
+                    }
+                    raw.push(" let __blood_src = ${src_expr}; let __blood_src_len = __blood_src.len() as u64;")
+                    if !(bounds is .Proved) {
+                        raw.push(" assert!(r$from <= __blood_src_len && r$count <= __blood_src_len - r$from, \"bounds_check\");")
+                    }
+                    raw.push(" blood_rust_runtime::buf_copy_from(__blood_dst, r$at, __blood_src, r$from, r$count, ${fill}); }")
+                },
+            }
+            out.push("    $raw\n")
+        },
+        .BufGrowU8 { place, used, new_cap, bounds } => {
+            let acc = place_access(m, f, place, true, item)?
+            let elem_ty = buf_elem_type(m, acc.ty, item)?
+            let base = acc.ro
+            let raw = "{ let __blood_buf = ${base}; let __blood_len = __blood_buf.len() as u64;"
+            if !(bounds is .Proved) {
+                raw.push(" assert!(r$used <= __blood_len, \"bounds_check\");")
+            }
+            if is_u8_type(m, elem_ty) {
+                raw.push(" let __blood_target = if r$new_cap > __blood_len { r$new_cap } else { __blood_len }; if __blood_target > __blood_len { let __blood_keep = r$used as usize; if __blood_keep < __blood_buf.len() { __blood_buf.truncate(__blood_keep); } __blood_buf.resize(__blood_target as usize, 0u8); } }")
+            } else {
+                raw.push(" let __blood_target = if r$new_cap > __blood_len { r$new_cap } else { __blood_len }; if __blood_target > (__blood_buf.capacity() as u64) { let __blood_extra = __blood_target - (__blood_buf.len() as u64); __blood_buf.reserve(__blood_extra as usize); } }")
+            }
+            out.push("    $raw\n")
+        },
+        .BufDropFrom { place, start } => {
+            let acc = place_access(m, f, place, true, item)?
+            if !(acc.kind is .OwnedBox) {
+                fail RustEmitError.Unsupported { item: item.clone(), message: "buffer drop on a borrowed buffer" }
+            }
+            let elem_ty = buf_elem_type(m, acc.ty, item)?
+            let take_cell = "(${acc.cell}).take().unwrap()"
+            let raw = if scalar_like(m, elem_ty) {
+                "{ let __blood_buf = ${take_cell}; drop(__blood_buf); }"
+            } else {
+                "{ let mut __blood_buf = ${take_cell}; let __blood_from = r$start; assert!(__blood_from <= (__blood_buf.len() as u64), \"bounds_check\"); __blood_buf.truncate(__blood_from as usize); drop(__blood_buf); }"
+            }
+            out.push("    $raw\n")
+        },
+        .BufIntoStr { dst, src, len, bounds } => {
+            let sk = reg_kind(m, f, src)
+            let dk = reg_kind(m, f, dst)
+            if !(dk is .OwnedBox) {
+                fail RustEmitError.Unsupported { item: item.clone(), message: "owned text destination for buffer conversion" }
+            }
+            if !(sk is .OwnedBox) {
+                fail RustEmitError.Unsupported { item: item.clone(), message: "buffer conversion source kind" }
+            }
+            let check = if bounds is .Proved { "" } else { " assert!(r$len <= (__blood_buf.len() as u64), \"bounds_check\");" }
+            let raw = "{ let mut __blood_buf = r$src.take().unwrap();${check} __blood_buf.truncate(r$len as usize); if __blood_buf.is_empty() { drop(__blood_buf); String::new() } else { String::from_utf8(__blood_buf).unwrap_or_else(|_| panic!(\"utf8_boundary\")) } }"
+            write_reg_expr(f, m, dst, raw, mut out)
+        },
+        .LoadLe { dst, is_u64, src, index, .. } => {
+            let sty = f.reg_types[src.to_u64()]
+            let bytes = if m.types[sty.to_u64()] is .Str || compiler.is_view_str(m, sty) {
+                "${reg_text_ref(m, f, src, item)?}.as_bytes()"
+            } else if m.types[sty.to_u64()] is .Slice { .. } {
+                reg_slice_ref(m, f, src, item)?
+            } else {
+                fail RustEmitError.Unsupported { item: item.clone(), message: "byte load source type" }
+            }
+            let helper = if is_u64 { "load_u64_le" } else { "load_u32_le" }
+            let raw = "blood_rust_runtime::${helper}(${bytes}, r$index)"
+            write_reg_expr(f, m, dst, raw, mut out)
+        },
+        .QuoteDef { .. } | .MathUnary { .. } | .BlackBox { .. }
         | .LaneBinary { .. } | .LaneSplat { .. } | .LaneGet { .. } | .LaneOp { .. } | .ContractBegin { .. }
         | .ContractEnd { .. } | .TraceFail { .. } | .MonotonicNs { .. }
         | .WallNs { .. } | .PerfCounter { .. } | .TestCheck { .. } | .SiteHere { .. } | .HostIo { .. }
-        | .ConstructRec { .. } | .TakeRec { .. } | .ReadRecTag { .. } | .LoadLe { .. } | .StoreLe { .. }
+        | .ConstructRec { .. } | .TakeRec { .. } | .ReadRecTag { .. } | .StoreLe { .. }
         | .StrFromChar { .. } => fail RustEmitError.Unsupported { item: item.clone(), message: "operation ${compiler.bir_op_name(inst.op)}".clone() },
         _ => fail RustEmitError.Unsupported { item: item.clone(), message: "operation ${compiler.bir_op_name(inst.op)}".clone() },
     }

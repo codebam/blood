@@ -1,0 +1,22 @@
+// diff: expect-exit 54
+// Byte copies, growth, truncation and little-endian loads through safe Rust.
+pub fn main() -> u8 {
+    let b: buf<u8> = std.buf.new<u8>()
+    std.buf.reserve<u8>(mut b, 8u64)
+    let seed: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    std.buf.copy_from_slice<u8>(mut b, 0u64, seed, 0u64, 4u64)
+    std.buf.copy_within<u8>(mut b, 4u64, 0u64, 4u64)
+    std.buf.truncate<u8>(mut b, 6u64)
+    let w: buf<u64> = std.buf.new<u64>()
+    std.buf.reserve<u64>(mut w, 2u64)
+    let pair: [u64; 2] = [5u64, 6u64]
+    std.buf.copy_from_slice<u64>(mut w, 0u64, pair, 0u64, 2u64)
+    let words: [u8; 8] = [0x78u8, 0x56u8, 0x34u8, 0x12u8, 0xefu8, 0xcdu8, 0xabu8, 0x89u8]
+    let lo: u32 = std.bytes.load_u32_le(words, 0u64)
+    let hi: u64 = std.bytes.load_u64_le(words, 0u64)
+    if b.len() == 6u64 && b.get(4u64) == 1u8 && b.get(5u64) == 2u8
+        && w.len() == 2u64 && w.get(0u64) == 5u64 && w.get(1u64) == 6u64
+        && lo == 0x1234_5678u32 && hi == 0x89ab_cdef_1234_5678u64 {
+        54
+    } else { 0u8 }
+}

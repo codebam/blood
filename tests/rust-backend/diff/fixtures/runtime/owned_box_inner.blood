@@ -1,0 +1,9 @@
+// diff: expect-exit 55
+// std.Box.into_inner pops the boxed value and drops the consumed buffer.
+pub fn main() -> u8 {
+    let b: std.Box<str> = std.Box.new("boxed")
+    let word: str = std.Box.into_inner(move b)
+    let n: std.Box<u64> = std.Box.new(40u64)
+    let value: u64 = std.Box.into_inner(move n)
+    if word == "boxed" && value == 40u64 { 55 } else { 0u8 }
+}

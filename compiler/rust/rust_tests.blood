@@ -698,3 +698,188 @@ test "rust emit: moving out of an indexed owned element is refused" {
     }
     assert rejected
 }
+
+test "rust emit: byte loads use checked little-endian helpers" {
+    let m = compiler.empty_module()
+    m.types = [
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U8 },
+        compiler.BirTypeNode.Slice { elem: 0u32 },
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U64 },
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U32 },
+        compiler.BirTypeNode.Str,
+    ]
+    let op_slice = compiler.BirOp.LoadLe { dst: 2u32, is_u64: false, src: 0u32, index: 1u32, bounds: compiler.Bounds.Checked }
+    let inst_slice = compiler.BirInst { origin: Option.None, ownership: Option.None, op: op_slice, body_start: 0u64, body_len: 0u64 }
+    let f_slice = compiler.BirFunction {
+        def: 0, always_inline: false, budget: Option.None, overflow: Option.None,
+        params: [], return_type: 3u32, slots: [], reg_types: [1u32, 2u32, 3u32], uses_arena: false,
+        fails: Option.None, wired: [], needs: [], call_caps: [],
+        blocks: [compiler.BirBlock { id: 0u32, label: "b", insts: [inst_slice], term: compiler.BirTerminator.Return { value: 2u32, origin: Option.None }, loop_origin: Option.None }],
+    }
+    let pending: Vec<u32> = []
+    let out = ""
+    emit_inst(m, "load", f_slice, 0, 0, mut out, mut pending)?
+    assert out.contains("blood_rust_runtime::load_u32_le(")
+    assert out.contains("r1)")
+    let op_str = compiler.BirOp.LoadLe { dst: 2u32, is_u64: true, src: 3u32, index: 1u32, bounds: compiler.Bounds.Proved }
+    let inst_str = compiler.BirInst { origin: Option.None, ownership: Option.None, op: op_str, body_start: 0u64, body_len: 0u64 }
+    let f_str = compiler.BirFunction {
+        def: 0, always_inline: false, budget: Option.None, overflow: Option.None,
+        params: [], return_type: 2u32, slots: [], reg_types: [1u32, 2u32, 2u32, 4u32], uses_arena: false,
+        fails: Option.None, wired: [], needs: [], call_caps: [],
+        blocks: [compiler.BirBlock { id: 0u32, label: "b", insts: [inst_str], term: compiler.BirTerminator.Return { value: 2u32, origin: Option.None }, loop_origin: Option.None }],
+    }
+    let out2 = ""
+    emit_inst(m, "load", f_str, 0, 0, mut out2, mut pending)?
+    assert out2.contains("blood_rust_runtime::load_u64_le(")
+    assert out2.contains(".as_bytes(), r1)")
+}
+
+test "rust emit: owned buffer pop take and drop preserve cleanup" {
+    let m = compiler.empty_module()
+    m.types = [
+        compiler.BirTypeNode.Buf { elem: 3u32 },
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U64 },
+        compiler.BirTypeNode.Unit,
+        compiler.BirTypeNode.Str,
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U8 },
+        compiler.BirTypeNode.Buf { elem: 4u32 },
+    ]
+    let root0 = compiler.BirPlace { root: 0u32, projections: [] }
+    let drop_op = compiler.BirOp.BufDropFrom { place: root0.clone(), start: 0u32 }
+    let drop_inst = compiler.BirInst { origin: Option.None, ownership: Option.None, op: drop_op, body_start: 0u64, body_len: 0u64 }
+    let f_drop = compiler.BirFunction {
+        def: 0, always_inline: false, budget: Option.None, overflow: Option.None,
+        params: [], return_type: 1u32,
+        slots: [compiler.BirSlot { id: 0u32, name: "items", ty: 0u32, kind: compiler.BirSlotKind.Local }],
+        reg_types: [1u32], uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+        blocks: [compiler.BirBlock { id: 0u32, label: "b", insts: [drop_inst], term: compiler.BirTerminator.Return { value: 0u32, origin: Option.None }, loop_origin: Option.None }],
+    }
+    let pending: Vec<u32> = []
+    let drop_out = ""
+    emit_inst(m, "drop", f_drop, 0, 0, mut drop_out, mut pending)?
+    assert drop_out.contains("(slot0).take().unwrap()")
+    assert drop_out.contains("__blood_buf.truncate(__blood_from as usize)")
+    assert drop_out.contains("drop(__blood_buf)")
+    let take_op = compiler.BirOp.BufGet { dst: 0u32, source: compiler.BirBufRead.Place { place: root0.clone() }, index: 1u32, bounds: compiler.Bounds.Checked, take: true }
+    let take_inst = compiler.BirInst { origin: Option.None, ownership: Option.None, op: take_op, body_start: 0u64, body_len: 0u64 }
+    let f_take = compiler.BirFunction {
+        def: 0, always_inline: false, budget: Option.None, overflow: Option.None,
+        params: [], return_type: 3u32,
+        slots: [compiler.BirSlot { id: 0u32, name: "items", ty: 0u32, kind: compiler.BirSlotKind.Local }],
+        reg_types: [3u32, 1u32], uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+        blocks: [compiler.BirBlock { id: 0u32, label: "b", insts: [take_inst], term: compiler.BirTerminator.Return { value: 0u32, origin: Option.None }, loop_origin: Option.None }],
+    }
+    let take_out = ""
+    emit_inst(m, "take", f_take, 0, 0, mut take_out, mut pending)?
+    assert take_out.contains("as_mut().unwrap()")
+    assert take_out.contains("[__blood_i].take().expect(")
+    let pop_op = compiler.BirOp.BufPop { dst: 0u32, place: root0.clone(), bounds: compiler.Bounds.Checked }
+    let pop_inst = compiler.BirInst { origin: Option.None, ownership: Option.None, op: pop_op, body_start: 0u64, body_len: 0u64 }
+    let f_pop = compiler.BirFunction {
+        def: 0, always_inline: false, budget: Option.None, overflow: Option.None,
+        params: [], return_type: 3u32,
+        slots: [compiler.BirSlot { id: 0u32, name: "items", ty: 0u32, kind: compiler.BirSlotKind.Local }],
+        reg_types: [3u32], uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+        blocks: [compiler.BirBlock { id: 0u32, label: "b", insts: [pop_inst], term: compiler.BirTerminator.Return { value: 0u32, origin: Option.None }, loop_origin: Option.None }],
+    }
+    let pop_out = ""
+    emit_inst(m, "pop", f_pop, 0, 0, mut pop_out, mut pending)?
+    assert pop_out.contains(".pop().expect(")
+    let copy_op = compiler.BirOp.BufCopyBytes { place: root0, at: 0u32, src: Option.None, from: 1u32, count: 1u32, bounds: compiler.Bounds.Checked }
+    let copy_inst = compiler.BirInst { origin: Option.None, ownership: Option.None, op: copy_op, body_start: 0u64, body_len: 0u64 }
+    let f_copy = compiler.BirFunction {
+        def: 0, always_inline: false, budget: Option.None, overflow: Option.None,
+        params: [], return_type: 1u32,
+        slots: [compiler.BirSlot { id: 0u32, name: "items", ty: 0u32, kind: compiler.BirSlotKind.Local }],
+        reg_types: [1u32, 1u32, 1u32], uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+        blocks: [compiler.BirBlock { id: 0u32, label: "b", insts: [copy_inst], term: compiler.BirTerminator.Return { value: 0u32, origin: Option.None }, loop_origin: Option.None }],
+    }
+    let copy_out = ""
+    let rejected = try {
+        emit_inst(m, "copy", f_copy, 0, 0, mut copy_out, mut pending)?
+        false
+    } catch {
+        RustEmitError.Unsupported { message, .. } => message.contains("owns memory")
+        _ => ?
+    }
+    assert rejected
+}
+
+test "rust emit: buffer copy grow and truncate lower to safe blocks" {
+    let m = compiler.empty_module()
+    m.types = [
+        compiler.BirTypeNode.Buf { elem: 1u32 },
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U8 },
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U64 },
+        compiler.BirTypeNode.Unit,
+        compiler.BirTypeNode.Buf { elem: 2u32 },
+        compiler.BirTypeNode.Slice { elem: 1u32 },
+    ]
+    let root0 = compiler.BirPlace { root: 0u32, projections: [] }
+    let copy_op = compiler.BirOp.BufCopyBytes { place: root0.clone(), at: 0u32, src: Option.None, from: 1u32, count: 2u32, bounds: compiler.Bounds.Checked }
+    let copy_inst = compiler.BirInst { origin: Option.None, ownership: Option.None, op: copy_op, body_start: 0u64, body_len: 0u64 }
+    let f_copy = compiler.BirFunction {
+        def: 0, always_inline: false, budget: Option.None, overflow: Option.None,
+        params: [], return_type: 2u32,
+        slots: [compiler.BirSlot { id: 0u32, name: "items", ty: 0u32, kind: compiler.BirSlotKind.Local }],
+        reg_types: [2u32, 2u32, 2u32], uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+        blocks: [compiler.BirBlock { id: 0u32, label: "b", insts: [copy_inst], term: compiler.BirTerminator.Return { value: 0u32, origin: Option.None }, loop_origin: Option.None }],
+    }
+    let pending: Vec<u32> = []
+    let copy_out = ""
+    emit_inst(m, "copy", f_copy, 0, 0, mut copy_out, mut pending)?
+    assert copy_out.contains("blood_rust_runtime::buf_copy_within(")
+    assert copy_out.contains("assert!(r0 <= __blood_len")
+    assert copy_out.contains("0u8); }")
+    let copy_src_op = compiler.BirOp.BufCopyBytes { place: root0.clone(), at: 0u32, src: Option.Some(3u32), from: 1u32, count: 2u32, bounds: compiler.Bounds.Checked }
+    let copy_src_inst = compiler.BirInst { origin: Option.None, ownership: Option.None, op: copy_src_op, body_start: 0u64, body_len: 0u64 }
+    let f_src = compiler.BirFunction {
+        def: 0, always_inline: false, budget: Option.None, overflow: Option.None,
+        params: [], return_type: 2u32,
+        slots: [compiler.BirSlot { id: 0u32, name: "items", ty: 0u32, kind: compiler.BirSlotKind.Local }],
+        reg_types: [2u32, 2u32, 2u32, 5u32], uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+        blocks: [compiler.BirBlock { id: 0u32, label: "b", insts: [copy_src_inst], term: compiler.BirTerminator.Return { value: 0u32, origin: Option.None }, loop_origin: Option.None }],
+    }
+    let src_out = ""
+    emit_inst(m, "copy", f_src, 0, 0, mut src_out, mut pending)?
+    assert src_out.contains("blood_rust_runtime::buf_copy_from(")
+    assert src_out.contains("__blood_src = (*r3.as_ref().unwrap());")
+    let grow_op = compiler.BirOp.BufGrowU8 { place: root0.clone(), used: 0u32, new_cap: 1u32, bounds: compiler.Bounds.Checked }
+    let grow_inst = compiler.BirInst { origin: Option.None, ownership: Option.None, op: grow_op, body_start: 0u64, body_len: 0u64 }
+    let f_grow = compiler.BirFunction {
+        def: 0, always_inline: false, budget: Option.None, overflow: Option.None,
+        params: [], return_type: 2u32,
+        slots: [compiler.BirSlot { id: 0u32, name: "items", ty: 0u32, kind: compiler.BirSlotKind.Local }],
+        reg_types: [2u32, 2u32], uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+        blocks: [compiler.BirBlock { id: 0u32, label: "b", insts: [grow_inst], term: compiler.BirTerminator.Return { value: 0u32, origin: Option.None }, loop_origin: Option.None }],
+    }
+    let grow_out = ""
+    emit_inst(m, "grow", f_grow, 0, 0, mut grow_out, mut pending)?
+    assert grow_out.contains("__blood_buf.resize(__blood_target as usize, 0u8)")
+    assert grow_out.contains("assert!(r0 <= __blood_len")
+    let grow_u64_op = compiler.BirOp.BufGrowU8 { place: root0.clone(), used: 0u32, new_cap: 1u32, bounds: compiler.Bounds.Proved }
+    let grow_u64_inst = compiler.BirInst { origin: Option.None, ownership: Option.None, op: grow_u64_op, body_start: 0u64, body_len: 0u64 }
+    let f_grow_u64 = compiler.BirFunction {
+        def: 0, always_inline: false, budget: Option.None, overflow: Option.None,
+        params: [], return_type: 2u32,
+        slots: [compiler.BirSlot { id: 0u32, name: "items", ty: 4u32, kind: compiler.BirSlotKind.Local }],
+        reg_types: [2u32, 2u32], uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+        blocks: [compiler.BirBlock { id: 0u32, label: "b", insts: [grow_u64_inst], term: compiler.BirTerminator.Return { value: 0u32, origin: Option.None }, loop_origin: Option.None }],
+    }
+    let grow_u64_out = ""
+    emit_inst(m, "grow", f_grow_u64, 0, 0, mut grow_u64_out, mut pending)?
+    assert grow_u64_out.contains("__blood_buf.reserve(__blood_extra as usize)")
+    let trunc_op = compiler.BirOp.BufTruncate { place: root0, len: 0u32 }
+    let trunc_inst = compiler.BirInst { origin: Option.None, ownership: Option.None, op: trunc_op, body_start: 0u64, body_len: 0u64 }
+    let f_trunc = compiler.BirFunction {
+        def: 0, always_inline: false, budget: Option.None, overflow: Option.None,
+        params: [], return_type: 2u32,
+        slots: [compiler.BirSlot { id: 0u32, name: "items", ty: 0u32, kind: compiler.BirSlotKind.Local }],
+        reg_types: [2u32], uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+        blocks: [compiler.BirBlock { id: 0u32, label: "b", insts: [trunc_inst], term: compiler.BirTerminator.Return { value: 0u32, origin: Option.None }, loop_origin: Option.None }],
+    }
+    let trunc_out = ""
+    emit_inst(m, "trunc", f_trunc, 0, 0, mut trunc_out, mut pending)?
+    assert trunc_out.contains("__blood_buf.truncate(r0 as usize)")
+}

@@ -29,6 +29,50 @@ priv fn scalar_like(m: compiler.BirModule, ty: u32) -> bool {
     }
 }
 
+priv fn elem_slot_type(m: compiler.BirModule, elem: u32, item: str) -> str fails { RustEmitError } {
+    if scalar_like(m, elem) {
+        basic_type(m, elem, item)?
+    } else {
+        "Option<${basic_type(m, elem, item)?}>"
+    }
+}
+
+/// Fail-closed ownership check for a type stored in a buffer: copying it bitwise
+/// or cloning it would duplicate an owner.
+priv fn type_owns_heap(m: compiler.BirModule, ty: u32, depth: u64) -> bool {
+    if depth > 32u64 || ty.to_u64() >= m.types.len() { return true }
+    match m.types[ty.to_u64()] {
+        .Unit | .Bool | .Scalar { .. } | .Simd { .. } | .Slice { .. } | .View { .. } | .Mut { .. }
+        | .Fn { .. } | .Closure { .. } => false,
+        .Str | .Buf { .. } | .RuntimeCell { .. } => true,
+        .Tuple { items } => {
+            for t in items { if type_owns_heap(m, t, depth + 1u64) { return true } }
+            false
+        },
+        .Array { elem, .. } => type_owns_heap(m, elem, depth + 1u64),
+        .Struct { def } => match compiler.struct_at(m, def) {
+            .Some(row) => {
+                for f in m.structs[row.to_u64()].fields {
+                    if type_owns_heap(m, f.ty, depth + 1u64) { return true }
+                }
+                false
+            },
+            .None => true,
+        },
+        .Enum { def } => match compiler.enum_at(m, def) {
+            .Some(row) => {
+                for v in m.enums[row.to_u64()].variants {
+                    for f in v.fields {
+                        if type_owns_heap(m, f.ty, depth + 1u64) { return true }
+                    }
+                }
+                false
+            },
+            .None => true,
+        },
+    }
+}
+
 priv fn is_u8_type(m: compiler.BirModule, ty: u32) -> bool {
     if ty.to_u64() >= m.types.len() { return false }
     match m.types[ty.to_u64()] { .Scalar { scalar } => scalar is compiler.BirScalar.U8, _ => false }
@@ -46,7 +90,7 @@ priv fn basic_type(m: compiler.BirModule, ty: u32, item: str) -> str fails { Rus
         .Buf { elem } => if is_u8_type(m, elem) {
             "blood_rust_runtime::Bytes"
         } else {
-            "Vec<${basic_type(m, elem, item)?}>"
+            "Vec<${elem_slot_type(m, elem, item)?}>"
         },
         .Array { elem, len } => "[${basic_type(m, elem, item)?}; ${len}]",
         .Tuple { .. } => "Tuple$ty",
@@ -58,7 +102,7 @@ priv fn basic_type(m: compiler.BirModule, ty: u32, item: str) -> str fails { Rus
 priv fn shared_inner(m: compiler.BirModule, ty: u32, item: str) -> str fails { RustEmitError } {
     match m.types[ty.to_u64()] {
         .Str => "str",
-        .Slice { elem } => "[${basic_type(m, elem, item)?}]",
+        .Slice { elem } => "[${elem_slot_type(m, elem, item)?}]",
         .View { elem } => match m.types[elem.to_u64()] {
             .Str => "str",
             _ => shared_inner(m, elem, item)?,
@@ -71,7 +115,7 @@ priv fn shared_inner(m: compiler.BirModule, ty: u32, item: str) -> str fails { R
 priv fn mut_inner(m: compiler.BirModule, ty: u32, item: str) -> str fails { RustEmitError } {
     match m.types[ty.to_u64()] {
         .Str => basic_type(m, ty, item)?,
-        .Slice { elem } => "[${basic_type(m, elem, item)?}]",
+        .Slice { elem } => "[${elem_slot_type(m, elem, item)?}]",
         .Mut { elem } => match m.types[elem.to_u64()] {
             .Str => "str",
             .Slice { .. } => shared_inner(m, elem, item)?,
@@ -175,7 +219,9 @@ priv fn slot_mut_used(f: compiler.BirFunction, slot: u32) -> bool {
                     }
                 },
                 .BufSlice { place, writable, .. } => if writable && place.root == slot { return true },
-                .BufSet { place, .. } | .BufPush { place, .. } | .StrPush { place, .. } | .BufTruncate { place, .. } | .BufPop { place, .. } => if place.root == slot { return true },
+                .BufGet { source: .Place { place }, take: true, .. } => if place.root == slot { return true },
+                .BufSet { place, .. } | .BufPush { place, .. } | .StrPush { place, .. } | .BufTruncate { place, .. } | .BufPop { place, .. }
+                | .BufDropFrom { place, .. } | .BufCopyBytes { place, .. } | .BufGrowU8 { place, .. } => if place.root == slot { return true },
                 .StorePlace { place, .. } => if place.root == slot && place.projections.len() != 0u64 { return true },
                 _ => ()
             }
@@ -275,6 +321,35 @@ priv fn index_expr(m: compiler.BirModule, f: compiler.BirFunction, base: str, in
     }
 }
 
+priv fn buf_elem_type(m: compiler.BirModule, ty: u32, item: str) -> u32 fails { RustEmitError } {
+    if ty.to_u64() >= m.types.len() { fail RustEmitError.Malformed { item: item.clone(), at: ty.to_u64() } }
+    match m.types[ty.to_u64()] {
+        .Buf { elem } => elem,
+        .Slice { elem } => elem,
+        .View { elem } => if elem.to_u64() < m.types.len() {
+            match m.types[elem.to_u64()] {
+                .Slice { elem: inner } => inner,
+                .Buf { elem: inner } => inner,
+                _ => fail RustEmitError.Unsupported { item: item.clone(), message: "buffer element type" },
+            }
+        } else {
+            fail RustEmitError.Malformed { item: item.clone(), at: elem.to_u64() }
+        },
+        _ => fail RustEmitError.Unsupported { item: item.clone(), message: "buffer operation on a non-buffer place" },
+    }
+}
+
+priv fn buf_elem_optional(m: compiler.BirModule, container_ty: u32, elem_ty: u32) -> bool {
+    if scalar_like(m, elem_ty) || container_ty.to_u64() >= m.types.len() { return false }
+    match m.types[container_ty.to_u64()] {
+        .Buf { .. } | .Slice { .. } => true,
+        .View { elem } => if elem.to_u64() < m.types.len() {
+            match m.types[elem.to_u64()] { .Buf { .. } | .Slice { .. } => true, _ => false }
+        } else { false },
+        _ => false,
+    }
+}
+
 priv fn access_field(m: compiler.BirModule, acc: PlaceAccess, field_idx: u64, field_ty: u32, writable: bool, item: str) -> PlaceAccess fails { RustEmitError } {
     if acc.kind is .Scalar { fail RustEmitError.Unsupported { item: item.clone(), message: "field projection on a scalar" } }
     if writable && (acc.kind is .SharedBox || acc.kind is .SharedDirect) {
@@ -314,10 +389,15 @@ priv fn access_index(m: compiler.BirModule, f: compiler.BirFunction, acc: PlaceA
             .Str | .Struct { .. } | .Enum { .. } | .Buf { .. } | .Array { .. } => ()
             _ => fail RustEmitError.Unsupported { item: item.clone(), message: "index projection with an unsupported owned element" },
         }
+        let optional_elem = buf_elem_optional(m, acc.ty, elem_ty)
         let base = acc.ro
         let ie = index_expr(m, f, base, index, bounds, item)
         let elem = "(${base})[${ie}]"
-        let ro = if writable { "(&mut ${elem})" } else { "(&${elem})" }
+        let ro = if optional_elem {
+            if writable { "(${base})[${ie}].as_mut().unwrap()" } else { "(${base})[${ie}].as_ref().unwrap()" }
+        } else {
+            if writable { "(&mut ${elem})" } else { "(&${elem})" }
+        }
         let kind = if writable { CellKind.MutDirect } else { CellKind.SharedBox }
         return PlaceAccess { ty: elem_ty, kind, cell: elem.clone(), ro, raw: "", indexed_owned: true }
     }
