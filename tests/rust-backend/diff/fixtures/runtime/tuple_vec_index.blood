@@ -1,0 +1,6 @@
+// diff: expect-exit 63
+// Indexing a Vec of tuples borrows the owned tuple projection.
+pub fn main() -> u8 {
+  let items: Vec<(u64, u64)> = [(2u64, 3u64), (5u64, 7u64)]
+  if items[1].0 == 5u64 && items[1].1 == 7u64 { 63 } else { 0 }
+}

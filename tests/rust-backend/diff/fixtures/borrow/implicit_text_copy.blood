@@ -1,0 +1,9 @@
+// diff: expect-exit 62
+// Branching between two borrowed texts into an owned local copies the borrowed bytes.
+priv fn score(s: str, t: str, use_s: bool) -> u64 {
+  let msg = if use_s { s } else { t }
+  msg.len() + msg.byte(0).to_u64()
+}
+pub fn main() -> u8 {
+  if score("abc", "xy", true) == 100u64 && score("abc", "xy", false) == 122u64 { 62 } else { 0 }
+}

@@ -1,0 +1,12 @@
+// diff: expect-exit 66
+// A borrowed optional text copied through a default into an owned local allocates its own bytes.
+pub struct Config {
+  pub theme: Option<str>
+}
+priv fn choose(cfg: Config) -> u64 {
+  let theme = cfg.theme ?? "default"
+  theme.len()
+}
+pub fn main() -> u8 {
+  if choose(Config { theme: .Some("dark") }) == 4u64 && choose(Config { theme: .None }) == 7u64 { 66 } else { 0 }
+}

@@ -1,0 +1,15 @@
+// diff: expect-exit 65
+// An inline fixed array of owned enums can be passed as a borrowed slice.
+pub enum RawArg {
+  U(u32),
+  B
+}
+priv fn first(args: [RawArg]) -> u32 {
+  match args[0] {
+    .U(v) => v,
+    .B => 0u32,
+  }
+}
+pub fn main() -> u8 {
+  if first([RawArg.U(65u32)]) == 65u32 { 65 } else { 0 }
+}

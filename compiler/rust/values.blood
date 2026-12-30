@@ -92,7 +92,7 @@ priv fn basic_type(m: compiler.BirModule, ty: u32, item: str) -> str fails { Rus
         } else {
             "Vec<${elem_slot_type(m, elem, item)?}>"
         },
-        .Array { elem, len } => "[${basic_type(m, elem, item)?}; ${len}]",
+        .Array { elem, len } => "[${elem_slot_type(m, elem, item)?}; ${len}]",
         .Tuple { .. } => "Tuple$ty",
         .Slice { .. } | .View { .. } | .Mut { .. } | .Fn { .. } | .Closure { .. } | .Simd { .. } | .RuntimeCell { .. } =>
             fail RustEmitError.Unsupported { item: item.clone(), message: "type ${type_description(m, ty)}" },
@@ -207,22 +207,46 @@ priv fn reg_kind(m: compiler.BirModule, f: compiler.BirFunction, reg: u32) -> Ce
     }
 }
 
+priv fn args_mut_slot(args: Vec<compiler.BirCallArg>, slot: u32) -> bool {
+    for a in args {
+        if a is .ByPlace { place, convention } {
+            if convention is .Inout && place.root == slot { return true }
+        }
+    }
+    false
+}
+
 priv fn slot_mut_used(f: compiler.BirFunction, slot: u32) -> bool {
     for block in f.blocks {
         for inst in block.insts {
             match inst.op {
-                .Call { args, .. } => {
-                    for a in args {
-                        if a is .ByPlace { place, convention } {
-                            if convention is .Inout && place.root == slot { return true }
-                        }
-                    }
-                },
+                .Call { args, .. } | .CallFn { args, .. } | .CCall { args, .. } => if args_mut_slot(args, slot) { return true },
                 .BufSlice { place, writable, .. } => if writable && place.root == slot { return true },
                 .BufGet { source: .Place { place }, take: true, .. } => if place.root == slot { return true },
-                .BufSet { place, .. } | .BufPush { place, .. } | .StrPush { place, .. } | .BufTruncate { place, .. } | .BufPop { place, .. }
-                | .BufDropFrom { place, .. } | .BufCopyBytes { place, .. } | .BufGrowU8 { place, .. } => if place.root == slot { return true },
+                .BufSet { place, .. } | .BufPush { place, .. } | .BufPushWithinCap { place, .. } | .StrPush { place, .. }
+                | .BufTruncate { place, .. } | .BufPop { place, .. } | .BufDropFrom { place, .. }
+                | .BufCopyBytes { place, .. } | .BufGrowU8 { place, .. } | .StoreLe { place, .. }
+                | .VolatileZero { place } | .CryptoSha256Blocks { state: place, .. }
+                | .CryptoAesCtrXor { dst: place, .. } | .CryptoGhashBlocks { tag: place, .. }
+                | .CryptoSha512Blocks { state: place, .. } | .CryptoSha1Blocks { state: place, .. }
+                => if place.root == slot { return true },
+                .LaneOp { place, .. } => if place is .Some(p) && p.root == slot { return true },
+                .SwapPlaces { a, b } => if a.root == slot || b.root == slot { return true },
                 .StorePlace { place, .. } => if place.root == slot && place.projections.len() != 0u64 { return true },
+                _ => ()
+            }
+        }
+    }
+    false
+}
+
+priv fn slot_has_owned_store(m: compiler.BirModule, f: compiler.BirFunction, slot: u32) -> bool {
+    for block in f.blocks {
+        for inst in block.insts {
+            match inst.op {
+                .StorePlace { place, src } => {
+                    if place.root == slot && place.projections.len() == 0u64 && reg_kind(m, f, src) is .OwnedBox { return true }
+                },
                 _ => ()
             }
         }
@@ -234,11 +258,17 @@ priv fn slot_kind(m: compiler.BirModule, f: compiler.BirFunction, slot: u32) -> 
     for p in f.params {
         if p.slot == slot { return param_kind(m, p) }
     }
-    if !scalar_like(m, f.slots[slot.to_u64()].ty) && slot_borrowed(f, slot) {
+    let ty = f.slots[slot.to_u64()].ty
+    if !scalar_like(m, ty) && slot_borrowed(f, slot) {
+        let view_like = match m.types[ty.to_u64()] {
+            .Mut { .. } | .Slice { .. } | .View { .. } => true,
+            _ => false,
+        }
+        if !view_like && slot_has_owned_store(m, f, slot) { return .OwnedBox }
         if slot_mut_used(f, slot) { return .MutBox }
         return .SharedBox
     }
-    let k = local_kind(m, f.slots[slot.to_u64()].ty)
+    let k = local_kind(m, ty)
     if k is .SharedBox && slot_mut_used(f, slot) { return .MutBox }
     k
 }
@@ -342,9 +372,9 @@ priv fn buf_elem_type(m: compiler.BirModule, ty: u32, item: str) -> u32 fails { 
 priv fn buf_elem_optional(m: compiler.BirModule, container_ty: u32, elem_ty: u32) -> bool {
     if scalar_like(m, elem_ty) || container_ty.to_u64() >= m.types.len() { return false }
     match m.types[container_ty.to_u64()] {
-        .Buf { .. } | .Slice { .. } => true,
+        .Buf { .. } | .Slice { .. } | .Array { .. } => true,
         .View { elem } => if elem.to_u64() < m.types.len() {
-            match m.types[elem.to_u64()] { .Buf { .. } | .Slice { .. } => true, _ => false }
+            match m.types[elem.to_u64()] { .Buf { .. } | .Slice { .. } | .Array { .. } => true, _ => false }
         } else { false },
         _ => false,
     }
@@ -386,7 +416,7 @@ priv fn access_index(m: compiler.BirModule, f: compiler.BirFunction, acc: PlaceA
     }
     if !scalar_like(m, elem_ty) {
         match m.types[elem_ty.to_u64()] {
-            .Str | .Struct { .. } | .Enum { .. } | .Buf { .. } | .Array { .. } => ()
+            .Str | .Struct { .. } | .Enum { .. } | .Tuple { .. } | .Buf { .. } | .Array { .. } => (),
             _ => fail RustEmitError.Unsupported { item: item.clone(), message: "index projection with an unsupported owned element" },
         }
         let optional_elem = buf_elem_optional(m, acc.ty, elem_ty)

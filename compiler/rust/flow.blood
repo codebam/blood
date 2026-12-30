@@ -4,13 +4,6 @@ priv fn function_name(m: compiler.BirModule, def: u32) -> str {
     if m.entry == def { "__blood_entry" } else { "blood_fn_$def" }
 }
 
-priv fn static_str_reg(m: compiler.BirModule, f: compiler.BirFunction, reg: u32) -> bool {
-    match f.counted {
-        .Some(own) => compiler.reg_is_static_str(m, f, own, reg),
-        .None => false,
-    }
-}
-
 priv fn ref_from_reg_for_param(m: compiler.BirModule, f: compiler.BirFunction, reg: u32, pty: u32, item: str) -> str fails { RustEmitError } {
     match m.types[pty.to_u64()] {
         .Str | .View { .. } => reg_text_ref(m, f, reg, item)?,
@@ -310,7 +303,7 @@ priv fn load_place_expr(m: compiler.BirModule, f: compiler.BirFunction, place: c
             .OwnedBox | .SharedBox | .SharedDirect => {
                 // Copy is explicit in the ownership plan. Clone the referent,
                 // not the reference; cloning &str would not produce a String.
-                if m.types[acc.ty.to_u64()] is .Str { return "blood_rust_runtime::Text::from(${acc.ro})" }
+                if m.types[dst_ty.to_u64()] is .Str && (m.types[acc.ty.to_u64()] is .Str || compiler.is_view_str(m, acc.ty)) { return "blood_rust_runtime::Text::from(${acc.ro})" }
                 if scalar_enum_type(m, acc.ty) { return "*(${acc.ro})" }
                 return "(*(${acc.ro})).clone()"
             },
@@ -354,7 +347,7 @@ priv fn owned_elem_value(m: compiler.BirModule, f: compiler.BirFunction, reg: u3
     match m.types[elem_ty.to_u64()] {
         .Str => match k {
             .OwnedBox => if dead { "r$reg.take().unwrap()" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "implicit copy of an owned value" } },
-            .SharedBox => if static_str_reg(m, f, reg) { "blood_rust_runtime::Text::from(${reg_text_ref(m, f, reg, item)?})" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "implicit copy of borrowed text into an owner" } },
+            .SharedBox => "blood_rust_runtime::Text::from(${reg_text_ref(m, f, reg, item)?})",
             _ => fail RustEmitError.Unsupported { item: item.clone(), message: "owned container element operand" },
         },
         _ => match k {
@@ -459,7 +452,7 @@ priv fn emit_inst(m: compiler.BirModule, item: str, f: compiler.BirFunction, bi:
                     if dead_register(m, f, bi, ii, src) { "r$src.take().unwrap()" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "implicit copy of an owned value" } }
                 } else if sk is .SharedBox {
                     match m.types[dest_ty.to_u64()] {
-                        .Str => if static_str_reg(m, f, src) { "blood_rust_runtime::Text::from(${reg_text_ref(m, f, src, item)?})" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "implicit copy of borrowed text into an owner" } },
+                        .Str => "blood_rust_runtime::Text::from(${reg_text_ref(m, f, src, item)?})",
                         _ => fail RustEmitError.Unsupported { item: item.clone(), message: "owned store from a borrowed view" },
                     }
                 } else {
@@ -473,7 +466,7 @@ priv fn emit_inst(m: compiler.BirModule, item: str, f: compiler.BirFunction, bi:
                     if dead_register(m, f, bi, ii, src) { "r$src.take().unwrap()" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "implicit copy of an owned value" } }
                 } else if sk is .SharedBox {
                     match m.types[dest_ty.to_u64()] {
-                        .Str => if static_str_reg(m, f, src) { "blood_rust_runtime::Text::from(${reg_text_ref(m, f, src, item)?})" } else { fail RustEmitError.Unsupported { item: item.clone(), message: "implicit copy of borrowed text into an owner" } },
+                        .Str => "blood_rust_runtime::Text::from(${reg_text_ref(m, f, src, item)?})",
                         _ => fail RustEmitError.Unsupported { item: item.clone(), message: "owned store from a borrowed view" },
                     }
                 } else {
@@ -730,11 +723,15 @@ priv fn emit_inst(m: compiler.BirModule, item: str, f: compiler.BirFunction, bi:
         },
         .MakeTuple { dst, ty, elems } => {
             match m.types[ty.to_u64()] {
-                .Array { .. } => {
+                .Array { elem, .. } => {
                     let raw = "["
                     for r in elems {
-                        if !scalar_like(m, f.reg_types[r.to_u64()]) { fail RustEmitError.Unsupported { item: item.clone(), message: "array of owned values" } }
-                        raw.push("r${r}, ")
+                        if scalar_like(m, elem) {
+                            raw.push("r${r}, ")
+                        } else {
+                            let ev = owned_elem_value(m, f, r, elem, dead_register(m, f, bi, ii, r), item)?
+                            raw.push("Some(${ev}), ")
+                        }
                     }
                     raw.push("]")
                     write_reg_expr(f, m, dst, raw, mut out)

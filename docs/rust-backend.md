@@ -84,8 +84,9 @@ status argument. The application cannot pass a pointer or choose a C symbol.
   `Vec<u8>`), `buf<T>`/`Vec<T>` and `[T; N]`/`[T]` with scalar-like elements, including
   length, indexing, mutation, growth, truncation, sub-slices and checked little-endian
   `u32`/`u64` loads (`std.bytes.load_u32_le` / `std.bytes.load_u64_le`). Owned
-  elements are stored in Rust `Option<T>` buffer slots so consuming iteration can move
-  each item out, and `buf_drop_from` releases the remaining items and frees the block.
+  elements are stored in Rust `Option<T>` buffer and fixed-array slots so consuming
+  iteration can move each item out, fixed-array literals of owned values lend their
+  elements by index, and `buf_drop_from` releases the remaining items and frees the block.
   Non-owning elements support `buf_copy_bytes` (`copy_from_slice` / `copy_from_str` /
   `copy_within`), `buf_grow_u8` and `buf_truncate`; `std.Box.into_inner` lowers
   through `buf_pop` and `buf_drop_from`. The `runtime` fixtures cover the byte-buffer,
@@ -93,7 +94,9 @@ status argument. The application cannot pass a pointer or choose a C symbol.
 - **Ownership and borrows:** read parameters lower to `&T` / `&str` / `&[T]`, mutable
   parameters to `&mut`, and `move` parameters own their value. Explicit `.clone()` copies
   owners. Returned views and borrowed returns get explicit `<'a>` lifetimes derived from
-  BIR return origins; returns that escape local storage are refused.
+  BIR return origins; returns that escape local storage are refused. Borrowed matches and
+  pattern bindings keep shared loan cells for heap-bearing payloads and stage storable
+  copied payloads in owned slot cells.
 - **Typed failures and static services:** `fails { ... }` rows lower to generated Rust
   error enums with `fail`, `?`, `try`/`catch` and `??`; `needs` calls resolved statically
   through `provide` and layers are specialized, including layer swaps and nested needs.
@@ -113,15 +116,16 @@ status argument. The application cannot pass a pointer or choose a C symbol.
   status (or unit) is the MVP observation channel, so programs do not print.
 - **Owned elements in containers:** buffers and slices of owned elements support
   indexed borrows and explicit clones, pushed/set items, consuming iteration and drop. Fills
-  and repeats of owned elements, fixed arrays of owned elements, moving out of an indexed
-  owned element (rather than consuming the whole buffer), buffer copies over owning
-  elements, and const buffer sources are refused.
+  and repeats of owned elements, moving out of an indexed owned element (rather than
+  consuming the whole buffer), buffer copies over owning elements, and const buffer sources
+  are refused. Fixed-array literals of owned elements lower through optional element slots.
 - **Nominal restrictions:** structs with explicit `@repr`, linear resources or interior
   mutability, and recursive, linear, repr or grouped enums, are refused.
 - **Strict ownership lowering:** implicit copies of owned values, moves from borrowed
   places, mutation through shared borrows, and owned stores from arbitrary borrowed views
-  are refused rather than silently cloned. Use explicit `.clone()` (or pass the owner by
-  `move`). Static string literals can initialize owned `str`.
+  are refused rather than silently cloned. Borrowed text copied into an owned `str`
+  lowers to an explicit `Text::from` copy. Use explicit `.clone()` (or pass the owner by
+  `move`).
 - **No std library beyond lowered operations:** only operations the MVP lowers are
   available; ordinary std functions that do not reduce to these BIR operations are
   rejected. Generated Rust may emit harmless `rustc` warnings (unused helpers, unreachable

@@ -1,0 +1,18 @@
+// diff: expect-exit 61
+// Matching a read enum payload without derives must not store through a borrowed slot.
+pub struct Inner {
+  pub w: u32
+}
+pub enum MyOpt {
+  Some(Inner),
+  None
+}
+priv fn pick(o: MyOpt) -> u32 {
+  match o {
+    .Some(sc) => sc.w,
+    .None => 0u32,
+  }
+}
+pub fn main() -> u8 {
+  if pick(.Some(Inner { w: 61u32 })) == 61u32 && pick(.None) == 0u32 { 61 } else { 0 }
+}

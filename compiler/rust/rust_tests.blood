@@ -883,3 +883,101 @@ test "rust emit: buffer copy grow and truncate lower to safe blocks" {
     emit_inst(m, "trunc", f_trunc, 0, 0, mut trunc_out, mut pending)?
     assert trunc_out.contains("__blood_buf.truncate(r0 as usize)")
 }
+
+test "rust emit: borrowed enum match stages owned values in slot cells" {
+    provide { std.os.Libc } {
+        let src = "namespace rp;
+struct Inner { pub w: u32 }
+enum MyOpt { Some(Inner), None }
+fn f(x: MyOpt) -> u32 { match x { .Some(sc) => sc.w, .None => 0u32 } }
+fn main() -> u8 { if f(.Some(Inner { w: 3u32 })) == 3 { 7 } else { 0 } }
+"
+        let target = blood.drive_core.host_target_triple()
+        let prog = close_sample([("src/main.blood", src)], "rp.main", target)?
+        let text = emit_rust_source(prog)?
+        assert text.contains("slot1: Option<")
+        assert !text.contains("slot1: Option<&")
+        assert text.contains("slot2: Option<")
+        assert !text.contains("slot2: Option<&")
+        assert text.contains(".take().unwrap()")
+    }
+}
+
+test "rust emit: fixed arrays of owned tuples borrow optional element slots" {
+    provide { std.os.Libc } {
+        let src = "namespace rp;
+fn f() -> u32 { let arr: [(u32, u32); 2] = [(1u32, 2u32), (3u32, 4u32)]; arr[1].0 }
+fn main() -> u8 { if f() == 3u32 { 7 } else { 0 } }
+"
+        let target = blood.drive_core.host_target_triple()
+        let prog = close_sample([("src/main.blood", src)], "rp.main", target)?
+        let text = emit_rust_source(prog)?
+        assert text.contains("[Option<")
+        assert text.contains("Some(")
+        assert text.contains(".as_ref().unwrap()")
+    }
+}
+
+test "rust emit: fixed arrays of owned enums lend optional element slices" {
+    provide { std.os.Libc } {
+        let src = "namespace rp;
+enum RawArg { U(u32), B }
+fn g(args: [RawArg]) -> u32 { 1u32 }
+fn f() -> u32 { g([RawArg.U(3u32)]); 0u32 }
+fn main() -> u8 { if f() == 0u32 { 7 } else { 0 } }
+"
+        let target = blood.drive_core.host_target_triple()
+        let prog = close_sample([("src/main.blood", src)], "rp.main", target)?
+        let text = emit_rust_source(prog)?
+        assert text.contains("[Option<")
+        assert text.contains(".as_ref().unwrap()")
+    }
+}
+
+test "rust emit: storing borrowed text in an owned slot copies into Text::from" {
+    let m = compiler.empty_module()
+    m.types = [.Unit, .Str]
+    let place = compiler.BirPlace { root: 0u32, projections: [] }
+    let inst = compiler.BirInst {
+        origin: .None, ownership: .None,
+        op: compiler.BirOp.StorePlace { place, src: 1u32 }, body_start: 0u64, body_len: 0u64,
+    }
+    let own = compiler.FnOwnership {
+        regs: [compiler.RcFlags { borrowed: true, needs_zero: false }, compiler.RcFlags { borrowed: true, needs_zero: false }],
+        slots: [compiler.RcFlags { borrowed: false, needs_zero: false }],
+        blocks: [],
+    }
+    let f = compiler.BirFunction {
+        counted: .Some(own), def: 0, always_inline: false, budget: .None, overflow: .None,
+        params: [], return_type: 0u32,
+        slots: [compiler.BirSlot { id: 0u32, name: "msg", ty: 1u32, kind: .Local }],
+        reg_types: [1u32, 1u32], uses_arena: false, fails: .None, wired: [], needs: [], call_caps: [],
+        blocks: [compiler.BirBlock { id: 0u32, label: "b", insts: [inst], term: .Return { value: 0u32, origin: .None }, loop_origin: .None }],
+    }
+    let out = ""
+    let pending: Vec<u32> = []
+    emit_inst(m, "t", f, 0, 0, mut out, mut pending)?
+    assert out.contains("blood_rust_runtime::Text::from((*r1.as_ref().unwrap()))")
+}
+
+test "rust emit: slice locals written by stores or calls become mutable borrows" {
+    let m = compiler.empty_module()
+    m.types = [.Unit, .Scalar { scalar: .U8 }, .Slice { elem: 1u32 }]
+    let root0 = compiler.BirPlace { root: 0u32, projections: [] }
+    let store = compiler.BirInst {
+        origin: .None, ownership: .None,
+        op: compiler.BirOp.StoreLe { place: root0, width: .U64, value: 1u32, index: 2u32, bounds: .Proved },
+        body_start: 0u64, body_len: 0u64,
+    }
+    let own = compiler.FnOwnership {
+        regs: [], slots: [compiler.RcFlags { borrowed: true, needs_zero: false }], blocks: [],
+    }
+    let f = compiler.BirFunction {
+        counted: .Some(own), def: 0, always_inline: false, budget: .None, overflow: .None,
+        params: [], return_type: 0u32,
+        slots: [compiler.BirSlot { id: 0u32, name: "buf", ty: 2u32, kind: .Local }],
+        reg_types: [1u32, 1u32, 1u32], uses_arena: false, fails: .None, wired: [], needs: [], call_caps: [],
+        blocks: [compiler.BirBlock { id: 0u32, label: "b", insts: [store], term: .Return { value: 0u32, origin: .None }, loop_origin: .None }],
+    }
+    assert slot_kind(m, f, 0u32) is CellKind.MutBox
+}
