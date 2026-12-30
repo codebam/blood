@@ -1230,3 +1230,90 @@ test "rust emit: scalar rotations and leading zeros emit integer intrinsics" {
     let rl = binary_expr(m, f, 0u32, compiler.BirBinOp.RotateLeft, 1u32, 2u32, "t")?
     assert rl == "r1.rotate_left(r2 as u32)"
 }
+
+test "rust emit: closures capture borrowed, mutable and owned-free values safely" {
+    provide { std.os.Libc } {
+        let src = "namespace rp;
+struct Box2 { total: u64, skip: u64 }
+fn twice(cb: u64 -> u64) -> u64 { cb(cb(1u64)) }
+fn count_items(mut b: Box2, keep: u64 -> bool) -> u64 {
+    let n = 0u64
+    for i in 0u64..b.total {
+        if keep(i) { n = n + 1u64 }
+    }
+    n
+}
+pub fn main() -> u8 {
+    let total = 0u64
+    let a = twice { x => { total = total + x; total } }
+    let b = Box2 { total: 3u64, skip: 2u64 }
+    let c = count_items(mut b, { id => id != b.skip })
+    if a == 2u64 && total == 2u64 && c == 2u64 { 1u8 } else { 0u8 }
+}
+"
+        let target = blood.drive_core.host_target_triple()
+        let prog = close_sample([("src/main.blood", src)], "rp.main", target)?
+        let text = emit_rust_source(prog)?
+        assert text.contains("#![forbid(unsafe_code)]")
+        assert text.contains("enum C")
+        assert text.contains("std::rc::Rc<C")
+        assert text.contains("fn call<'b>(&'b self")
+        assert text.contains("std::cell::RefCell<")
+        assert text.contains("fn as_fn(&self)")
+        assert text.contains("__blood_recv")
+    }
+}
+
+test "rust emit: function values use fn pointers and closure coercions" {
+    let m = compiler.empty_module()
+    let p = compiler.BirFnParam { ty: 0u32, convention: compiler.ParamConvention.Read }
+    m.types = [
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U64 }, // 0
+        compiler.BirTypeNode.Fn { params: [p], ret: 0u32 }, // 1
+        compiler.BirTypeNode.Closure { params: [p], ret: 0u32, forwards_fails: false }, // 2
+        compiler.BirTypeNode.Fn { params: [], ret: 0u32 }, // 3
+        compiler.BirTypeNode.Closure { params: [], ret: 0u32, forwards_fails: false }, // 4
+    ]
+    assert basic_type(m, 1u32, "t")? == "fn(u64, ) -> u64"
+    assert basic_type(m, 2u32, "t")? == "std::rc::Rc<C2<'_>>"
+    assert closure_rust_type(m, 2u32, "'a", "t")? == "std::rc::Rc<C2<'a>>"
+    assert field_storage_type(m, 1u32, "t")? == "Option<fn(u64, ) -> u64>"
+    let f = compiler.BirFunction {
+        def: 0, always_inline: false, budget: .None, overflow: .None,
+        params: [], return_type: 0u32, slots: [],
+        reg_types: [4u32, 3u32, 2u32, 1u32], uses_arena: false, fails: .None, wired: [], needs: [], call_caps: [], blocks: [],
+    }
+    assert call_fn_expr(m, f, 0u32, [], "t")? == "r0.as_ref().unwrap().call()"
+    assert call_fn_expr(m, f, 1u32, [], "t")? == "((*r1.as_ref().unwrap()))()"
+    let fn_formal = compiler.BirParam { name: "", slot: 0u32, ty: 1u32, convention: .Read }
+    let closure_arg = compiler.BirCallArg.ByValue { reg: 2u32, convention: .Read }
+    let to_fn = arg_expr_for_param(m, f, closure_arg, fn_formal, "t")?
+    assert to_fn.contains("as_fn()")
+    let closure_formal = compiler.BirParam { name: "", slot: 0u32, ty: 2u32, convention: .Read }
+    let fn_arg = compiler.BirCallArg.ByValue { reg: 3u32, convention: .Read }
+    let to_closure = arg_expr_for_param(m, f, fn_arg, closure_formal, "t")?
+    assert to_closure.contains("__BloodFn")
+    let variants: Vec<ClosureVariantInfo> = [
+        ClosureVariantInfo { sig: 2u32, code: 7u32, caps: [compiler.BirParam { name: "", slot: 0u32, ty: 0u32, convention: .Read }] },
+        ClosureVariantInfo { sig: 2u32, code: 8u32, caps: [compiler.BirParam { name: "", slot: 0u32, ty: 0u32, convention: .Inout }] },
+    ]
+    let enum_out = ""
+    emit_closure_enum(m, 2u32, variants, mut enum_out)?
+    assert enum_out.contains("enum C2<'a> {")
+    assert enum_out.contains("V7 { c0: &'a u64,")
+    assert enum_out.contains("V8 { c0: std::cell::RefCell<&'a mut u64>,")
+    assert enum_out.contains("fn call<'b>(&'b self, arg0: u64) -> u64")
+    assert enum_out.contains("fn as_fn(&self) -> fn(u64, ) -> u64")
+    assert enum_out.contains("__BloodFn")
+    assert enum_out.contains("borrow_mut()")
+    assert enum_out.contains("unreachable!(\"closure\")")
+    m.types.push(compiler.BirTypeNode.Closure { params: [], ret: 0u32, forwards_fails: true })
+    let fwd = try {
+        let _ = closure_rust_type(m, 5u32, "", "t")?
+        false
+    } catch {
+        RustEmitError.Unsupported { message, .. } => message.contains("forwarding closure")
+        _ => ?
+    }
+    assert fwd
+}

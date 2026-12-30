@@ -113,31 +113,36 @@ priv fn basic_type(m: compiler.BirModule, ty: u32, item: str) -> str fails { Rus
             let ln = scalar_type_name(lane) ?? fail RustEmitError.Unsupported { item: item.clone(), message: "type ${compiler.scalar_spelling(lane)}" }
             "[$ln; $width]"
         },
-        .Slice { .. } | .View { .. } | .Mut { .. } | .Fn { .. } | .Closure { .. } | .RuntimeCell { .. } =>
+        .Fn { params, ret } => fn_pointer_type(m, params, ret, item)?,
+        .Closure { .. } => closure_rust_type(m, ty, "", item)?,
+        .Slice { .. } | .View { .. } | .Mut { .. } | .RuntimeCell { .. } =>
             fail RustEmitError.Unsupported { item: item.clone(), message: "type ${type_description(m, ty)}" },
     }
 }
 
-priv fn shared_inner(m: compiler.BirModule, ty: u32, item: str) -> str fails { RustEmitError } {
+priv fn shared_inner(m: compiler.BirModule, ty: u32, lifetime: str, item: str) -> str fails { RustEmitError } {
     match m.types[ty.to_u64()] {
+        .Closure { .. } => closure_rust_type(m, ty, lifetime, item)?,
         .Str => "str",
         .Slice { elem } => "[${elem_slot_type(m, elem, item)?}]",
         .View { elem } => match m.types[elem.to_u64()] {
             .Str => "str",
-            _ => shared_inner(m, elem, item)?,
+            _ => shared_inner(m, elem, lifetime, item)?,
         },
-        .Mut { elem } => shared_inner(m, elem, item)?,
+        .Mut { elem } => shared_inner(m, elem, lifetime, item)?,
         _ => basic_type(m, ty, item)?,
     }
 }
 
-priv fn mut_inner(m: compiler.BirModule, ty: u32, item: str) -> str fails { RustEmitError } {
+priv fn mut_inner(m: compiler.BirModule, ty: u32, lifetime: str, item: str) -> str fails { RustEmitError } {
     match m.types[ty.to_u64()] {
+        .Closure { .. } => closure_rust_type(m, ty, lifetime, item)?,
         .Str => basic_type(m, ty, item)?,
         .Slice { elem } => "[${elem_slot_type(m, elem, item)?}]",
         .Mut { elem } => match m.types[elem.to_u64()] {
             .Str => "str",
-            .Slice { .. } => shared_inner(m, elem, item)?,
+            .Slice { .. } => shared_inner(m, elem, lifetime, item)?,
+            .Closure { .. } => closure_rust_type(m, elem, lifetime, item)?,
             _ => basic_type(m, elem, item)?,
         },
         _ => basic_type(m, ty, item)?,
@@ -147,9 +152,9 @@ priv fn mut_inner(m: compiler.BirModule, ty: u32, item: str) -> str fails { Rust
 priv fn rust_ref(m: compiler.BirModule, ty: u32, lifetime: str, mutable: bool, item: str) -> str fails { RustEmitError } {
     let lt = if lifetime == "" { "" } else { "${lifetime} " }
     if mutable {
-        "&${lt}mut ${mut_inner(m, ty, item)?}"
+        "&${lt}mut ${mut_inner(m, ty, lifetime, item)?}"
     } else {
-        "&${lt}${shared_inner(m, ty, item)?}"
+        "&${lt}${shared_inner(m, ty, lifetime, item)?}"
     }
 }
 
@@ -412,7 +417,7 @@ priv fn access_field(m: compiler.BirModule, acc: PlaceAccess, field_idx: u64, fi
         return PlaceAccess { ty: field_ty, kind: CellKind.Scalar, cell: field_cell.clone(), ro, raw: field_cell, indexed_owned: false }
     }
     match m.types[field_ty.to_u64()] {
-        .Struct { .. } | .Tuple { .. } | .Enum { .. } | .Str | .Buf { .. } | .Array { .. } => {
+        .Struct { .. } | .Tuple { .. } | .Enum { .. } | .Str | .Buf { .. } | .Array { .. } | .Fn { .. } => {
             let ro = if writable {
                 "(${field_cell}).as_mut().unwrap()"
             } else {
@@ -420,6 +425,7 @@ priv fn access_field(m: compiler.BirModule, acc: PlaceAccess, field_idx: u64, fi
             }
             PlaceAccess { ty: field_ty, kind: CellKind.OwnedBox, cell: field_cell, ro, raw: "", indexed_owned: false }
         },
+        .Closure { .. } => fail RustEmitError.Unsupported { item: item.clone(), message: "stored closure field" },
         _ => fail RustEmitError.Unsupported { item: item.clone(), message: "reference field" },
     }
 }
@@ -435,7 +441,7 @@ priv fn access_index(m: compiler.BirModule, f: compiler.BirFunction, acc: PlaceA
     }
     if !scalar_like(m, elem_ty) {
         match m.types[elem_ty.to_u64()] {
-            .Str | .Struct { .. } | .Enum { .. } | .Tuple { .. } | .Buf { .. } | .Array { .. } => (),
+            .Str | .Struct { .. } | .Enum { .. } | .Tuple { .. } | .Buf { .. } | .Array { .. } | .Fn { .. } => (),
             _ => fail RustEmitError.Unsupported { item: item.clone(), message: "index projection with an unsupported owned element" },
         }
         let optional_elem = buf_elem_optional(m, acc.ty, elem_ty)
@@ -572,7 +578,7 @@ priv fn reg_take_raw(m: compiler.BirModule, f: compiler.BirFunction, reg: u32, i
 }
 priv fn dead_register(m: compiler.BirModule, f: compiler.BirFunction, bi: u64, ii: u64, reg: u32) -> bool {
     if scalar_like(m, f.reg_types[reg.to_u64()]) { return false }
-    if f.counted is .Some(counted) && compiler.can_move_reg(counted, counted.blocks[bi].insts[ii], reg) { return true }
+    if f.counted is .Some(counted) && bi < counted.blocks.len() && ii < counted.blocks[bi].insts.len() && compiler.can_move_reg(counted, counted.blocks[bi].insts[ii], reg) { return true }
     compiler.can_take_plain_register(f, bi, ii, reg)
 }
 
@@ -723,7 +729,8 @@ priv fn scalar_enum_type(m: compiler.BirModule, ty: u32) -> bool {
 priv fn field_storage_type(m: compiler.BirModule, ty: u32, item: str) -> str fails { RustEmitError } {
     if scalar_like(m, ty) { return basic_type(m, ty, item)? }
     match m.types[ty.to_u64()] {
-        .Struct { .. } | .Tuple { .. } | .Enum { .. } | .Str | .Buf { .. } | .Array { .. } => "Option<${basic_type(m, ty, item)?}>",
+        .Struct { .. } | .Tuple { .. } | .Enum { .. } | .Str | .Buf { .. } | .Array { .. } | .Fn { .. } => "Option<${basic_type(m, ty, item)?}>",
+        .Closure { .. } => fail RustEmitError.Unsupported { item: item.clone(), message: "stored closure field" },
         _ => fail RustEmitError.Unsupported { item: item.clone(), message: "reference field" },
     }
 }
@@ -786,6 +793,14 @@ enum E$def {
             },
             .Array { elem, .. } | .Buf { elem } | .Slice { elem } | .View { elem } => {
                 if !types.contains(elem) { types.push(elem) }
+            },
+            .Fn { params, ret } => {
+                for p in params { if !types.contains(p.ty) { types.push(p.ty) } }
+                if !types.contains(ret) { types.push(ret) }
+            },
+            .Closure { params, ret, .. } => {
+                for p in params { if !types.contains(p.ty) { types.push(p.ty) } }
+                if !types.contains(ret) { types.push(ret) }
             },
             _ => (),
         }

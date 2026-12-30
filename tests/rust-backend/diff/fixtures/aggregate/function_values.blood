@@ -1,0 +1,20 @@
+// diff: expect-exit 72
+// Function values lower to Rust fn pointers; non-capturing closures and named fns coerce at call boundaries.
+fn inc(x: u64) -> u64 { x + 1u64 }
+fn apply(x: u64, f: fn(u64) -> u64) -> u64 { f(x) }
+fn apply_cb(x: u64, f: u64 -> u64) -> u64 { f(x) }
+struct Job { run: fn(u64) -> u64 }
+fn make() -> fn(u64) -> u64 { { x => x + 3u64 } }
+pub fn main() -> u8 {
+  let a: fn(u64) -> u64 = { x => x + 2u64 }
+  let b = apply(40u64, a)
+  let c = apply(1u64, inc)
+  let d = apply_cb(2u64, inc)
+  let e = apply_cb(2u64, { x => x * 3u64 })
+  let job = Job { run: { y => y + 4u64 } }
+  let run = job.run
+  let f = run(1u64)
+  let m = make()
+  let g = m(2u64)
+  if b == 42u64 && c == 2u64 && d == 3u64 && e == 6u64 && f == 5u64 && g == 5u64 { 72u8 } else { 0u8 }
+}

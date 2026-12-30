@@ -145,14 +145,18 @@ priv fn emit_borrow_clears(m: compiler.BirModule, f: compiler.BirFunction, live:
     let base = f.slots.len().to_u32()
     for i in 0..f.slots.len() {
         let k = slot_kind(m, f, i.to_u32())
-        if (k is .SharedBox || k is .MutBox) && !live.contains(i.to_u32()) {
+        let drop = (k is .SharedBox || k is .MutBox)
+            || (k is .OwnedBox && is_closure_ty(m, f.slots[i].ty))
+        if drop && !live.contains(i.to_u32()) {
             out.push("    slot$i = None;
 ")
         }
     }
     for j in 0..f.reg_types.len() {
         let k = reg_kind(m, f, j.to_u32())
-        if (k is .SharedBox || k is .MutBox) && !live.contains(base + j.to_u32()) {
+        let drop = (k is .SharedBox || k is .MutBox)
+            || (k is .OwnedBox && is_closure_ty(m, f.reg_types[j]))
+        if drop && !live.contains(base + j.to_u32()) {
             out.push("    r$j = None;
 ")
         }

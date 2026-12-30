@@ -121,6 +121,19 @@ status argument. The application cannot pass a pointer or choose a C symbol.
   BIR return origins; returns that escape local storage are refused. Borrowed matches and
   pattern bindings keep shared loan cells for heap-bearing payloads and stage storable
   copied payloads in owned slot cells.
+- **Closures and function values:** capturing closures (`A -> B`) lower to a shared `Rc` enum per
+  canonical signature whose variants store their capture environments: read captures borrow `&T`,
+  mutable captures use `RefCell<&mut T>` for `&mut` accesses, and non-owning `move` captures
+  clone or copy their value (moving an owning heap value into a closure is refused). Function
+  values (`fn(A) -> B`) lower to Rust `fn(...) -> ...` pointers in `Option<fn...>` registers
+  and struct fields; named functions and non-capturing closures coerce to `fn` values and `fn`
+  values can coerce to closure parameters. When a mutable receiver call has a closure capturing
+  the receiver root, the receiver is cloned into a temporary and written back after the closure
+  is dropped so safe Rust never aliases `&mut` with the shared capture. Capturing closures are
+  non-escaping: returned capturing closures, stored closure fields and adapted fails-forwarding
+  closures are refused with explicit diagnostics. The `runtime/closures` and
+  `aggregate/function_values` fixtures cover closure captures, higher-order calls and function
+  pointers.
 - **Typed failures and static services:** `fails { ... }` rows lower to generated Rust
   error enums with `fail`, `?`, `try`/`catch` and `??`; `needs` calls resolved statically
   through `provide` and layers are specialized, including layer swaps and nested needs.
@@ -128,12 +141,11 @@ status argument. The application cannot pass a pointer or choose a C symbol.
 ## Limitations
 
 - **No `f16`:** `f16` types, literals, casts and SIMD lanes are refused; use `f32`/`f64`.
-- **Unsupported language features:** closures, function values,
-  general arena allocation, runtime cells, threads/tasks, general FFI, `@budget`/contracts,
-  and host I/O or `std.sys` services (including `Stdio`) are outside the MVP. A rejected
-  foreign call (`CCall`) reports the C symbol and the calling Blood item. The
-  `unsupported` fixture group keeps required rejections for closures, a fallible
-  Stdio-dependent float program, `Map` lookups and a tuple program requiring Stdio; any BIR
+- **Unsupported language features:** general arena allocation, runtime cells, threads/tasks,
+  general FFI, `@budget`/contracts, and host I/O or `std.sys` services (including `Stdio`)
+  are outside the MVP. A rejected foreign call (`CCall`) reports the C symbol and the calling
+  Blood item. The `unsupported` fixture group keeps required rejections for fallible
+  Stdio-dependent programs (an `f64` program, `Map` lookups and a tuple program); any BIR
   operation or type outside the implemented list fails emission with an explicit
   unsupported diagnostic.
 - **Entry command shape:** `main` must take no parameters and return `u8` or `()`. An

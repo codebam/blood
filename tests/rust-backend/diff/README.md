@@ -33,13 +33,13 @@ Fixtures are standalone .blood scripts under fixtures/, one directory per group:
 |---|---|
 | scalar | u64 and i64 arithmetic, comparisons, booleans, entry exit status, bit intrinsics, SIMD lanes/masks, float lane math |
 | control | if/else arms, stateful loops, while loops, direct/nested calls |
-| aggregate | owned structs, enum payloads and consuming matches |
+| aggregate | owned structs, enum payloads, consuming matches and function values |
 | effects | fails sets, fail, catch, ?? defaults, needs propagation |
 | borrow | slice read borrows, mut borrows, move and clone |
-| runtime | Vec growth/iteration, string interpolation, Option, fixed arrays |
+| runtime | Vec growth/iteration, string interpolation, Option, fixed arrays, closures |
 | unsupported | valid native Blood the Rust backend must explicitly reject |
 
-Current examples: closures, a Stdio-dependent float program, Map lookups and tuples.
+Current examples: a Stdio-dependent float program, Map lookups and tuples.
 
 All supported fixtures use exit statuses as result oracles so they do not require Stdio
 or string formatting. All fixtures must have deterministic stdout/stderr (which may be
@@ -58,10 +58,10 @@ this lets later work add expected-rejection cases inside its own group directory
 Fixture source files are run as standalone scripts with no package/workspace membership
 required.
 
-The unsupported group holds valid Blood programs (for example closures, a
-Stdio-dependent float program, Map lookups and tuples) that exercise native behavior but
-are expected to be rejected by the Rust emitter. Native mode still runs and validates
-them like any other fixture.
+The unsupported group holds valid Blood programs (for example a Stdio-dependent float
+program, Map lookups and tuples) that exercise native behavior but are expected to be
+rejected by the Rust emitter; closure and function-value fixtures live in the `runtime` and
+`aggregate` groups. Native mode still runs and validates every fixture like any other.
 
 Use --groups (comma-separated) and --only (exact name, group/name or shell glob; repeatable
 and comma-separated) to narrow the run. Selecting zero fixtures always fails with exit 2

@@ -1,0 +1,24 @@
+// diff: expect-exit 61
+// Capturing closures lower to shared enum capture environments with mutable RefCell cells.
+struct Holder { list: Vec<u64>, skip: u64 }
+fn twice(cb: u64 -> u64) -> u64 { cb(cb(1u64)) }
+fn once(cb: u64 -> u64) -> u64 { cb(1u64) }
+fn count_items(mut v: Vec<u64>, keep: u64 -> bool) -> u64 {
+  let n = 0u64
+  for i in 0..v.len() {
+    if keep(v[i]) { n = n + 1u64 }
+  }
+  n
+}
+pub fn main() -> u8 {
+  let total = 0u64
+  let a = twice { x => { total = total + x; total } }
+  let h = Holder { list: Vec.new<u64>(), skip: 2u64 }
+  h.list.push(1u64)
+  h.list.push(2u64)
+  h.list.push(3u64)
+  let b = count_items(mut h.list, { id => id != h.skip })
+  let text = "abcdef"
+  let t = once { x => x + text.len }
+  if a == 2u64 && total == 2u64 && b == 2u64 && t == 7u64 { 61u8 } else { 0u8 }
+}
