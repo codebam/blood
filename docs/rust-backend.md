@@ -218,6 +218,20 @@ pool and never maps a pool page, so every `std.rt.enter_blocking` call returns t
 `BlockToken` and every `std.rt.exit_blocking` call asserts the empty token rather than
 invoking the native `blood_rt_pool_hook` indirect call.
 
+The safe host path and architecture model keeps every address in the region-key space:
+`RawCPath` holds a key plus byte offset, never a host pointer. A `CNameStack256` local
+snapshots its 256 bytes into `LocalWords` when addressed, and a `std.bytes.Bytes`
+header publishes its NUL-terminated byte snapshot under a fresh region key. `openat`,
+`fstatat`, `renameat` and `unlinkat` read the key's bytes through
+`blood_rust_runtime::cstr_bytes` and pass them to the trusted host crate
+(`openat_path`, `fstatat_path`, `renameat_path`, `unlinkat_path`). `fsync` and
+`fdatasync` are scalar descriptor calls; `getpid` and `getpagesize` return scalars;
+`uname` fills the 1536-byte `std.os.UtsName` buffer; `getentropy` fills a mutable byte
+slice; and `getauxval(AT_PLATFORM)` returns the synthetic region key
+`AUX_PLATFORM_KEY`, whose bytes the runtime serves from the compiled target architecture
+(`x86_64` or `aarch64`), while `AT_SECURE` is a scalar lookup. Generated code never
+dereferences a host pointer.
+
 Not covered by this boundary, and still explicit unsupported-CCall refusals:
 - **Vein Wayland server and nested clients:** `vein_wl_display_create/destroy/get_fd`,
   `vein_wl_display_add_socket_auto`, `vein_wl_client_create_fd/get_creds/destroy`,
@@ -271,7 +285,8 @@ against the kernel: flags, errno mapping, descriptor ownership, inotify events,
 listen/accept/peercred, file modes and atomic writes, process wait/kill, the async
 status worker, Vein epoll/timer/signalfd/eventfd, Xwayland socketpair/pipe/display-fd/waitpid/kill,
 Wayland descriptor classification and sealed memfds, seat SCM_RIGHTS transfer, current-user
-lookup, PAM service validation and conversion, compositor pixel math, and PAM async state.
+lookup, PAM service validation and conversion, compositor pixel math, PAM async state, and
+the raw-byte path, auxiliary-vector, uname, entropy, page-size and sync wrappers.
 `bash tests/rust-backend/host/run.sh BLOOD_BIN` generates the crate, runs that suite, builds
 the rlib, and compiles/runs the focused fixtures in `tests/rust-backend/host/fixtures/` with
 `-F unsafe-code`, including `host_vein.blood` (all new syscall wrappers),
@@ -395,17 +410,21 @@ signature-mismatch refusal.
   and repeats of owned elements, moving out of an indexed owned element (rather than
   consuming the whole buffer), buffer copies over owning elements, and const buffer sources
   are refused. Fixed-array literals of owned elements lower through optional element slots.
-- **Nominal restrictions:** structs with explicit `@repr`, linear resources or interior
-  mutability, and recursive, linear, repr or grouped enums, are refused. `std.sys.CStat` is
-  accepted as a `@repr(C)` word array: its 18 signed words are copied by the trusted host.
-- **Borrowed values in aggregates and raw addresses:** aggregates whose fields hold borrowed
-  slices or views (such as `Option<[u8]>` from `std.path.OsPath.file_name_in`) are refused
-  because generated Rust aggregates have no lifetime parameters and store only owned cells.
-  Raw host pointers, `RawCPath`/`CNameStack256` stack buffers, and `getauxval(AT_PLATFORM)`
-  pointer reads are likewise refused: `blood_rust_runtime` addresses are checked region keys
-  plus offsets, never host pointers. The pinned standalone Vein scanner reaches these through
-  `std.sys.Fs`, and Artery reaches library-backed `vein_wl_*` calls, so neither pinned target
-  links through this boundary without an app-source or architecture change.
+- **Nominal restrictions:** structs with interior mutability (unless they are all-word C
+  records), and recursive, linear, repr or grouped enums, are refused. Structs of any
+  representation with lowerable fields are emitted as Rust value types, including linear
+  single-word handles (`std.os.Fd`, `std.os.DirFd`) and transparent word wrappers
+  (`std.ffi.CSize`, `std.os.RawCPath`); `std.sys.CStat` keeps its 18 signed words and no
+  Rust struct crosses the native ABI.
+- **Borrowed values in aggregates and region addresses:** tuples, structs and enums whose
+  fields carry borrowed slices or views (such as `Option<[u8]>` from
+  `std.path.OsPath.file_name_in`) get a generated `<'a>` lifetime parameter and borrowed field
+  storage (`Option<&'a [u8]>`). Returned borrowed aggregates derive their lifetime from BIR
+  origins. Shared slice views in functions whose return carries no borrowed data use owned
+  snapshot storage (`Vec<T>`) so Rust borrow scopes remain valid across state-machine arms.
+  Raw host pointers are still not values: `AT_PLATFORM`, `RawCPath`, `CNameStack256` and
+  `std.bytes.Bytes` path headers are served through checked region keys and offsets, never host
+  pointers. Library-backed `vein_wl_*`/`vein_xw_wm_*` calls remain explicit refusals.
 - **Strict ownership lowering:** implicit copies of owned values, moves from borrowed
   places, mutation through shared borrows, and owned stores from arbitrary borrowed views
   are refused rather than silently cloned. Borrowed text copied into an owned `str`

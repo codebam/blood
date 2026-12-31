@@ -984,6 +984,61 @@ test "rust emit: unresolved needs and wired evidence are refused" {
     }
     }
 
+    test "rust emit: borrowed slices inside aggregates keep a lifetime parameter" {
+    let src = "namespace rp;
+    enum MaybeBytes { None, Some { value: [u8] } }
+    fn leaf(a: [u8]) -> MaybeBytes {
+    if a.len > 0u64 { .Some { value: a } } else { .None }
+    }
+    fn main() -> u8 {
+    let arr: [u8; 2] = [1u8, 2u8]
+    match leaf(arr) {
+    .Some { value } => if value.len == 2u64 { 42u8 } else { 0u8 },
+    .None => 1u8,
+    }
+    }
+    "
+    provide { std.os.Libc } {
+    let target = blood.drive_core.host_target_triple()
+    let prog = close_sample([("src/main.blood", src)], "rp.main", target)?
+    let text = emit_rust_source(prog)?
+    assert text.contains("f0: Option<&'a [u8]>")
+    assert text.contains("enum E")
+    assert text.contains("-> E")
+    assert text.contains("<'a>")
+    }
+    }
+
+    test "rust emit: only cyclic block components get a Rust loop" {
+    let m = compiler.empty_module()
+    m.types = [.Scalar { scalar: .U8 }]
+    let inst = compiler.BirInst {
+    origin: .None, ownership: .None,
+    op: .Const { dst: 0, value: compiler.BirLiteral.Scalar { scalar: compiler.BirScalar.U8, bits: 7u64 } },
+    body_start: 0, body_len: 0,
+    }
+    let f = compiler.BirFunction {
+    def: 0, always_inline: false, budget: .None, overflow: .None,
+    params: [], return_type: 0, slots: [], reg_types: [0], uses_arena: false,
+    fails: .None, wired: [], needs: [], call_caps: [],
+    blocks: [
+        compiler.BirBlock { id: 0, label: "a", insts: [inst], term: .Jump { target: 1 }, loop_origin: .None },
+        compiler.BirBlock { id: 1, label: "b", insts: [], term: .Return { value: 0, origin: .None }, loop_origin: .None },
+    ],
+    }
+    let out = ""
+    let pending: Vec<u32> = []
+    let types: Vec<u32> = []
+    emit_function(m, f, mut types, mut pending, mut out)?
+    assert out.contains("if pc == 0 {")
+    assert out.contains("if pc == 1 {")
+    assert !out.contains("loop { match pc {")
+    f.blocks[1].term = .Jump { target: 0 }
+    let looped = ""
+    emit_function(m, f, mut types, mut pending, mut looped)?
+    assert looped.contains("loop { match pc {")
+    }
+
     test "rust emit: borrowed reads do not clone owners and moves consume" {
     let src = "namespace rp;
     struct Payload { a: u64, b: u64 }
@@ -1323,7 +1378,7 @@ test "rust emit: buffer copy grow and truncate lower to safe blocks" {
     let src_out = ""
     emit_inst(m, "copy", f_src, 0, 0, mut src_out, mut pending)?
     assert src_out.contains("blood_rust_runtime::buf_copy_from(")
-    assert src_out.contains("__blood_src = (*r3.as_ref().unwrap());")
+    assert src_out.contains("__blood_src = r3.as_ref().unwrap().as_slice();")
     let grow_op = compiler.BirOp.BufGrowU8 { place: root0.clone(), used: 0u32, new_cap: 1u32, bounds: compiler.Bounds.Checked }
     let grow_inst = compiler.BirInst { origin: Option.None, ownership: Option.None, op: grow_op, body_start: 0u64, body_len: 0u64 }
     let f_grow = compiler.BirFunction {

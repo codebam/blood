@@ -91,7 +91,7 @@ priv fn lane_slice_source(m: compiler.BirModule, f: compiler.BirFunction, reg: u
     if ty.to_u64() >= m.types.len() { fail RustEmitError.Malformed { item: item.clone(), at: ty.to_u64() } }
     match m.types[ty.to_u64()] {
         .Slice { .. } => match reg_kind(m, f, reg) {
-            .SharedBox => "(*r$reg.as_ref().unwrap())",
+            .SharedBox => reg_slice_ref(m, f, reg, item)?,
             .MutBox => "r$reg.as_deref().unwrap()",
             _ => fail RustEmitError.Unsupported { item: item.clone(), message: "slice operand kind" },
         },

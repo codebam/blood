@@ -65,6 +65,41 @@ priv fn target_int_struct(m: compiler.BirModule, ty: u32) -> bool {
     target_int_shape(m, m.structs[row.to_u64()])
 }
 
+/// `std.os.RawCPath`: a transparent one-word holder for a region-key path address.
+priv fn raw_cpath_shape(m: compiler.BirModule, s: compiler.BirStructDef) -> bool {
+    s.repr is .Transparent && s.fields.len() == 1 && s.fields[0].name == "addr"
+        && type_scalar_is(m, s.fields[0].ty, compiler.BirScalar.U64)
+}
+
+priv fn raw_cpath_call_arg(m: compiler.BirModule, f: compiler.BirFunction, arg: compiler.BirCallArg, item: str) -> Option<str> fails { RustEmitError } {
+    match arg {
+        .ByPlace { place, convention: .Read } => {
+            let acc = place_access(m, f, place, false, item)?
+            let .Struct { def } = m.types[acc.ty.to_u64()] else { return .None }
+            let row = compiler.struct_at(m, def) ?? return .None
+            if !raw_cpath_shape(m, m.structs[row.to_u64()]) { return .None }
+            if acc.kind is .Scalar { return .None }
+            .Some("(${acc.ro}).f0")
+        },
+        .ByValue { reg, convention: .Read } => {
+            let ty = f.reg_types[reg.to_u64()]
+            let .Struct { def } = m.types[ty.to_u64()] else { return .None }
+            let row = compiler.struct_at(m, def) ?? return .None
+            if !raw_cpath_shape(m, m.structs[row.to_u64()]) { return .None }
+            let expr = match reg_kind(m, f, reg) {
+                .OwnedBox => "r${reg}.as_ref().unwrap().f0",
+                .SharedBox => "(*(r${reg}.as_ref().unwrap())).f0",
+                .MutBox => "(**r${reg}.as_ref().unwrap()).f0",
+                .SharedDirect => "(*r${reg}).f0",
+                .MutDirect => "(*r${reg}).f0",
+                _ => return .None,
+            }
+            .Some(expr)
+        },
+        _ => .None,
+    }
+}
+
 /// A `mut` scalar argument is passed as a reference to the caller's place.
 priv fn scalar_ptr_call_arg(m: compiler.BirModule, f: compiler.BirFunction, arg: compiler.BirCallArg, want: compiler.BirScalar, item: str) -> Option<str> fails { RustEmitError } {
     match arg {
@@ -157,13 +192,50 @@ priv fn cstat_call_arg(m: compiler.BirModule, f: compiler.BirFunction, arg: comp
     .Some("(${acc.ro}).f0.as_mut().unwrap()")
 }
 
+/// The 1536-byte `std.os.UtsName` storage behind a `mut UtsName` C parameter.
+priv fn utsname_call_arg(m: compiler.BirModule, f: compiler.BirFunction, arg: compiler.BirCallArg, item: str) -> Option<str> fails { RustEmitError } {
+    let .ByPlace { place, convention: .Inout } = arg else { return .None }
+    let acc = place_access(m, f, place, true, item)?
+    if acc.kind is .Scalar || acc.kind is .SharedBox || acc.kind is .SharedDirect { return .None }
+    let .Struct { def } = m.types[acc.ty.to_u64()] else { return .None }
+    let row = compiler.struct_at(m, def) ?? return .None
+    let s = m.structs[row.to_u64()]
+    if s.fields.len() != 1 { return .None }
+    match m.types[s.fields[0].ty.to_u64()] {
+        .Array { elem, len } => if is_u8_type(m, elem) && len == 1536u32 { .Some("(${acc.ro}).f0.as_mut().unwrap()") } else { .None },
+        _ => .None,
+    }
+}
+
+/// The two-word `std.os.Timespec` behind a `mut Timespec` C parameter.
+priv fn timespec_call_arg(m: compiler.BirModule, f: compiler.BirFunction, arg: compiler.BirCallArg, item: str) -> Option<str> fails { RustEmitError } {
+    let .ByPlace { place, convention: .Inout } = arg else { return .None }
+    let acc = place_access(m, f, place, true, item)?
+    if acc.kind is .Scalar || acc.kind is .SharedBox || acc.kind is .SharedDirect { return .None }
+    let .Struct { def } = m.types[acc.ty.to_u64()] else { return .None }
+    let row = compiler.struct_at(m, def) ?? return .None
+    if !timespec_shape(m, m.structs[row.to_u64()]) { return .None }
+    .Some(acc.ro)
+}
+
 /// Only these complete, plain C signatures map to fixed safe host calls.
 /// Never interpolate a foreign symbol into generated Rust or discard errno.
 priv fn host_call(m: compiler.BirModule, f: compiler.BirFunction, sig: compiler.CSignature, args: Vec<compiler.BirCallArg>, item: str) -> Option<str> fails { RustEmitError } {
     if !(sig.kind is .Plain) || sig.callbacks.len() != 0
         || sig.ctx_params.len() != 0 || args.len() != sig.params.len() { return .None }
     if sig.variadic_from is .Some
-        && !(sig.errno && sig.symbol == "open" && sig.variadic_from is .Some(2)) { return .None }
+        && !(sig.errno && (sig.symbol == "open" || sig.symbol == "openat")) { return .None }
+    if sig.symbol == "getauxval" && !sig.errno && sig.ret is .Int { scalar: .U64 } && args.len() == 1
+        && sig.params.len() == 1 && sig.params[0] is .Int { scalar: .U64 } {
+        let .Some(kind) = scalar_call_arg(m, f, args[0], compiler.BirScalar.U64, item)? else { return .None }
+        return .Some("blood_rust_host::getauxval($kind)")
+    }
+    if sig.symbol == "getpid" && !sig.errno && sig.ret is .Int { scalar: .I32 } && args.len() == 0 {
+        return .Some("blood_rust_host::getpid()")
+    }
+    if sig.symbol == "getpagesize" && !sig.errno && sig.ret is .Int { scalar: .I32 } && args.len() == 0 {
+        return .Some("blood_rust_host::getpagesize()")
+    }
     if sig.errno || sig.target_mask != 255 { return stdio_call(m, f, sig, args, item)? }
     if (item == "std.rt.rt_arg_span" || item == "std.rt.arg0_bytes") && sig.symbol == "strlen"
         && sig.ret is .Int { scalar: .U64 } && args.len() == 1 && sig.params[0] is .Handle { nullable: false } {
@@ -913,6 +985,27 @@ priv fn stdio_call(m: compiler.BirModule, f: compiler.BirFunction, sig: compiler
         return .Some("blood_rust_host::write_once($fd, ${acc.ro})")
     }
     if (sig.target_mask & 1) == 0u8 { return .None }
+    if sig.symbol == "clock_gettime" && !sig.errno && sig.ret is .Int { scalar: .I32 } && args.len() == 2
+        && sig.params.len() == 2 && sig.params[0] is .Int { scalar: .I32 }
+        && sig.params[1] is .StructPtr { writable: true, nullable: false } {
+        match timespec_call_arg(m, f, args[1], item)? {
+            .Some(ts) => {
+                let clock = i32_call_arg(m, f, args[0], item)? ?? return .None
+                return .Some("{ let __blood_ts = $ts; blood_rust_host::clock_gettime_into($clock, &mut __blood_ts.f0, &mut __blood_ts.f1) }")
+            },
+            .None => (),
+        }
+    }
+    if sig.symbol == "getentropy" && sig.errno && sig.ret is .Int { scalar: .I32 } && args.len() == 1
+        && sig.params.len() == 1 && sig.params[0] is .Slice { writable: true } {
+        let buf = slice_call_arg(m, f, args[0], true, compiler.BirScalar.U8, item)? ?? return .None
+        return .Some("blood_rust_host::getentropy_bytes($buf)")
+    }
+    if sig.symbol == "uname" && !sig.errno && sig.ret is .Int { scalar: .I32 } && args.len() == 1
+        && sig.params.len() == 1 && sig.params[0] is .StructPtr { writable: true, nullable: false } {
+        let out = utsname_call_arg(m, f, args[0], item)? ?? return .None
+        return .Some("blood_rust_host::uname_fill($out)")
+    }
     if sig.variadic_from is .Some && sig.symbol == "open" && sig.variadic_from is .Some(2)
         && sig.errno && sig.ret is .Int { scalar: .I32 } && args.len() == 3
         && sig.params.len() == 3 && sig.params[0] is .CStr
@@ -922,6 +1015,33 @@ priv fn stdio_call(m: compiler.BirModule, f: compiler.BirFunction, sig: compiler
         let flags = i32_call_arg(m, f, args[1], item)? ?? return .None
         let mode = scalar_call_arg(m, f, args[2], compiler.BirScalar.U32, item)? ?? return .None
         return .Some("blood_rust_host::open_text($path, $flags, $mode)")
+    }
+    if sig.symbol == "openat" && sig.errno && sig.ret is .Int { scalar: .I32 } && args.len() == 4
+        && sig.params.len() == 4 && sig.params[0] is .Int { scalar: .I32 }
+        && sig.params[2] is .Int { scalar: .I32 }
+        && sig.params[3] is .Int { scalar: .U32 } {
+        match raw_cpath_call_arg(m, f, args[1], item)? {
+            .Some(key) => {
+                let dirfd = i32_call_arg(m, f, args[0], item)? ?? return .None
+                let flags = i32_call_arg(m, f, args[2], item)? ?? return .None
+                let mode = scalar_call_arg(m, f, args[3], compiler.BirScalar.U32, item)? ?? return .None
+                return .Some("blood_rust_host::openat_path($dirfd, &blood_rust_runtime::cstr_bytes($key), $flags, $mode)")
+            },
+            .None => (),
+        }
+    }
+    if sig.symbol == "fstatat" && sig.errno && sig.ret is .Int { scalar: .I32 } && args.len() == 4
+        && sig.params.len() == 4 && sig.params[0] is .Int { scalar: .I32 }
+        && sig.params[3] is .Int { scalar: .I32 } {
+        match raw_cpath_call_arg(m, f, args[1], item)? {
+            .Some(key) => {
+                let dirfd = i32_call_arg(m, f, args[0], item)? ?? return .None
+                let out = cstat_call_arg(m, f, args[2], item)? ?? return .None
+                let flags = i32_call_arg(m, f, args[3], item)? ?? return .None
+                return .Some("blood_rust_host::fstatat_path($dirfd, &blood_rust_runtime::cstr_bytes($key), $flags, $out)")
+            },
+            .None => (),
+        }
     }
     if sig.variadic_from is .Some { return .None }
     if sig.symbol == "openat" && sig.errno && sig.ret is .Int { scalar: .I32 } && args.len() == 4
@@ -934,6 +1054,39 @@ priv fn stdio_call(m: compiler.BirModule, f: compiler.BirFunction, sig: compiler
         let flags = i32_call_arg(m, f, args[2], item)? ?? return .None
         let mode = scalar_call_arg(m, f, args[3], compiler.BirScalar.U32, item)? ?? return .None
         return .Some("blood_rust_host::openat_text($dirfd, $path, $flags, $mode)")
+    }
+    if sig.symbol == "renameat" && sig.errno && sig.ret is .Int { scalar: .I32 } && args.len() == 4
+        && sig.params.len() == 4 && sig.params[0] is .Int { scalar: .I32 }
+        && sig.params[2] is .Int { scalar: .I32 } {
+        match raw_cpath_call_arg(m, f, args[1], item)? {
+            .Some(k1) => match raw_cpath_call_arg(m, f, args[3], item)? {
+                .Some(k2) => {
+                    let olddir = i32_call_arg(m, f, args[0], item)? ?? return .None
+                    let newdir = i32_call_arg(m, f, args[2], item)? ?? return .None
+                    return .Some("blood_rust_host::renameat_path($olddir, &blood_rust_runtime::cstr_bytes($k1), $newdir, &blood_rust_runtime::cstr_bytes($k2))")
+                },
+                .None => (),
+            },
+            .None => (),
+        }
+    }
+    if sig.symbol == "unlinkat" && sig.errno && sig.ret is .Int { scalar: .I32 } && args.len() == 3
+        && sig.params.len() == 3 && sig.params[0] is .Int { scalar: .I32 }
+        && sig.params[2] is .Int { scalar: .I32 } {
+        match raw_cpath_call_arg(m, f, args[1], item)? {
+            .Some(key) => {
+                let dirfd = i32_call_arg(m, f, args[0], item)? ?? return .None
+                let flags = i32_call_arg(m, f, args[2], item)? ?? return .None
+                return .Some("blood_rust_host::unlinkat_path($dirfd, &blood_rust_runtime::cstr_bytes($key), $flags)")
+            },
+            .None => (),
+        }
+    }
+    if (sig.symbol == "fsync" || sig.symbol == "fdatasync") && sig.errno && sig.ret is .Int { scalar: .I32 }
+        && args.len() == 1 && sig.params.len() == 1 && sig.params[0] is .Int { scalar: .I32 } {
+        let fd = i32_call_arg(m, f, args[0], item)? ?? return .None
+        let helper = if sig.symbol == "fsync" { "fsync_fd" } else { "fdatasync_fd" }
+        return .Some("blood_rust_host::${helper}($fd)")
     }
     if sig.symbol == "close" && sig.errno && sig.ret is .Int { scalar: .I32 } && args.len() == 1
         && sig.params.len() == 1 && sig.params[0] is .Int { scalar: .I32 } {

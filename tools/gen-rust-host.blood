@@ -589,6 +589,17 @@ pub fn monotonic_ns() -> u64 {
     (ts.tv_sec as u64).wrapping_mul(1_000_000_000).wrapping_add(ts.tv_nsec as u64)
 }
 
+pub fn clock_gettime_into(clock: i32, sec: &mut i64, nsec: &mut i64) -> i32 {
+    let mut ts = Timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: ts is exclusive aligned storage for struct timespec.
+    let rc = unsafe { c_clock_gettime(clock, &mut ts) };
+    if rc == 0 {
+        *sec = ts.tv_sec;
+        *nsec = ts.tv_nsec;
+    }
+    rc
+}
+
 pub fn realtime_sec() -> i64 {
     let mut ts = Timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: ts is exclusive aligned storage for struct timespec.
@@ -4141,6 +4152,22 @@ unsafe extern "C" {
     fn c_stat(path: *const c_char, buf: *mut c_void) -> c_int;
     #[link_name = "openat"]
     fn c_openat(dirfd: c_int, path: *const c_char, flags: c_int, ...) -> c_int;
+    #[link_name = "fstatat"]
+    fn c_fstatat(dirfd: c_int, path: *const c_char, buf: *mut c_void, flags: c_int) -> c_int;
+    #[link_name = "getauxval"]
+    fn c_getauxval(kind: u64) -> u64;
+    #[link_name = "uname"]
+    fn c_uname(buf: *mut c_void) -> c_int;
+    #[link_name = "getentropy"]
+    fn c_getentropy(buf: *mut c_void, len: usize) -> c_int;
+    #[link_name = "fdatasync"]
+    fn c_fdatasync(fd: c_int) -> c_int;
+    #[link_name = "renameat"]
+    fn c_renameat(olddirfd: c_int, oldpath: *const c_char, newdirfd: c_int, newpath: *const c_char) -> c_int;
+    #[link_name = "unlinkat"]
+    fn c_unlinkat(dirfd: c_int, path: *const c_char, flags: c_int) -> c_int;
+    #[link_name = "getpagesize"]
+    fn c_getpagesize() -> c_int;
 }
 
 /// Open a path with libc POSIX flags and register the fresh descriptor.
@@ -4148,6 +4175,16 @@ pub fn open_text(path: &str, flags: i32, mode: u32) -> (i32, i32) {
     let path = match CString::new(path) { Ok(p) => p, Err(_) => return (-1, EINVAL) };
     // SAFETY: path is a live NUL-terminated C string; open returns a fresh descriptor.
     let fd = unsafe { c_open(path.as_ptr(), flags, mode as c_uint) };
+    if fd < 0 { return (-1, errno()); }
+    register_fd(fd);
+    (fd, 0)
+}
+
+/// Open a raw-byte path with libc POSIX flags and register the fresh descriptor.
+pub fn openat_path(dirfd: i32, path: &[u8], flags: i32, mode: u32) -> (i32, i32) {
+    let path = match CString::new(path) { Ok(p) => p, Err(_) => return (-1, EINVAL) };
+    // SAFETY: path is a live NUL-terminated C string; openat returns a fresh descriptor.
+    let fd = unsafe { c_openat(dirfd, path.as_ptr(), flags, mode as c_uint) };
     if fd < 0 { return (-1, errno()); }
     register_fd(fd);
     (fd, 0)
@@ -4184,6 +4221,38 @@ pub fn posix_write(fd: i32, buf: &[u8]) -> (i64, i32) {
     (n as i64, if n < 0 { errno() } else { 0 })
 }
 
+pub fn fsync_fd(fd: i32) -> (i32, i32) {
+    // SAFETY: fsync takes only the descriptor number.
+    let rc = unsafe { c_fsync(fd) };
+    (rc, if rc < 0 { errno() } else { 0 })
+}
+
+pub fn fdatasync_fd(fd: i32) -> (i32, i32) {
+    // SAFETY: fdatasync takes only the descriptor number.
+    let rc = unsafe { c_fdatasync(fd) };
+    (rc, if rc < 0 { errno() } else { 0 })
+}
+
+pub fn getpagesize() -> i32 {
+    // SAFETY: getpagesize has no arguments and no failure mode.
+    unsafe { c_getpagesize() }
+}
+
+pub fn renameat_path(olddirfd: i32, oldpath: &[u8], newdirfd: i32, newpath: &[u8]) -> (i32, i32) {
+    let oldp = match CString::new(oldpath) { Ok(p) => p, Err(_) => return (-1, EINVAL) };
+    let newp = match CString::new(newpath) { Ok(p) => p, Err(_) => return (-1, EINVAL) };
+    // SAFETY: both paths are live NUL-terminated C strings.
+    let rc = unsafe { c_renameat(olddirfd, oldp.as_ptr(), newdirfd, newp.as_ptr()) };
+    (rc, if rc < 0 { errno() } else { 0 })
+}
+
+pub fn unlinkat_path(dirfd: i32, path: &[u8], flags: i32) -> (i32, i32) {
+    let cpath = match CString::new(path) { Ok(p) => p, Err(_) => return (-1, EINVAL) };
+    // SAFETY: cpath is a live NUL-terminated C string.
+    let rc = unsafe { c_unlinkat(dirfd, cpath.as_ptr(), flags) };
+    (rc, if rc < 0 { errno() } else { 0 })
+}
+
 fn fill_stat_words(rc: c_int, raw: &[i64; 18], out: &mut [i64; 18]) -> (i32, i32) {
     if rc == 0 { out.copy_from_slice(raw); (0, 0) } else { (-1, errno()) }
 }
@@ -4210,6 +4279,43 @@ pub fn stat_words(path: &str, out: &mut [i64; 18]) -> (i32, i32) {
     // SAFETY: cpath is a live NUL-terminated string and raw is struct stat storage.
     let rc = unsafe { c_stat(cpath.as_ptr(), raw.as_mut_ptr().cast()) };
     fill_stat_words(rc, &raw, out)
+}
+
+pub fn fstatat_path(dirfd: i32, path: &[u8], flags: i32, out: &mut [i64; 18]) -> (i32, i32) {
+    let cpath = match CString::new(path) { Ok(p) => p, Err(_) => return (-1, EINVAL) };
+    let mut raw = [0i64; 18];
+    // SAFETY: cpath is a live NUL-terminated string and raw is struct stat storage.
+    let rc = unsafe { c_fstatat(dirfd, cpath.as_ptr(), raw.as_mut_ptr().cast(), flags) };
+    fill_stat_words(rc, &raw, out)
+}
+
+/// Fill a byte slice from the kernel's `getentropy`, returning (rc, errno).
+pub fn getentropy_bytes(buf: &mut [u8]) -> (i32, i32) {
+    // SAFETY: buf is a live exclusive slice for the duration of the call.
+    let rc = unsafe { c_getentropy(buf.as_mut_ptr().cast(), buf.len()) };
+    (rc, if rc < 0 { errno() } else { 0 })
+}
+
+/// Fill a 1536-byte UtsName buffer with the kernel's `uname` answer.
+pub fn uname_fill(out: &mut [u8; 1536]) -> i32 {
+    let mut raw = [0u8; 1536];
+    // SAFETY: raw is 1536 bytes, larger than struct utsname on supported kernels.
+    let rc = unsafe { c_uname(raw.as_mut_ptr().cast()) };
+    if rc == 0 { out.copy_from_slice(&raw); }
+    rc
+}
+
+/// Synthetic region key for AT_PLATFORM, matching blood_rust_runtime's
+/// AUX_PLATFORM_KEY. It is never a host pointer.
+pub const AUX_PLATFORM_KEY: u64 = 0xFFFF_FFFF_0000_0000;
+/// Only AT_PLATFORM (15) and AT_SECURE (23) are exposed.
+pub fn getauxval(kind: u64) -> u64 {
+    match kind {
+        15 => AUX_PLATFORM_KEY,
+        // SAFETY: scalar auxiliary-vector lookup; no pointer leaves this call.
+        23 => unsafe { c_getauxval(kind) },
+        _ => 0,
+    }
 }
 
 #[test]
@@ -4242,6 +4348,34 @@ fn posix_file_wrappers_roundtrip() {
     assert!(st.iter().any(|&w| w != 0));
     let (missing_rc, missing_err) = lstat_words("/nonexistent/blood-rust-host-nonexistent", &mut st);
     assert_eq!((missing_rc, missing_err), (-1, ENOENT));
+    let bytes = text.as_bytes();
+    let (fd3, err) = openat_path(-100, bytes, O_RDONLY, 0);
+    assert!(fd3 >= 0 && err == 0);
+    let mut st2 = [0i64; 18];
+    assert_eq!(fstatat_path(-100, bytes, 0, &mut st2), (0, 0));
+    assert!(st2.iter().any(|&w| w != 0));
+    assert_eq!(fsync_fd(fd3), (0, 0));
+    assert_eq!(fdatasync_fd(fd3), (0, 0));
+    assert_eq!(posix_close(fd3), (0, 0));
+    assert_eq!(getauxval(15), AUX_PLATFORM_KEY);
+    let mut uts = [0u8; 1536];
+    assert_eq!(uname_fill(&mut uts), 0);
+    assert!(uts.iter().any(|&b| b != 0));
+    let mut entropy = [0u8; 16];
+    assert_eq!(getentropy_bytes(&mut entropy), (0, 0));
+    assert!(getpagesize() >= 4096);
+    let (mut ts_sec, mut ts_nsec) = (0i64, 0i64);
+    assert_eq!(clock_gettime_into(1, &mut ts_sec, &mut ts_nsec), 0);
+    assert!(ts_sec > 0i64);
+    let moved = format!("{}.moved", text);
+    let moved_bytes = moved.as_bytes();
+    let (fd4, err) = openat_path(-100, moved_bytes, O_WRONLY | O_CREAT | O_EXCL, 0o600);
+    assert!(fd4 >= 0 && err == 0);
+    assert_eq!(posix_write(fd4, b"x"), (1, 0));
+    assert_eq!(posix_close(fd4), (0, 0));
+    assert_eq!(renameat_path(-100, bytes, -100, moved_bytes), (0, 0));
+    assert_eq!(unlinkat_path(-100, moved_bytes, 0), (0, 0));
+    assert_eq!(fstatat_path(-100, moved_bytes, 0, &mut st2), (-1, ENOENT));
     let _ = std::fs::remove_file(&path);
 }
 "##)?

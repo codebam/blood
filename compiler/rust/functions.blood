@@ -73,10 +73,10 @@ priv fn kind_for_param(m: compiler.BirModule, ty: u32, convention: compiler.Para
 
 priv fn fn_param_rust_type(m: compiler.BirModule, p: compiler.BirFnParam, lifetime: str, item: str) -> str fails { RustEmitError } {
     match kind_for_param(m, p.ty, p.convention) {
-        .Scalar => basic_type(m, p.ty, item)?,
+        .Scalar => basic_type_lt(m, p.ty, lifetime, item)?,
         .SharedDirect => rust_ref(m, p.ty, lifetime, false, item)?,
         .MutDirect => rust_ref(m, p.ty, lifetime, true, item)?,
-        .OwnedBox => basic_type(m, p.ty, item)?,
+        .OwnedBox => basic_type_lt(m, p.ty, lifetime, item)?,
         _ => fail RustEmitError.Unsupported { item: item.clone(), message: "function parameter kind".clone() },
     }
 }
@@ -89,7 +89,7 @@ priv fn fn_return_rust_type(m: compiler.BirModule, ret: u32, lifetime: str, item
         if is_closure_ty(m, ret) {
             fail RustEmitError.Unsupported { item: item.clone(), message: "returned closure".clone() }
         }
-        basic_type(m, ret, item)?
+        basic_type_lt(m, ret, lifetime, item)?
     }
 }
 
@@ -161,7 +161,7 @@ priv fn capture_field_type(m: compiler.BirModule, p: compiler.BirParam, item: st
         .Scalar => if p.convention is .Read {
             rust_ref(m, p.ty, "'a", false, item)?
         } else {
-            basic_type(m, p.ty, item)?
+            basic_type_lt(m, p.ty, "'a", item)?
         },
         .SharedDirect => rust_ref(m, p.ty, "'a", false, item)?,
         .MutDirect => "std::cell::RefCell<${rust_ref(m, p.ty, "'a", true, item)?}>",
@@ -172,7 +172,7 @@ priv fn capture_field_type(m: compiler.BirModule, p: compiler.BirParam, item: st
             if is_closure_ty(m, p.ty) {
                 closure_rust_type(m, p.ty, "'a", item)?
             } else {
-                basic_type(m, p.ty, item)?
+                basic_type_lt(m, p.ty, "'a", item)?
             }
         },
         _ => fail RustEmitError.Unsupported { item: item.clone(), message: "closure capture kind".clone() },
@@ -331,13 +331,13 @@ priv fn call_fn_expr(m: compiler.BirModule, f: compiler.BirFunction, callee: u32
 
 priv fn closure_method_param_type(m: compiler.BirModule, p: compiler.BirFnParam, item: str) -> str fails { RustEmitError } {
     match kind_for_param(m, p.ty, p.convention) {
-        .Scalar => basic_type(m, p.ty, item)?,
+        .Scalar => basic_type_lt(m, p.ty, "'b", item)?,
         .SharedDirect => rust_ref(m, p.ty, "'b", false, item)?,
         .MutDirect => rust_ref(m, p.ty, "'b", true, item)?,
         .OwnedBox => if is_closure_ty(m, p.ty) {
             closure_rust_type(m, p.ty, "'_", item)?
         } else {
-            basic_type(m, p.ty, item)?
+            basic_type_lt(m, p.ty, "'b", item)?
         },
         _ => fail RustEmitError.Unsupported { item: item.clone(), message: "closure parameter kind".clone() },
     }
@@ -373,7 +373,7 @@ priv fn closure_method_ret_type(m: compiler.BirModule, ret: u32, item: str) -> s
     if is_closure_ty(m, ret) {
         fail RustEmitError.Unsupported { item: item.clone(), message: "returned closure".clone() }
     }
-    basic_type(m, ret, item)?
+    basic_type_lt(m, ret, "'a", item)?
 }
 
 priv fn emit_closure_enum(m: compiler.BirModule, cid: u32, variants: Vec<ClosureVariantInfo>, mut out: str) fails { RustEmitError } {

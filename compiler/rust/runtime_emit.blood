@@ -34,13 +34,50 @@ priv fn word_record(m: compiler.BirModule, layout: compiler.BirStructDef) -> boo
         && layout.fields.all({ f => m.types[f.ty.to_u64()] is .Scalar { scalar: .U64 } })
 }
 
-/// Transfer a plain word slot to addressable storage. The original slot cannot
-/// be borrowed, read or updated separately; only a whole initializer may reach it.
+/// `std.bytes.Bytes` shape: an owned `buf<u8>` followed by its length.
+priv fn bytes_shape(m: compiler.BirModule, layout: compiler.BirStructDef) -> bool {
+    layout.repr is .Default && !layout.linear && layout.fields.len() == 2
+        && (match m.types[layout.fields[0].ty.to_u64()] { .Buf { elem } => is_u8_type(m, elem), _ => false })
+        && m.types[layout.fields[1].ty.to_u64()] is .Scalar { scalar: .U64 }
+}
+
+/// A `@repr(C)` single-field wrapper around `[u8; N]` (`CNameStack256`), N a multiple of 8.
+priv fn byte_array_len(m: compiler.BirModule, layout: compiler.BirStructDef) -> Option<u64> {
+    if !(layout.repr is .C) || layout.linear || layout.fields.len() != 1 { return .None }
+    match m.types[layout.fields[0].ty.to_u64()] {
+        .Array { elem, len } => if is_u8_type(m, elem) && len > 0u32 && len % 8u32 == 0u32 { .Some(len.to_u64()) } else { .None },
+        _ => .None,
+    }
+}
+
+/// Whether any instruction reachable after `(bi, ii)` in the CFG writes `root`.
+/// Block numbering is not program order, so follow terminators instead of indices.
+priv fn root_written_after(f: compiler.BirFunction, root: u32, bi: u64, ii: u64) -> bool {
+    for i in ii + 1u64..f.blocks[bi].insts.len() {
+        if compiler.local_operands(f.blocks[bi].insts[i].op).writes.contains(root) { return true }
+    }
+    let pending = term_succs(f, f.blocks[bi].term)
+    let seen: Vec<u32> = []
+    while pending.len() != 0u64 {
+        let b = pending[pending.len() - 1u64].to_u64()
+        let _ = pending.pop() ?? 0u32
+        if seen.contains(b.to_u32()) { continue }
+        seen.push(b.to_u32())
+        for inst in f.blocks[b].insts {
+            if compiler.local_operands(inst.op).writes.contains(root) { return true }
+        }
+        for s in term_succs(f, f.blocks[b].term) { set_add(mut pending, s) }
+    }
+    false
+}
+
+/// Transfer a local to addressable storage. Plain word records expose their words;
+/// `Bytes` and `CNameStack256` publish a snapshot of their path bytes under a region key.
 priv fn local_word_values(m: compiler.BirModule, f: compiler.BirFunction, dst: u32, place: compiler.BirPlace, bi: u64, ii: u64, item: str) -> str fails { RustEmitError } {
     let gap = RustEmitError.Unsupported { item: item.clone(), message: "AtomicAddr of an aliased or non-word local" }
     let root = place.root
     let slot = f.slots[root.to_u64()]
-    if !(slot.kind is .Local || slot.kind is .Temp) || place.projections.len() != 0u64 { fail gap }
+    if place.projections.len() != 0u64 { fail RustEmitError.Unsupported { item: item.clone(), message: "AtomicAddr with a projected place" } }
     // Re-entering the address site could overwrite storage still named by an
     // earlier key. Until the backend tracks loop-carried raw loans, refuse it.
     let pending = term_succs(f, f.blocks[bi].term)
@@ -51,6 +88,31 @@ priv fn local_word_values(m: compiler.BirModule, f: compiler.BirFunction, dst: u
         next += 1u64
         for s in term_succs(f, f.blocks[b].term) { set_add(mut pending, s) }
     }
+    let acc = place_access(m, f, place, false, item)?
+    if m.types[slot.ty.to_u64()] is .Struct { def } {
+        let row = compiler.struct_at(m, def) ?? fail gap
+        let layout = m.structs[row.to_u64()]
+        if bytes_shape(m, layout) {
+            if root_written_after(f, root, bi, ii) { fail RustEmitError.Unsupported { item: item.clone(), message: "AtomicAddr bytes slot written after address" } }
+            return "[blood_rust_runtime::publish_path_bytes((${acc.ro}).f0.as_ref().unwrap())]"
+        }
+        match byte_array_len(m, layout) {
+            .Some(blen) => {
+                if root_written_after(f, root, bi, ii) { fail RustEmitError.Unsupported { item: item.clone(), message: "AtomicAddr byte-array slot written after address" } }
+                let bytes_ro = "(${acc.ro}).f0.as_ref().unwrap()"
+                let words = "["
+                let at = 0u64
+                while at < blen {
+                    words.push("blood_rust_runtime::load_u64_le(${bytes_ro}, ${at}u64), ")
+                    at += 8u64
+                }
+                words.push("]")
+                return words
+            },
+            .None => (),
+        }
+    }
+    if !(slot.kind is .Local || slot.kind is .Temp) { fail RustEmitError.Unsupported { item: item.clone(), message: "AtomicAddr of a non-local slot" } }
     for b in 0..f.blocks.len() {
         for i in 0..f.blocks[b].insts.len() {
             if b == bi && i == ii { continue }
@@ -63,18 +125,19 @@ priv fn local_word_values(m: compiler.BirModule, f: compiler.BirFunction, dst: u
             fail gap
         }
     }
-    let acc = place_access(m, f, place, false, item)?
     if m.types[slot.ty.to_u64()] is .Scalar { scalar: .U64 } { return "[${acc.raw}]" }
     let .Struct { def } = m.types[slot.ty.to_u64()] else { fail gap }
     let row = compiler.struct_at(m, def) ?? fail gap
     let layout = m.structs[row.to_u64()]
-    if !word_record(m, layout) { fail gap }
-    let words = "["
-    for i in 0..layout.fields.len() {
-        words.push("(${acc.ro}).f$i, ")
+    if word_record(m, layout) {
+        let words = "["
+        for i in 0..layout.fields.len() {
+            words.push("(${acc.ro}).f$i, ")
+        }
+        words.push("]")
+        return words
     }
-    words.push("]")
-    words
+    fail RustEmitError.Unsupported { item: item.clone(), message: "AtomicAddr of an unsupported struct" }
 }
 
 priv fn is_u64_register(m: compiler.BirModule, f: compiler.BirFunction, reg: u32) -> bool {
@@ -158,6 +221,44 @@ priv fn runtime_prelude() -> str {
         fn drop(&mut self) { LOCALS.with_borrow_mut(|locals| locals.remove(&self.0)); }
     }
 
+    // getauxval(AT_PLATFORM) is a synthetic region holding the platform name.
+    // It is never a host pointer.
+    const AUX_PLATFORM_KEY: u64 = 0xFFFF_FFFF_0000_0000;
+    #[cfg(target_arch = \"x86_64\")]
+    const AUX_PLATFORM_BYTES: &[u8] = b\"x86_64\";
+    #[cfg(target_arch = \"aarch64\")]
+    const AUX_PLATFORM_BYTES: &[u8] = b\"aarch64\";
+    #[cfg(not(any(target_arch = \"x86_64\", target_arch = \"aarch64\")))]
+    const AUX_PLATFORM_BYTES: &[u8] = b\"\";
+    /// Publish a snapshot of path bytes under a fresh region key for RawCPath.
+    pub fn publish_path_bytes(bytes: &[u8]) -> u64 {
+        let key = region_key(1);
+        let total = (bytes.len() + 8) / 8;
+        let mut words: Vec<AtomicU64> = Vec::with_capacity(total);
+        for w in 0..total {
+            let mut chunk = [0u8; 8];
+            for i in 0..8 {
+                let at = w * 8 + i;
+                if at < bytes.len() { chunk[i] = bytes[at]; }
+            }
+            words.push(AtomicU64::new(u64::from_ne_bytes(chunk)));
+        }
+        LOCALS.with_borrow_mut(|locals| { locals.insert(key, words); });
+        key
+    }
+    /// Copy the NUL-terminated bytes at a checked region address.
+    pub fn cstr_bytes(addr: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut off = 0u64;
+        loop {
+            let byte = load_byte(addr, off);
+            if byte == 0 { return out; }
+            out.push(byte);
+            off += 1;
+            assert!(off < REGION, \"bounds_check\");
+        }
+    }
+
     fn with_cells<T>(addr: u64, f: impl FnOnce(&[AtomicU64], usize) -> T) -> T {
         let key = addr & !(REGION - 1);
         let off = (addr % REGION) as usize;
@@ -222,6 +323,14 @@ priv fn runtime_prelude() -> str {
         })).expect(\"invalid_argument_address\")
     }
     pub fn load_word(base: u64, off: u64) -> u64 {
+        if (base & !(REGION - 1)) == AUX_PLATFORM_KEY {
+            let mut bytes = [0u8; 8];
+            for i in 0..8 {
+                let pos = (base % REGION) + off + i as u64;
+                bytes[i] = AUX_PLATFORM_BYTES.get(pos as usize).copied().unwrap_or(0);
+            }
+            return u64::from_ne_bytes(bytes);
+        }
         let addr = cell_offset(base, off);
         if let Some(args) = ARGS.read().unwrap().as_ref() {
             if let Some(pos) = addr.checked_sub(ARGV).filter(|&n| n < REGION) {
@@ -264,6 +373,11 @@ priv fn runtime_prelude() -> str {
         })
     }
     pub fn load_byte(base: u64, off: u64) -> u8 {
+        if (base & !(REGION - 1)) == AUX_PLATFORM_KEY {
+            let pos = (base % REGION).checked_add(off).expect(\"bounds_check\");
+            assert!(pos < REGION, \"bounds_check\");
+            return AUX_PLATFORM_BYTES.get(pos as usize).copied().unwrap_or(0);
+        }
         let addr = cell_offset(base, off);
         if let Some(args) = ARGS.read().unwrap().as_ref() {
             if let Some(byte) = arg_bytes(args, addr, |bytes| bytes[0]) { return byte; }
@@ -272,6 +386,10 @@ priv fn runtime_prelude() -> str {
     }
     pub fn text_from_bytes(bytes: &[u8]) -> Text {
         std::str::from_utf8(bytes).expect(\"utf8_boundary\").to_owned()
+    }
+    pub fn text_with_capacity(cap: u64) -> Text {
+        let n = usize::try_from(cap).expect(\"bounds_check\");
+        Text::with_capacity(n)
     }
     pub fn text_from_parts(data: u64, len: u64, owner: u64) -> Text {
         if (owner as i64) < (${std.rt.SSO_CEIL}u64 as i64) {
