@@ -1,22 +1,20 @@
 // host: expect-refusal
-// Library-backed Vein calls stay explicit refusals: representing Wayland,
-// Xwayland and nested compositor state requires linking/porting Vein's native
-// libraries, which is an architecture change rather than a host wrapper.
+// Symbols outside the audited extern/bridge allowlist stay explicit refusals:
+// artery_sys_spawn_child is not part of the Blood extern surface the bridge
+// exposes, so --emit=rust refuses it with no partial output.
 namespace host_vein_refusal;
 
 extern service Native {
-    fn nested_create(title: std.ffi.CStr, width: i32, height: i32, inhibit_shortcuts: i32) -> u64 = "vein_nested_create";
-    fn wl_flush_clients(disp_id: u64) = "vein_wl_flush_clients";
-    fn wm_ungrab_keyboard(wm_id: u64, time: u32) -> i32 = "vein_xw_wm_ungrab_keyboard";
+    fn spawn_child(exec_path: std.ffi.CStr, argv: u64, envp: u64, inherit_fd_src: i32, inherit_env_key: std.ffi.CStr, mut out_pid: i32) -> i32 = "artery_sys_spawn_child";
 }
 
 pub fn main() -> u8 {
     provide { Native } {
         provide { std.mem.Arena } {
-            let title = std.ffi.CStr.from_str("x") catch { std.Malformed { .. } => return 1u8 }
-            let _ = Native.nested_create(title, 100i32, 100i32, 0i32)
-            Native.wl_flush_clients(0u64)
-            let _ = Native.wm_ungrab_keyboard(0u64, 0u32)
+            let path = std.ffi.CStr.from_str("/bin/true") catch { std.Malformed { .. } => return 1u8 }
+            let key = std.ffi.CStr.from_str("") catch { std.Malformed { .. } => return 2u8 }
+            let out_pid = 0i32
+            let _ = Native.spawn_child(path, 0u64, 0u64, -1i32, key, mut out_pid)
         }
     }
     0u8

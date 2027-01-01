@@ -18,6 +18,57 @@ priv fn type_may_borrow(m: compiler.BirModule, ty: u32) -> bool {
     type_borrowed_return(m, ty) || type_has_borrow(m, ty, 0u64)
 }
 
+/// Slots and registers passed by read to a call whose return type may borrow:
+/// their storage must stay alive while the returned value is live.
+priv fn borrowed_call_sources(m: compiler.BirModule, f: compiler.BirFunction) -> Vec<u32> {
+    let base = f.slots.len().to_u32()
+    let out: Vec<u32> = []
+    for block in f.blocks {
+        for inst in block.insts {
+            match inst.op {
+                .Call { callee, args } => {
+                    let row = find_function_row(m, callee)
+                    let borrowed = match row {
+                        .Some(r) => type_may_borrow(m, m.functions[r].function.return_type),
+                        .None => false,
+                    }
+                    if borrowed {
+                        for arg in args {
+                            match arg {
+                                .ByPlace { place, convention } => if convention is .Read && !out.contains(place.root) { out.push(place.root) },
+                                .ByValue { reg, .. } => {
+                                    let id = base + reg
+                                    if !out.contains(id) { out.push(id) }
+                                },
+                            }
+                        }
+                    }
+                },
+                .MakeStruct { dst, fields, .. } => if type_may_borrow(m, f.reg_types[dst.to_u64()]) {
+                    for reg in fields {
+                        let id = base + reg
+                        if !out.contains(id) { out.push(id) }
+                    }
+                },
+                .MakeEnum { dst, fields, .. } => if type_may_borrow(m, f.reg_types[dst.to_u64()]) {
+                    for reg in fields {
+                        let id = base + reg
+                        if !out.contains(id) { out.push(id) }
+                    }
+                },
+                .MakeTuple { dst, elems } => if type_may_borrow(m, f.reg_types[dst.to_u64()]) {
+                    for reg in elems {
+                        let id = base + reg
+                        if !out.contains(id) { out.push(id) }
+                    }
+                },
+                _ => (),
+            }
+        }
+    }
+    out
+}
+
 priv fn orig_union(a: Vec<u32>, b: Vec<u32>) -> (Vec<u32>, bool) {
     let r = a.clone()
     let changed = false
@@ -30,55 +81,60 @@ priv fn orig_union(a: Vec<u32>, b: Vec<u32>) -> (Vec<u32>, bool) {
     (r, changed)
 }
 
-priv fn place_origin(m: compiler.BirModule, f: compiler.BirFunction, place: compiler.BirPlace, slot_orig: Map<u32, Vec<u32>>) -> Vec<u32> {
+priv fn default_origin(resolve_locals: bool) -> Vec<u32> {
+    if resolve_locals { [ORIGIN_LOCAL] } else { [] }
+}
+
+priv fn place_origin(m: compiler.BirModule, f: compiler.BirFunction, place: compiler.BirPlace, slot_orig: Map<u32, Vec<u32>>, resolve_locals: bool) -> Vec<u32> {
     let root = place.root
     let k = slot_kind(m, f, root)
     if k is .SharedDirect || k is .MutDirect { return [root] }
-    if k is .SharedBox || k is .MutBox || k is .OwnedBox { return slot_orig.get_cloned(root) ?? [ORIGIN_LOCAL] }
-    [ORIGIN_LOCAL]
+    if k is .SharedBox || k is .MutBox || k is .OwnedBox { return slot_orig.get_cloned(root) ?? default_origin(resolve_locals) }
+    default_origin(resolve_locals)
 }
 
-priv fn arg_origin(m: compiler.BirModule, f: compiler.BirFunction, arg: compiler.BirCallArg, slot_orig: Map<u32, Vec<u32>>, reg_orig: Map<u32, Vec<u32>>) -> Vec<u32> {
+priv fn arg_origin(m: compiler.BirModule, f: compiler.BirFunction, arg: compiler.BirCallArg, slot_orig: Map<u32, Vec<u32>>, reg_orig: Map<u32, Vec<u32>>, resolve_locals: bool) -> Vec<u32> {
     match arg {
         .ByValue { reg, .. } => reg_orig.get_cloned(reg) ?? [],
-        .ByPlace { place, .. } => place_origin(m, f, place, slot_orig),
+        .ByPlace { place, .. } => place_origin(m, f, place, slot_orig, resolve_locals),
     }
 }
 
-priv fn origins_for_inst(m: compiler.BirModule, f: compiler.BirFunction, op: compiler.BirOp, dst: u32, slot_orig: Map<u32, Vec<u32>>, reg_orig: Map<u32, Vec<u32>>, item: str) -> Vec<u32> {
+priv fn origins_for_inst(m: compiler.BirModule, f: compiler.BirFunction, op: compiler.BirOp, dst: u32, slot_orig: Map<u32, Vec<u32>>, reg_orig: Map<u32, Vec<u32>>, item: str, resolve_locals: bool) -> Vec<u32> {
     let dk = reg_kind(m, f, dst)
     match op {
         .StrConst { .. } => [ORIGIN_STATIC],
+        .CellLoad { .. } => [ORIGIN_STATIC],
         .LoadPlace { place, .. } | .LendPlace { place, .. } => {
             if dk is .SharedBox || dk is .MutBox {
-                place_origin(m, f, place, slot_orig)
+                place_origin(m, f, place, slot_orig, resolve_locals)
             } else if dk is .OwnedBox {
-                if type_has_borrow(m, f.reg_types[dst.to_u64()], 0u64) { place_origin(m, f, place, slot_orig) } else { [ORIGIN_LOCAL] }
+                if type_has_borrow(m, f.reg_types[dst.to_u64()], 0u64) { place_origin(m, f, place, slot_orig, resolve_locals) } else { [] }
             } else { [] }
         },
         .TakeSlot { slot, .. } => {
             let sk = slot_kind(m, f, slot)
             if sk is .SharedBox || sk is .MutBox {
-                slot_orig.get_cloned(slot) ?? [ORIGIN_LOCAL]
+                slot_orig.get_cloned(slot) ?? default_origin(resolve_locals)
             } else if sk is .SharedDirect || sk is .MutDirect { [slot] }
             else if sk is .OwnedBox { slot_orig.get_cloned(slot) ?? [] } else { [] }
         },
         .Copy { src, .. } => {
             let sk = reg_kind(m, f, src)
             if dk is .SharedBox || dk is .MutBox {
-                if sk is .SharedBox || sk is .MutBox { reg_orig.get_cloned(src) ?? [ORIGIN_LOCAL] }
-                else if sk is .OwnedBox { reg_orig.get_cloned(src) ?? [ORIGIN_LOCAL] } else { [] }
+                if sk is .SharedBox || sk is .MutBox { reg_orig.get_cloned(src) ?? default_origin(resolve_locals) }
+                else if sk is .OwnedBox { reg_orig.get_cloned(src) ?? default_origin(resolve_locals) } else { [] }
             } else if dk is .OwnedBox {
-                if type_has_borrow(m, f.reg_types[dst.to_u64()], 0u64) { reg_orig.get_cloned(src) ?? [] } else { [ORIGIN_LOCAL] }
+                if type_has_borrow(m, f.reg_types[dst.to_u64()], 0u64) { reg_orig.get_cloned(src) ?? [] } else { [] }
             } else { [] }
         },
-        .StrSlice { src, .. } | .SliceSub { src, .. } => reg_orig.get_cloned(src) ?? [ORIGIN_LOCAL],
+        .StrSlice { src, .. } | .SliceSub { src, .. } => reg_orig.get_cloned(src) ?? default_origin(resolve_locals),
         .BufSlice { place, .. } => {
-            if dk is .SharedBox || dk is .MutBox { place_origin(m, f, place, slot_orig) }
-            else { [ORIGIN_LOCAL] }
+            if dk is .SharedBox || dk is .MutBox { place_origin(m, f, place, slot_orig, resolve_locals) }
+            else { default_origin(resolve_locals) }
         },
         .BufStrView { place, .. } => {
-            if dk is .SharedBox { place_origin(m, f, place, slot_orig) } else { [ORIGIN_LOCAL] }
+            if dk is .SharedBox { place_origin(m, f, place, slot_orig, resolve_locals) } else { default_origin(resolve_locals) }
         },
         .Call { callee, args, .. } => {
             let row = find_function_row(m, callee)
@@ -89,27 +145,33 @@ priv fn origins_for_inst(m: compiler.BirModule, f: compiler.BirFunction, op: com
             if borrowed {
                 let acc: Vec<u32> = []
                 for arg in args {
-                    let a = arg_origin(m, f, arg, slot_orig, reg_orig)
-                    let (m2, _) = orig_union(acc, a)
-                    acc = m2
+                    let contributes = match arg {
+                        .ByValue { reg, .. } => !scalar_like(m, f.reg_types[reg.to_u64()]),
+                        .ByPlace { place, .. } => !scalar_like(m, compiler.place_ty(f, place)),
+                    }
+                    if contributes {
+                        let a = arg_origin(m, f, arg, slot_orig, reg_orig, resolve_locals)
+                        let (m2, _) = orig_union(acc, a)
+                        acc = m2
+                    }
                 }
                 acc
-            } else if dk is .OwnedBox { [ORIGIN_LOCAL] } else { [] }
+            } else if dk is .OwnedBox { [] } else { [] }
         },
         .ExtractField { base, .. } => {
             if dk is .SharedBox || dk is .MutBox {
                 let o = reg_orig.get_cloned(base) ?? []
-                if o.len() != 0 { o } else { [ORIGIN_LOCAL] }
+                if o.len() != 0 { o } else { default_origin(resolve_locals) }
             } else if dk is .OwnedBox {
-                if type_has_borrow(m, f.reg_types[dst.to_u64()], 0u64) { reg_orig.get_cloned(base) ?? [] } else { [ORIGIN_LOCAL] }
+                if type_has_borrow(m, f.reg_types[dst.to_u64()], 0u64) { reg_orig.get_cloned(base) ?? [] } else { [] }
             } else { [] }
         },
         .ExtractEnumField { src, .. } => {
             if dk is .SharedBox || dk is .MutBox {
                 let o = reg_orig.get_cloned(src) ?? []
-                if o.len() != 0 { o } else { [ORIGIN_LOCAL] }
+                if o.len() != 0 { o } else { default_origin(resolve_locals) }
             } else if dk is .OwnedBox {
-                if type_has_borrow(m, f.reg_types[dst.to_u64()], 0u64) { reg_orig.get_cloned(src) ?? [] } else { [ORIGIN_LOCAL] }
+                if type_has_borrow(m, f.reg_types[dst.to_u64()], 0u64) { reg_orig.get_cloned(src) ?? [] } else { [] }
             } else { [] }
         },
         .MakeStruct { fields, .. } | .MakeEnum { fields, .. } => {
@@ -131,8 +193,8 @@ priv fn origins_for_inst(m: compiler.BirModule, f: compiler.BirFunction, op: com
             acc
         },
         _ => {
-            if dk is .OwnedBox { [ORIGIN_LOCAL] }
-            else if dk is .SharedBox || dk is .MutBox { [ORIGIN_LOCAL] }
+            if dk is .OwnedBox { default_origin(resolve_locals) }
+            else if dk is .SharedBox || dk is .MutBox { default_origin(resolve_locals) }
             else { [] }
         },
     }
@@ -140,47 +202,50 @@ priv fn origins_for_inst(m: compiler.BirModule, f: compiler.BirFunction, op: com
 
 priv fn analyze_return_loan(m: compiler.BirModule, f: compiler.BirFunction, item: str) -> ReturnLoan fails { RustEmitError } {
     if !type_may_borrow(m, f.return_type) {
-        return ReturnLoan { borrowed: false, lifetime: "" }
+        return ReturnLoan { borrowed: false, lifetime: "", params: [] }
     }
     let slot_orig = Map.new<u32, Vec<u32>>()
     let reg_orig = Map.new<u32, Vec<u32>>()
-    let changed = true
-    let iter = 0u64
-    while changed && iter < 64u64 {
-        changed = false
-        iter += 1u64
-        for block in f.blocks {
-            for inst in block.insts {
-                match inst.op {
-                    .StorePlace { place, src } => {
-                        if place.projections.len() == 0u64 {
-                            let sk = slot_kind(m, f, place.root)
-                            if sk is .SharedBox || sk is .MutBox || sk is .OwnedBox {
-                                // An empty origin set means the source carries no loan yet
-                                // (for example the `.None` variant of a borrowed aggregate);
-                                // it must not poison the slot with a local origin.
-                                let so = reg_orig.get_cloned(src) ?? []
-                                if so.len() != 0u64 {
-                                    let cur = slot_orig.get_cloned(place.root) ?? []
-                                    let (merged, ch) = orig_union(cur, so)
-                                    if ch {
-                                        slot_orig.insert(place.root, merged)
-                                        changed = true
+    for phase in 0..2u64 {
+        let resolve_locals = phase == 1u64
+        let changed = true
+        let iter = 0u64
+        while changed && iter < 64u64 {
+            changed = false
+            iter += 1u64
+            for block in f.blocks {
+                for inst in block.insts {
+                    match inst.op {
+                        .StorePlace { place, src } => {
+                            if place.projections.len() == 0u64 {
+                                let sk = slot_kind(m, f, place.root)
+                                if sk is .SharedBox || sk is .MutBox || sk is .OwnedBox {
+                                    // An empty origin set means the source carries no loan yet
+                                    // (for example the `.None` variant of a borrowed aggregate);
+                                    // it must not poison the slot with a local origin.
+                                    let so = reg_orig.get_cloned(src) ?? []
+                                    if so.len() != 0u64 {
+                                        let cur = slot_orig.get_cloned(place.root) ?? []
+                                        let (merged, ch) = orig_union(cur, so)
+                                        if ch {
+                                            slot_orig.insert(place.root, merged)
+                                            changed = true
+                                        }
                                     }
                                 }
                             }
+                        },
+                        _ => (),
+                    }
+                    let (dst_opt, _) = compiler.op_defs(inst.op)
+                    if dst_opt is .Some(dst) {
+                        let o = origins_for_inst(m, f, inst.op, dst, slot_orig, reg_orig, item, resolve_locals)
+                        let cur = reg_orig.get_cloned(dst) ?? []
+                        let (merged, ch) = orig_union(cur, o)
+                        if ch {
+                            reg_orig.insert(dst, merged)
+                            changed = true
                         }
-                    },
-                    _ => (),
-                }
-                let (dst_opt, _) = compiler.op_defs(inst.op)
-                if dst_opt is .Some(dst) {
-                    let o = origins_for_inst(m, f, inst.op, dst, slot_orig, reg_orig, item)
-                    let cur = reg_orig.get_cloned(dst) ?? []
-                    let (merged, ch) = orig_union(cur, o)
-                    if ch {
-                        reg_orig.insert(dst, merged)
-                        changed = true
                     }
                 }
             }
@@ -196,11 +261,11 @@ priv fn analyze_return_loan(m: compiler.BirModule, f: compiler.BirFunction, item
     }
     if origins.len() == 0u64 {
         if !type_borrowed_return(m, f.return_type) {
-            return ReturnLoan { borrowed: true, lifetime: "'static" }
+            return ReturnLoan { borrowed: true, lifetime: "'static", params: [] }
         }
         fail RustEmitError.Unsupported { item: item.clone(), message: "borrowed return has no traceable origin" }
     }
-    let has_param = false
+    let source_params: Vec<u32> = []
     let has_static = false
     for x in origins {
         if x == ORIGIN_LOCAL {
@@ -213,10 +278,10 @@ priv fn analyze_return_loan(m: compiler.BirModule, f: compiler.BirFunction, item
             if !is_param {
                 fail RustEmitError.Unsupported { item: item.clone(), message: "unrepresentable borrowed return origin #${x}" }
             }
-            has_param = true
+            source_params.push(x)
         }
     }
-    if has_param { return ReturnLoan { borrowed: true, lifetime: "'a" } }
-    if has_static { return ReturnLoan { borrowed: true, lifetime: "'static" } }
+    if source_params.len() != 0u64 { return ReturnLoan { borrowed: true, lifetime: "'a", params: source_params } }
+    if has_static { return ReturnLoan { borrowed: true, lifetime: "'static", params: [] } }
     fail RustEmitError.Unsupported { item: item.clone(), message: "borrowed return has no traceable origin" }
 }

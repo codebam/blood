@@ -232,50 +232,48 @@ slice; and `getauxval(AT_PLATFORM)` returns the synthetic region key
 (`x86_64` or `aarch64`), while `AT_SECURE` is a scalar lookup. Generated code never
 dereferences a host pointer.
 
-Not covered by this boundary, and still explicit unsupported-CCall refusals:
-- **Vein Wayland server and nested clients:** `vein_wl_display_create/destroy/get_fd`,
-  `vein_wl_display_add_socket_auto`, `vein_wl_client_create_fd/get_creds/destroy`,
-  `vein_wl_global_create/destroy`, `vein_wl_resource_create_server/destroy`,
-  `vein_wl_obj_*`, `vein_wl_post_event/error/no_memory`,
-  `vein_wl_set_default_output`, `vein_wl_set_dmabuf_feedback`,
-  `vein_wl_set_output_hdr/scale`, `vein_wl_set_surface_output`,
-  `vein_wl_add_output_global`, `vein_wl_upsert_toplevel_snap`,
-  `vein_wl_remove_toplevel_snap`, `vein_wl_shm_*`, `vein_wl_dispatch_once`,
-  `vein_wl_event_count`, `vein_wl_pop_event`, `vein_wl_flush_clients`, and
-  `vein_nested_create/destroy/get_fd/dispatch/pop_event/present_shm`. These functions
-  own `libwayland-server`/`libwayland-client` objects and protocol state from
-  Vein's C shim; a safe host wrapper would have to link and re-implement the Wayland
-  server and nested-client state machine, which is an app-source/architecture change.
-  `vein_loop_poll` is refused as well because its multi-word `RawLoopEvent` C record is
-  not a scalar crossing.
-- **Xwayland WM and launchers:** `vein_xw_wm_*` (all functions, including
-  `vein_xw_wm_ungrab_keyboard`) depend on an `xcb_connection_t` and EWMH/ICCCM state
-  created by `vein_xw_wm_connect`; `vein_xw_probe_ei_portal` and `vein_xw_spawn`
-  fork/exec Xwayland. These need `libxcb` linkage/state or process launch.
-- **DRM/GBM, GLES, Vulkan, input, xkb, udev and seat:** `vein_drm_*`,
-  `vein_gles_*`, `vein_vk_*`, `vein_input_*`, `vein_xkb_*`, `vein_udev_*` and the
-  stateful `vein_seat_open/close/get_fd/dispatch/switch_session/open_device/close_device/pop_event/name/is_active`
-  functions are thin Blood bindings over libdrm/gbm, EGL/GLESv2, Vulkan, libinput/
-  libxkbcommon, libudev and libseat objects.
-- **D-Bus, PipeWire, desktop launch/scan and shell spawn:** `artery_dbus_*`
-  (libdbus-1 via `dlopen`), `artery_pw_video_*` (PipeWire), and
-  `artery_sys_scan_desktop_apps`, `artery_sys_launch_desktop_app_env`,
-  `artery_sys_spawn_sh`, `artery_sys_spawn_shell` remain refused. Launch and process
-  spawning stay outside the host boundary. `artery_sys_setenv` is intentionally not
-  attempted (separate policy card).
+Audited native bridge (`tools/libvein_native/`):
+Library-backed Vein and Artery calls are lowered through an audited native bridge built by
+`tools/libvein_native/build.sh`. The bridge compiles unmodified copies of the pinned
+Artery/Vein C shims (`shim/vein/`, `shim/artery/`, `shim/artery_dbus/`; provenance and
+revisions are in `tools/libvein_native/README.md`) into `libvein_native.a` and links the
+native libraries they use (`libwayland-server`, `libwayland-client`, `libdrm`, `libgbm`,
+`libEGL`, `libGLESv2`, `libvulkan`, `libseat`, `libudev`, `libinput`, `libxkbcommon`,
+the `libxcb` family and `libpipewire-0.3`). `bridge.c` exposes one fixed C wrapper per
+symbol that unpacks only 64-bit scalar words, reconstructs C structs in C stack storage,
+calls the pinned shim, and copies scalar/struct outputs back. Generated application Rust
+calls only `blood_rust_host::vein_native_call(name, &mut [u64])`; the symbol name is chosen
+by the emitter from the fixed allowlist in `compiler/rust/bridge.blood` and never
+interpolated from input. `tools/gen-rust-host.blood` names each linked library and the static
+archive, and generated application Rust remains under `#![forbid(unsafe_code)]`.
+Descriptors created by bridge shims and handed to Blood are registered in the trusted host
+crate's owner map (`blood_rust_host_track_fd`); descriptors the bridge consumes or closes
+are released first (`blood_rust_host_forget_fd`). Native handles stay opaque words. This
+covers the Vein Wayland server and nested client, Xwayland WM and launchers, DRM/GBM,
+EGL/GLES, Vulkan, input/xkb, udev/seat and event-loop families, the Artery D-Bus, PipeWire,
+PAM and compositor syscall helpers, and the desktop scan/launch/shell helpers.
+`artery_sys_setenv` remains intentionally absent (separate policy card), and any symbol
+outside the audited bridge allowlist is still an explicit unsupported-CCall refusal with no
+partial output.
 
-For programs using these bindings, generate the trusted crate from the checkout
-(never from application input), review it, then link it separately:
+For programs using these bindings, build the audited bridge and generate the trusted crate
+from the checkout (never from application input), review them, then link them separately:
 
+    bash tools/libvein_native/build.sh "$WORK/native"
+    link_flags=$(cat "$WORK/native/link-flags.txt")
     blood run --offline tools/gen-rust-host.blood > "$WORK/host.rs"
-    rustc --edition 2021 --test "$WORK/host.rs" -o "$WORK/host-tests"
+    rustc --edition 2021 --test "$WORK/host.rs" \
+        -L native="$WORK/native" $link_flags -o "$WORK/host-tests"
     "$WORK/host-tests"
     rustc --edition 2021 --crate-name blood_rust_host --crate-type rlib \
+        -L native="$WORK/native" $link_flags \
         "$WORK/host.rs" -o "$WORK/libblood_rust_host.rlib"
     rustc -F unsafe-code --edition 2021 OUT.rs \
+        -L native="$WORK/native" $link_flags \
         --extern blood_rust_host="$WORK/libblood_rust_host.rlib" -o program
 
-The host crate alone contains foreign declarations and unsafe calls. It requires
+The host crate and the audited native bridge contain all foreign declarations and unsafe
+calls. The host crate requires
 glibc's live C standard streams: no native component may close or rebind them.
 Only libc sees its own stream pointers, and every `i32` is a valid Linux C exit
 status argument. The application cannot pass a pointer or choose a C symbol.
@@ -285,13 +283,19 @@ against the kernel: flags, errno mapping, descriptor ownership, inotify events,
 listen/accept/peercred, file modes and atomic writes, process wait/kill, the async
 status worker, Vein epoll/timer/signalfd/eventfd, Xwayland socketpair/pipe/display-fd/waitpid/kill,
 Wayland descriptor classification and sealed memfds, seat SCM_RIGHTS transfer, current-user
-lookup, PAM service validation and conversion, compositor pixel math, PAM async state, and
-the raw-byte path, auxiliary-vector, uname, entropy, page-size and sync wrappers.
-`bash tests/rust-backend/host/run.sh BLOOD_BIN` generates the crate, runs that suite, builds
-the rlib, and compiles/runs the focused fixtures in `tests/rust-backend/host/fixtures/` with
-`-F unsafe-code`, including `host_vein.blood` (all new syscall wrappers),
-`host_vein_refusal.blood` (library-backed Vein refusal with no output) and the
-signature-mismatch refusal.
+lookup, PAM service validation and conversion, compositor pixel math, PAM async state, the
+native bridge roundtrip (Wayland display lifecycle, struct-slice poll and descriptor
+tracking) and the raw-byte path, auxiliary-vector, uname, entropy, page-size and sync
+wrappers. Runtime helpers also cover plain `open`/`read`/`close`, `getenv`, `mkdir`, `rmdir`,
+`unlink`, `readlink`, `pread`, `getcwd`, `getdents64`, `getppid`, `nanosleep` and `fcntl`;
+`pthread_atfork` registration and `@indirect`/`dlsym` profiling pointers are no-ops because the
+Rust backend does not run native profiling hooks. `bash tests/rust-backend/host/run.sh BLOOD_BIN`
+builds `libvein_native.a`, generates
+the crate, runs that suite, builds the rlib, and compiles/runs the focused fixtures in
+`tests/rust-backend/host/fixtures/` with `-F unsafe-code`, including `host_native.blood`
+(the native bridge from generated Blood Rust), `host_vein.blood` (all new syscall wrappers),
+`host_vein_refusal.blood` (a symbol outside the audited bridge allowlist refused with no
+output) and the signature-mismatch refusal.
 
 ## Supported subset
 
@@ -387,6 +391,23 @@ signature-mismatch refusal.
   closures are refused with explicit diagnostics. The `runtime/closures` and
   `aggregate/function_values` fixtures cover closure captures, higher-order calls and function
   pointers.
+- **Dedicated threads, atomics and heap runtime:** `std.sys.Thread.spawn` lowers to an OS
+  thread that runs the entry closure's function pointer with the moved argument;
+  `Thread.is_finished` checks completion and `Thread.join` waits for and returns the result.
+  `Thread.Options` prechecking and the native spawn-failure `Err` path are not reproduced:
+  a failed OS spawn runs the entry inline and returns `.Ok`. Single-scalar `@interior_mut`
+  structs (`std.sync.Atomic<T>`) lower to `Arc<std::sync::atomic::Atomic*>`, and runtime
+  cell/atomic/heap operations use checked region keys with real atomics. `SwapPlaces` lowers
+  to sequential read/write swaps (cloning owned temporaries), `VolatileZero` zeroes slice
+elements before `black_box`, and FIPS 180-4 `CryptoSha256Blocks` runs a pure-Rust SHA-256
+block compressor. `AtomicAddr` of a scalar atomic/cell yields a shared runtime key so
+`Cell<T>` works through borrowed parameters and shared copies. `Park`/wake use a
+`Condvar`-backed table, and `RtAtomicAddI64`, `RtMemcpy`/`RtMemmove`/`RtMemcmp`,
+`Crc32Ieee`, `CurrentTid`, `RtSlicePtr`, `RtSliceFromParts`, `RtJobParts`, and
+region-backed `mmap`/`munmap`/`mprotect`/`posix_memalign` lower to safe Rust.
+Self-recursive enum payloads are boxed (`Option<Box<Enum>>`) so generated types have finite
+size; borrowed-return origin analysis runs a two-phase fixpoint so owned values constructed in
+one branch do not poison the returned borrow.
 - **Typed failures and static services:** `fails { ... }` rows lower to generated Rust
   error enums with `fail`, `?`, `try`/`catch` and `??`; `needs` calls resolved statically
   through `provide` and layers are specialized, including layer swaps and nested needs.
@@ -394,8 +415,8 @@ signature-mismatch refusal.
 ## Limitations
 
 - **No `f16`:** `f16` types, literals, casts and SIMD lanes are refused; use `f32`/`f64`.
-- **Unsupported language features:** general arena allocation, arbitrary raw memory, threads/tasks,
-  general FFI, x60@budgetx60/contracts, and general host I/O or x60std.sysx60 services (including x60Stdiox60)
+- **Unsupported language features:** general arena allocation, arbitrary raw memory, task
+  pools/scheduling, general FFI, x60@budgetx60/contracts, and general host I/O or x60std.sysx60 services (including x60Stdiox60)
   are outside the MVP. A rejected foreign call (`CCall`) reports the C symbol and the calling
   Blood item. The `unsupported` fixture group keeps required rejections for fallible
   Stdio-dependent programs (an `f64` program, `Map` lookups and a tuple program); any BIR
@@ -424,7 +445,8 @@ signature-mismatch refusal.
   snapshot storage (`Vec<T>`) so Rust borrow scopes remain valid across state-machine arms.
   Raw host pointers are still not values: `AT_PLATFORM`, `RawCPath`, `CNameStack256` and
   `std.bytes.Bytes` path headers are served through checked region keys and offsets, never host
-  pointers. Library-backed `vein_wl_*`/`vein_xw_wm_*` calls remain explicit refusals.
+  pointers. Library-backed Vein/Artery calls go through the audited native bridge described in
+  the host boundary section; symbols outside that allowlist remain explicit refusals.
 - **Strict ownership lowering:** implicit copies of owned values, moves from borrowed
   places, mutation through shared borrows, and owned stores from arbitrary borrowed views
   are refused rather than silently cloned. Borrowed text copied into an owned `str`

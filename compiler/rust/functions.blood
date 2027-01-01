@@ -47,9 +47,6 @@ priv fn closure_rust_type(m: compiler.BirModule, ty: u32, lifetime: str, item: s
     if !is_closure_ty(m, ty) {
         fail RustEmitError.Unsupported { item: item.clone(), message: "type ${type_description(m, ty)}".clone() }
     }
-    if closure_is_forwarding(m, ty) {
-        fail RustEmitError.Unsupported { item: item.clone(), message: "forwarding closure".clone() }
-    }
     let lt = if lifetime == "" { "'_" } else { lifetime }
     "std::rc::Rc<${closure_type_name(m, ty)}<${lt}>>"
 }
@@ -81,6 +78,17 @@ priv fn fn_param_rust_type(m: compiler.BirModule, p: compiler.BirFnParam, lifeti
     }
 }
 
+priv fn fn_returns_mut_view(m: compiler.BirModule, f: compiler.BirFunction, ret: u32) -> bool {
+    if m.types[ret.to_u64()] is .Mut { .. } { return true }
+    if !type_borrowed_return(m, ret) { return false }
+    for block in f.blocks {
+        if block.term is .Return { value, .. } {
+            if reg_kind(m, f, value) is .MutBox || reg_defined_mut_view(m, f, value) { return true }
+        }
+    }
+    false
+}
+
 priv fn fn_return_rust_type(m: compiler.BirModule, ret: u32, lifetime: str, item: str) -> str fails { RustEmitError } {
     if type_borrowed_return(m, ret) {
         let mutable = m.types[ret.to_u64()] is .Mut { .. }
@@ -100,7 +108,7 @@ priv fn fn_pointer_type(m: compiler.BirModule, params: Vec<compiler.BirFnParam>,
         let k = kind_for_param(m, p.ty, p.convention)
         k is .SharedDirect || k is .MutDirect
     }
-    let tied = ret_borrowed && any_ref
+    let tied = any_ref
     let lt = if tied { "'f" } else if ret_borrowed { "'static" } else { "" }
     let prefix = if tied { "for<'f> " } else { "" }
     let s = "${prefix}fn("
@@ -236,9 +244,6 @@ priv fn closure_creation_expr(m: compiler.BirModule, f: compiler.BirFunction, ds
     if !is_closure_ty(m, dst_ty) {
         fail RustEmitError.Unsupported { item: item.clone(), message: "stack closure destination is ${type_description(m, dst_ty)}".clone() }
     }
-    if closure_is_forwarding(m, dst_ty) {
-        fail RustEmitError.Unsupported { item: item.clone(), message: "forwarding closure".clone() }
-    }
     let row = find_function_row(m, code) ?? fail RustEmitError.Link { item: "def#$code".clone(), message: "missing closure body".clone() }
     let cf = m.functions[row].function
     if captures.len() > cf.params.len() { fail RustEmitError.Malformed { item: item.clone(), at: 0u64 } }
@@ -270,9 +275,6 @@ priv fn make_fn_expr(m: compiler.BirModule, f: compiler.BirFunction, dst: u32, c
     if dst.to_u64() >= f.reg_types.len() { fail RustEmitError.Malformed { item: item.clone(), at: dst.to_u64() } }
     let dst_ty = f.reg_types[dst.to_u64()]
     if is_closure_ty(m, dst_ty) {
-        if closure_is_forwarding(m, dst_ty) {
-            fail RustEmitError.Unsupported { item: item.clone(), message: "forwarding closure".clone() }
-        }
         let row = find_function_row(m, code) ?? fail RustEmitError.Link { item: "def#$code".clone(), message: "missing closure body".clone() }
         let cf = m.functions[row].function
         let arity = match m.types[dst_ty.to_u64()] { .Closure { params, .. } => params.len(), _ => 0u64 }
@@ -314,8 +316,7 @@ priv fn call_fn_expr(m: compiler.BirModule, f: compiler.BirFunction, callee: u32
             }
             "(${val})(${callable_arg_expr(m, f, args, params, item)?})"
         },
-        .Closure { params, forwards_fails, .. } => {
-            if forwards_fails { fail RustEmitError.Unsupported { item: item.clone(), message: "forwarding closure call".clone() } }
+        .Closure { params, .. } => {
             if args.len() != params.len() { fail RustEmitError.Malformed { item: item.clone(), at: 0u64 } }
             let recv = match ck {
                 .OwnedBox => "r$callee.as_ref().unwrap()",
@@ -359,9 +360,6 @@ priv fn closure_wrap_fn_expr(m: compiler.BirModule, formal_ty: u32, fn_expr: str
     if !is_closure_ty(m, formal_ty) {
         fail RustEmitError.Unsupported { item: item.clone(), message: "closure coercion target" }
     }
-    if closure_is_forwarding(m, formal_ty) {
-        fail RustEmitError.Unsupported { item: item.clone(), message: "forwarding closure" }
-    }
     let canon = closure_canonical(m, formal_ty)
     "std::rc::Rc::new(C${canon}::__BloodFn { f0: ${fn_expr}, _blood_marker: std::marker::PhantomData })"
 }
@@ -380,8 +378,7 @@ priv fn emit_closure_enum(m: compiler.BirModule, cid: u32, variants: Vec<Closure
     let item = "closure#$cid"
     if cid.to_u64() >= m.types.len() { fail RustEmitError.Malformed { item: item.clone(), at: cid.to_u64() } }
     match m.types[cid.to_u64()] {
-        .Closure { params, ret, forwards_fails } => {
-            if forwards_fails { fail RustEmitError.Unsupported { item: item.clone(), message: "forwarding closure".clone() } }
+        .Closure { params, ret, .. } => {
             let name = closure_type_name(m, cid)
             let fptr = fn_pointer_type(m, params.clone(), ret, item)?
             out.push("#[allow(dead_code)]

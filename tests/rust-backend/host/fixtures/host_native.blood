@@ -1,0 +1,80 @@
+// host: expect-exit 42
+// Exercises the audited native Vein/Artery bridge: Wayland display lifecycle,
+// scalar/struct arguments, C strings and a struct-slice poll through the
+// trusted host crate. Run from a private directory.
+namespace host_native;
+
+@repr(C)
+@derive(Copy)
+pub struct RawLoopEvent {
+    pub token: u64
+    pub kind: u32
+    pub fd: i32
+    pub events_mask: u32
+    pub _pad: u32
+    pub timer_expirations: u64
+    pub signal_no: i32
+    pub _pad2: i32
+}
+
+extern service Native {
+    fn wl_display_create() -> u64 = "vein_wl_display_create";
+    fn wl_display_get_fd(disp_id: u64) -> i32 = "vein_wl_display_get_fd";
+    fn wl_display_destroy(disp_id: u64) = "vein_wl_display_destroy";
+    fn wl_obj_client(obj_id: u64) -> u64 = "vein_wl_obj_client";
+    fn wl_event_count(disp_id: u64) -> u32 = "vein_wl_event_count";
+    fn wl_upsert_toplevel_snap(disp_id: u64, win_id: u64, app_id: std.ffi.CStr, title: std.ffi.CStr) = "vein_wl_upsert_toplevel_snap";
+    fn wl_remove_toplevel_snap(disp_id: u64, win_id: u64) = "vein_wl_remove_toplevel_snap";
+    fn loop_epoll_create() -> i32 = "vein_loop_epoll_create";
+    fn loop_epoll_add(epfd: i32, fd: i32, mask: u32, token: u64) -> i32 = "vein_loop_epoll_add";
+    fn loop_epoll_del(epfd: i32, fd: i32) -> i32 = "vein_loop_epoll_del";
+    fn loop_epoll_close(epfd: i32) = "vein_loop_epoll_close";
+    fn loop_timer_create() -> i32 = "vein_loop_timer_create";
+    fn loop_timer_set(tfd: i32, initial_ns: u64, interval_ns: u64) -> i32 = "vein_loop_timer_set";
+    fn loop_close_fd(fd: i32) = "vein_loop_close_fd";
+    fn loop_poll(epfd: i32, timeout_ms: i32, @ptr mut out_events: [RawLoopEvent], max_events: u32, timer_fd: i32, signal_fd: i32, wake_fd: i32) -> i32 = "vein_loop_poll";
+}
+
+pub fn main() -> u8 {
+    let events: [RawLoopEvent; 1] = [RawLoopEvent {
+        token: 0u64,
+        kind: 0u32,
+        fd: 0i32,
+        events_mask: 0u32,
+        _pad: 0u32,
+        timer_expirations: 0u64,
+        signal_no: 0i32,
+        _pad2: 0i32,
+    }]
+    provide { Native } {
+        provide { std.mem.Arena } {
+            let disp = Native.wl_display_create()
+            if disp == 0u64 { return 1u8 }
+            if Native.wl_display_get_fd(disp) < 0i32 { return 2u8 }
+            if Native.wl_obj_client(12345u64) != 0u64 { return 3u8 }
+            if Native.wl_event_count(disp) != 0u32 { return 4u8 }
+            let app_id = std.ffi.CStr.from_str("host-native") catch { std.Malformed { .. } => return 5u8 }
+            let title = std.ffi.CStr.from_str("bridge") catch { std.Malformed { .. } => return 6u8 }
+            Native.wl_upsert_toplevel_snap(disp, 7u64, app_id, title)
+            Native.wl_remove_toplevel_snap(disp, 7u64)
+            Native.wl_display_destroy(disp)
+
+            let epfd = Native.loop_epoll_create()
+            if epfd < 0i32 { return 7u8 }
+            let tfd = Native.loop_timer_create()
+            if tfd < 0i32 { return 8u8 }
+            if Native.loop_epoll_add(epfd, tfd, 1u32, 0x1234u64) != 0i32 { return 9u8 }
+            if Native.loop_timer_set(tfd, 1000000u64, 0u64) != 0i32 { return 10u8 }
+            let got = Native.loop_poll(epfd, 500i32, mut events, 1u32, tfd, -1i32, -1i32)
+            if got != 1i32 { return 11u8 }
+            if events[0].token != 0x1234u64 { return 12u8 }
+            if events[0].kind != 2u32 { return 13u8 }
+            if events[0].fd != tfd { return 14u8 }
+            if events[0].timer_expirations != 1u64 { return 15u8 }
+            let _ = Native.loop_epoll_del(epfd, tfd)
+            Native.loop_epoll_close(epfd)
+            Native.loop_close_fd(tfd)
+        }
+    }
+    42u8
+}

@@ -1,0 +1,785 @@
+namespace blood.rust;
+
+/// One borrowed C-string argument to the native bridge: its argument index, the
+/// Raw wrapper enum type, and the expression naming the stored region key.
+priv struct BridgeCStr {
+    priv index: u64,
+    priv def: u32,
+    priv ro: str,
+}
+
+/// Whether a Blood call argument is passed by mutable reference (mut).
+priv fn bridge_arg_is_mut(arg: compiler.BirCallArg) -> bool {
+    match arg {
+        .ByPlace { convention, .. } => convention is .Inout,
+        .ByValue { convention, .. } => convention is .Inout,
+    }
+}
+
+priv fn bridge_symbol(symbol: str) -> bool {
+    return symbol == "artery_dbus_add_match"
+        || symbol == "artery_dbus_available"
+        || symbol == "artery_dbus_call"
+        || symbol == "artery_dbus_close"
+        || symbol == "artery_dbus_close_fds"
+        || symbol == "artery_dbus_dispatch"
+        || symbol == "artery_dbus_emit_signal"
+        || symbol == "artery_dbus_event_fd"
+        || symbol == "artery_dbus_open"
+        || symbol == "artery_dbus_open_private"
+        || symbol == "artery_dbus_poll_event"
+        || symbol == "artery_dbus_release_name"
+        || symbol == "artery_dbus_remove_match"
+        || symbol == "artery_dbus_request_name"
+        || symbol == "artery_dbus_send_call"
+        || symbol == "artery_dbus_send_error"
+        || symbol == "artery_dbus_send_reply"
+        || symbol == "artery_dbus_unique_name"
+        || symbol == "artery_dbus_unix_fd"
+        || symbol == "artery_pam_authenticate"
+        || symbol == "artery_pam_close"
+        || symbol == "artery_pam_open"
+        || symbol == "artery_pw_audio_destroy"
+        || symbol == "artery_pw_audio_drain"
+        || symbol == "artery_pw_audio_is_done"
+        || symbol == "artery_pw_audio_open"
+        || symbol == "artery_pw_audio_write"
+        || symbol == "artery_pw_decode_vorbis"
+        || symbol == "artery_pw_init"
+        || symbol == "artery_pw_pcm_free"
+        || symbol == "artery_pw_probe"
+        || symbol == "artery_pw_video_create"
+        || symbol == "artery_pw_video_destroy"
+        || symbol == "artery_pw_video_node_id"
+        || symbol == "artery_pw_video_push_dmabuf"
+        || symbol == "artery_pw_video_push_shm"
+        || symbol == "artery_pw_video_set_crop"
+        || symbol == "artery_pw_video_set_cursor"
+        || symbol == "artery_sys_draw_border_alpha"
+        || symbol == "artery_sys_fd_recv_with_fds"
+        || symbol == "artery_sys_fd_send_with_fd"
+        || symbol == "artery_sys_fd_write_all"
+        || symbol == "artery_sys_getppid"
+        || symbol == "artery_sys_launch_desktop_app_env"
+        || symbol == "artery_sys_sample_status"
+        || symbol == "artery_sys_scan_desktop_apps"
+        || symbol == "artery_sys_set_volume"
+        || symbol == "artery_sys_socketpair"
+        || symbol == "artery_sys_spawn_sh"
+        || symbol == "artery_sys_spawn_shell"
+        || symbol == "vein_drm_add_fb_from_dmabuf"
+        || symbol == "vein_drm_add_fb_from_dmabuf_planes"
+        || symbol == "vein_drm_atomic_modeset_commit"
+        || symbol == "vein_drm_close"
+        || symbol == "vein_drm_create_lease"
+        || symbol == "vein_drm_device_rdev"
+        || symbol == "vein_drm_drop_master_safe"
+        || symbol == "vein_drm_enum_connectors"
+        || symbol == "vein_drm_enum_crtcs"
+        || symbol == "vein_drm_enum_plane_formats"
+        || symbol == "vein_drm_enum_planes"
+        || symbol == "vein_drm_get_connector_modes"
+        || symbol == "vein_drm_get_fd"
+        || symbol == "vein_drm_get_gamma_size"
+        || symbol == "vein_drm_handle_events"
+        || symbol == "vein_drm_has_async_page_flip"
+        || symbol == "vein_drm_has_syncobj_timeline"
+        || symbol == "vein_drm_move_cursor"
+        || symbol == "vein_drm_open_fd"
+        || symbol == "vein_drm_parse_edid"
+        || symbol == "vein_drm_pop_flip_event"
+        || symbol == "vein_drm_present_dumb"
+        || symbol == "vein_drm_present_dumb_region"
+        || symbol == "vein_drm_present_fb"
+        || symbol == "vein_drm_restore_state"
+        || symbol == "vein_drm_revoke_lease"
+        || symbol == "vein_drm_rm_fb"
+        || symbol == "vein_drm_set_ctm"
+        || symbol == "vein_drm_set_cursor_image"
+        || symbol == "vein_drm_set_dpms"
+        || symbol == "vein_drm_set_gamma_lut"
+        || symbol == "vein_drm_set_hdr_metadata"
+        || symbol == "vein_drm_set_vrr"
+        || symbol == "vein_drm_snapshot_state"
+        || symbol == "vein_drm_syncobj_destroy"
+        || symbol == "vein_drm_syncobj_export_eventfd"
+        || symbol == "vein_drm_syncobj_import"
+        || symbol == "vein_drm_syncobj_signal"
+        || symbol == "vein_drm_syncobj_wait"
+        || symbol == "vein_drm_syncobj_wait_poll"
+        || symbol == "vein_drm_try_page_flip"
+        || symbol == "vein_drm_try_page_flip_ex"
+        || symbol == "vein_gbm_bo_create"
+        || symbol == "vein_gbm_bo_destroy"
+        || symbol == "vein_gbm_create_device"
+        || symbol == "vein_gbm_destroy_device"
+        || symbol == "vein_gles_background_effects_available"
+        || symbol == "vein_gles_bind_fbo"
+        || symbol == "vein_gles_blur_region"
+        || symbol == "vein_gles_clear"
+        || symbol == "vein_gles_create_fbo"
+        || symbol == "vein_gles_create_gbm"
+        || symbol == "vein_gles_create_scanout_fbo"
+        || symbol == "vein_gles_create_surfaceless"
+        || symbol == "vein_gles_destroy"
+        || symbol == "vein_gles_destroy_fbo"
+        || symbol == "vein_gles_destroy_texture"
+        || symbol == "vein_gles_disable_scissor"
+        || symbol == "vein_gles_draw_solid"
+        || symbol == "vein_gles_draw_texture"
+        || symbol == "vein_gles_export_dmabuf"
+        || symbol == "vein_gles_finish"
+        || symbol == "vein_gles_import_dmabuf"
+        || symbol == "vein_gles_is_gles3"
+        || symbol == "vein_gles_make_current"
+        || symbol == "vein_gles_query_dmabuf_formats"
+        || symbol == "vein_gles_read_pixels"
+        || symbol == "vein_gles_set_scissor"
+        || symbol == "vein_gles_update_shm"
+        || symbol == "vein_gles_upload_shm"
+        || symbol == "vein_input_create"
+        || symbol == "vein_input_destroy"
+        || symbol == "vein_input_device_config_calib_matrix"
+        || symbol == "vein_input_device_config_f64"
+        || symbol == "vein_input_device_config_i32"
+        || symbol == "vein_input_device_ids"
+        || symbol == "vein_input_device_name"
+        || symbol == "vein_input_dispatch"
+        || symbol == "vein_input_get_fd"
+        || symbol == "vein_input_pop_event"
+        || symbol == "vein_input_resume"
+        || symbol == "vein_input_suspend"
+        || symbol == "vein_loop_clock_monotonic_ns"
+        || symbol == "vein_loop_close_fd"
+        || symbol == "vein_loop_epoll_add"
+        || symbol == "vein_loop_epoll_close"
+        || symbol == "vein_loop_epoll_create"
+        || symbol == "vein_loop_epoll_del"
+        || symbol == "vein_loop_epoll_mod"
+        || symbol == "vein_loop_poll"
+        || symbol == "vein_loop_signal_create"
+        || symbol == "vein_loop_signal_read"
+        || symbol == "vein_loop_test_memfd_close"
+        || symbol == "vein_loop_test_memfd_create"
+        || symbol == "vein_loop_test_memfd_truncate"
+        || symbol == "vein_loop_test_memfd_write"
+        || symbol == "vein_loop_test_shm_client_attach"
+        || symbol == "vein_loop_test_shm_client_hello"
+        || symbol == "vein_loop_test_socketpair"
+        || symbol == "vein_loop_timer_create"
+        || symbol == "vein_loop_timer_disarm"
+        || symbol == "vein_loop_timer_read"
+        || symbol == "vein_loop_timer_set"
+        || symbol == "vein_loop_waker_create"
+        || symbol == "vein_loop_waker_drain"
+        || symbol == "vein_loop_waker_wake"
+        || symbol == "vein_nested_create"
+        || symbol == "vein_nested_destroy"
+        || symbol == "vein_nested_dispatch"
+        || symbol == "vein_nested_get_fd"
+        || symbol == "vein_nested_pop_event"
+        || symbol == "vein_nested_present_shm"
+        || symbol == "vein_nested_set_title"
+        || symbol == "vein_nested_shortcuts_inhibited"
+        || symbol == "vein_probe_abi"
+        || symbol == "vein_seat_close"
+        || symbol == "vein_seat_close_device"
+        || symbol == "vein_seat_dispatch"
+        || symbol == "vein_seat_fd_close"
+        || symbol == "vein_seat_fd_read"
+        || symbol == "vein_seat_fd_write"
+        || symbol == "vein_seat_fd_write_with_fd"
+        || symbol == "vein_seat_get_fd"
+        || symbol == "vein_seat_is_active"
+        || symbol == "vein_seat_name"
+        || symbol == "vein_seat_open"
+        || symbol == "vein_seat_open_device"
+        || symbol == "vein_seat_pop_event"
+        || symbol == "vein_seat_socketpair_unix"
+        || symbol == "vein_seat_switch_session"
+        || symbol == "vein_test_socketpair_client_run"
+        || symbol == "vein_udev_enum_drm"
+        || symbol == "vein_udev_enum_input"
+        || symbol == "vein_udev_monitor_close"
+        || symbol == "vein_udev_monitor_get_fd"
+        || symbol == "vein_udev_monitor_open"
+        || symbol == "vein_udev_monitor_pop_event"
+        || symbol == "vein_vk_begin_frame"
+        || symbol == "vein_vk_capture_and_blur"
+        || symbol == "vein_vk_clear_lut"
+        || symbol == "vein_vk_create"
+        || symbol == "vein_vk_create_scanout_target"
+        || symbol == "vein_vk_create_target"
+        || symbol == "vein_vk_destroy"
+        || symbol == "vein_vk_destroy_target"
+        || symbol == "vein_vk_destroy_texture"
+        || symbol == "vein_vk_device_name"
+        || symbol == "vein_vk_draw_solid"
+        || symbol == "vein_vk_draw_texture"
+        || symbol == "vein_vk_end_frame"
+        || symbol == "vein_vk_end_frame_nosync"
+        || symbol == "vein_vk_has_dmabuf_import"
+        || symbol == "vein_vk_has_external_semaphore"
+        || symbol == "vein_vk_has_lut"
+        || symbol == "vein_vk_has_ycbcr"
+        || symbol == "vein_vk_import_dmabuf"
+        || symbol == "vein_vk_query_dmabuf_formats"
+        || symbol == "vein_vk_read_pixels"
+        || symbol == "vein_vk_read_pixels_bgra"
+        || symbol == "vein_vk_update_shm"
+        || symbol == "vein_vk_upload_lut"
+        || symbol == "vein_vk_upload_shm"
+        || symbol == "vein_wl_add_output_global"
+        || symbol == "vein_wl_client_create_fd"
+        || symbol == "vein_wl_client_destroy"
+        || symbol == "vein_wl_client_get_creds"
+        || symbol == "vein_wl_client_set_caps"
+        || symbol == "vein_wl_close_fd"
+        || symbol == "vein_wl_create_memfd_with_bytes"
+        || symbol == "vein_wl_dispatch_once"
+        || symbol == "vein_wl_display_add_socket"
+        || symbol == "vein_wl_display_add_socket_auto"
+        || symbol == "vein_wl_display_create"
+        || symbol == "vein_wl_display_destroy"
+        || symbol == "vein_wl_display_get_fd"
+        || symbol == "vein_wl_event_count"
+        || symbol == "vein_wl_fd_is_unix_listening_socket"
+        || symbol == "vein_wl_fd_is_watchable_close_fd"
+        || symbol == "vein_wl_flush_clients"
+        || symbol == "vein_wl_global_create"
+        || symbol == "vein_wl_global_destroy"
+        || symbol == "vein_wl_obj_client"
+        || symbol == "vein_wl_obj_color_id"
+        || symbol == "vein_wl_obj_iface"
+        || symbol == "vein_wl_obj_output_id"
+        || symbol == "vein_wl_obj_version"
+        || symbol == "vein_wl_obj_window_id"
+        || symbol == "vein_wl_pop_event"
+        || symbol == "vein_wl_post_error"
+        || symbol == "vein_wl_post_event"
+        || symbol == "vein_wl_post_no_memory"
+        || symbol == "vein_wl_remove_toplevel_snap"
+        || symbol == "vein_wl_resource_create_server"
+        || symbol == "vein_wl_resource_destroy"
+        || symbol == "vein_wl_set_default_output"
+        || symbol == "vein_wl_set_dmabuf_feedback"
+        || symbol == "vein_wl_set_output_hdr"
+        || symbol == "vein_wl_set_output_scale"
+        || symbol == "vein_wl_set_surface_output"
+        || symbol == "vein_wl_shm_buffer_meta"
+        || symbol == "vein_wl_shm_buffer_size"
+        || symbol == "vein_wl_shm_copy_buffer"
+        || symbol == "vein_wl_shm_init"
+        || symbol == "vein_wl_shm_write_buffer"
+        || symbol == "vein_wl_upsert_toplevel_snap"
+        || symbol == "vein_xkb_create_rmlvo"
+        || symbol == "vein_xkb_create_test_memfd"
+        || symbol == "vein_xkb_destroy"
+        || symbol == "vein_xkb_export_keymap_memfd"
+        || symbol == "vein_xkb_feed_key"
+        || symbol == "vein_xkb_get_mods"
+        || symbol == "vein_xkb_keymap_from_fd_safe"
+        || symbol == "vein_xw_close_fd"
+        || symbol == "vein_xw_kill"
+        || symbol == "vein_xw_pipe"
+        || symbol == "vein_xw_probe_ei_portal"
+        || symbol == "vein_xw_read_display_fd"
+        || symbol == "vein_xw_sleep_ms"
+        || symbol == "vein_xw_socketpair"
+        || symbol == "vein_xw_spawn"
+        || symbol == "vein_xw_waitpid"
+        || symbol == "vein_xw_wm_atom"
+        || symbol == "vein_xw_wm_atom_name"
+        || symbol == "vein_xw_wm_change_property_atoms"
+        || symbol == "vein_xw_wm_change_property_bytes"
+        || symbol == "vein_xw_wm_change_property_u32"
+        || symbol == "vein_xw_wm_clear_selection_owner"
+        || symbol == "vein_xw_wm_configure_window"
+        || symbol == "vein_xw_wm_connect"
+        || symbol == "vein_xw_wm_convert_selection"
+        || symbol == "vein_xw_wm_delete_property"
+        || symbol == "vein_xw_wm_disconnect"
+        || symbol == "vein_xw_wm_fd"
+        || symbol == "vein_xw_wm_flush"
+        || symbol == "vein_xw_wm_get_fullscreen_monitors"
+        || symbol == "vein_xw_wm_get_net_wm_state"
+        || symbol == "vein_xw_wm_get_property_atoms"
+        || symbol == "vein_xw_wm_get_property_bytes"
+        || symbol == "vein_xw_wm_get_property_text"
+        || symbol == "vein_xw_wm_get_property_u32"
+        || symbol == "vein_xw_wm_get_property_u64"
+        || symbol == "vein_xw_wm_get_selection_owner"
+        || symbol == "vein_xw_wm_get_size_hints"
+        || symbol == "vein_xw_wm_get_transient_for"
+        || symbol == "vein_xw_wm_get_window_attrs"
+        || symbol == "vein_xw_wm_get_window_type_floating"
+        || symbol == "vein_xw_wm_get_wm_class"
+        || symbol == "vein_xw_wm_grab_keyboard"
+        || symbol == "vein_xw_wm_map_window"
+        || symbol == "vein_xw_wm_poll_event"
+        || symbol == "vein_xw_wm_root"
+        || symbol == "vein_xw_wm_select_window_events"
+        || symbol == "vein_xw_wm_send_client_message"
+        || symbol == "vein_xw_wm_send_delete"
+        || symbol == "vein_xw_wm_send_selection_notify"
+        || symbol == "vein_xw_wm_set_active_window"
+        || symbol == "vein_xw_wm_set_focus"
+        || symbol == "vein_xw_wm_set_net_wm_state"
+        || symbol == "vein_xw_wm_set_selection_owner"
+        || symbol == "vein_xw_wm_set_xsettings"
+        || symbol == "vein_xw_wm_ungrab_keyboard"
+        || symbol == "vein_xw_wm_unmap_window"
+        || symbol == "vein_xw_wm_warp_pointer"
+        || symbol == "vein_xw_wm_window"
+}
+
+/// The @repr(C)/@repr(transparent) definition behind a struct-typed value.
+priv fn bridge_struct_def(m: compiler.BirModule, ty: u32) -> Option<u32> {
+    if ty.to_u64() >= m.types.len() { return .None }
+    match m.types[ty.to_u64()] {
+        .Struct { def } => .Some(def),
+        _ => .None,
+    }
+}
+
+/// Number of 64-bit words a Blood value occupies in the bridge word stream.
+priv fn bridge_type_words(m: compiler.BirModule, ty: u32, depth: u64) -> u64 {
+    if depth > 16u64 || ty.to_u64() >= m.types.len() { return 0u64 }
+    match m.types[ty.to_u64()] {
+        .Scalar { .. } | .Bool | .Unit => 1u64,
+        .Array { elem, len } => bridge_type_words(m, elem, depth + 1u64) * len.to_u64(),
+        .Struct { def } => {
+            let row = compiler.struct_at(m, def) ?? return 0u64
+            let s = m.structs[row.to_u64()]
+            let total = 0u64
+            for field in s.fields {
+                total += bridge_type_words(m, field.ty, depth + 1u64)
+            }
+            total
+        },
+        _ => 0u64,
+    }
+}
+
+/// The element type of any slice-like Blood value ([T], buf<T>, [T; N], view [T]).
+priv fn bridge_slice_elem(m: compiler.BirModule, ty: u32) -> Option<u32> {
+    if ty.to_u64() >= m.types.len() { return .None }
+    match m.types[ty.to_u64()] {
+        .Slice { elem } | .Buf { elem } | .Array { elem, .. } => .Some(elem),
+        .View { elem } => if elem.to_u64() < m.types.len() {
+            match m.types[elem.to_u64()] {
+                .Slice { elem: inner } => .Some(inner),
+                _ => .None,
+            }
+        } else { .None },
+        _ => .None,
+    }
+}
+
+/// Element accessor inside a storage array/field: non-scalar elements are
+/// stored as Option<T>.
+priv fn bridge_slot_expr(m: compiler.BirModule, elem: u32, base: str, writable: bool) -> str {
+    if scalar_like(m, elem) { return base.clone() }
+    if writable { "(${base}).as_mut().unwrap()" } else { "(${base}).as_ref().unwrap()" }
+}
+
+/// A reference to a place or register holding a whole struct/record.
+priv fn bridge_reg_base(m: compiler.BirModule, f: compiler.BirFunction, reg: u32, writable: bool, item: str) -> Option<str> fails { RustEmitError } {
+    let kind = reg_kind(m, f, reg)
+    match kind {
+        .Scalar => .None,
+        .OwnedBox => if writable {
+            .Some("r${reg}.as_mut().unwrap()")
+        } else {
+            .Some("r${reg}.as_ref().unwrap()")
+        },
+        .SharedBox => if writable {
+            .None
+        } else {
+            .Some("(*r${reg}.as_ref().unwrap())")
+        },
+        .MutBox => if writable {
+            .Some("(**r${reg}.as_mut().unwrap())")
+        } else {
+            .Some("(**r${reg}.as_ref().unwrap())")
+        },
+        .SharedDirect => if writable { .None } else { .Some("(*r${reg})") },
+        .MutDirect => .Some("(*r${reg})"),
+    }
+}
+
+/// The Rust place expression naming a struct-valued argument.
+priv fn bridge_struct_base(m: compiler.BirModule, f: compiler.BirFunction, arg: compiler.BirCallArg, writable: bool, item: str) -> Option<str> fails { RustEmitError } {
+    match arg {
+        .ByPlace { place, .. } => {
+            let acc = place_access(m, f, place, writable, item)?
+            .Some(acc.ro)
+        },
+        .ByValue { reg, .. } => bridge_reg_base(m, f, reg, writable, item)?
+    }
+}
+
+/// The &mut T place expression for a scalar mut C parameter.
+priv fn bridge_scalar_ptr(m: compiler.BirModule, f: compiler.BirFunction, arg: compiler.BirCallArg, scalar: compiler.BirScalar, item: str) -> Option<str> fails { RustEmitError } {
+    match arg {
+        .ByPlace { place, convention: .Inout } => {
+            let acc = place_access(m, f, place, true, item)?
+            if !type_scalar_is(m, acc.ty, scalar) { return .None }
+            .Some(acc.ro)
+        },
+        .ByValue { reg, convention: .Inout } => {
+            let ty = f.reg_types[reg.to_u64()]
+            if !type_scalar_is(m, ty, scalar) { return .None }
+            .Some("(&mut r${reg})")
+        },
+        _ => .None,
+    }
+}
+
+/// The borrowed slice expression for a struct-element @ptr parameter.
+priv fn bridge_struct_slice_expr(m: compiler.BirModule, f: compiler.BirFunction, arg: compiler.BirCallArg, writable: bool, item: str) -> Option<(u32, str)> fails { RustEmitError } {
+    let .ByPlace { place, convention } = arg else { return .None }
+    if writable && !(convention is .Inout) { return .None }
+    if !writable && !(convention is .Read) { return .None }
+    let acc = place_access(m, f, place, writable, item)?
+    match m.types[acc.ty.to_u64()] {
+        .Slice { elem } => .Some((elem, acc.ro)),
+        .Buf { elem } => if writable {
+            .Some((elem, "${acc.ro}.as_mut_slice()"))
+        } else {
+            .Some((elem, "${acc.ro}.as_slice()"))
+        },
+        .Array { elem, .. } => if writable {
+            .Some((elem, "${acc.ro}.as_mut_slice()"))
+        } else {
+            .Some((elem, "${acc.ro}.as_slice()"))
+        },
+        .View { elem } => if elem.to_u64() < m.types.len() {
+            match m.types[elem.to_u64()] {
+                .Slice { elem: inner } => .Some((inner, acc.ro)),
+                _ => .None,
+            }
+        } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn bridge_encode_struct(m: compiler.BirModule, def: u32, base: str, prefix: str, mut out: Vec<str>, item: str) -> bool fails { RustEmitError } {
+    let row = compiler.struct_at(m, def) ?? return false
+    let s = m.structs[row.to_u64()]
+    let fi = 0u64
+    while fi < s.fields.len() {
+        let fty = s.fields[fi].ty
+        let expr = "(${base}).f${fi}"
+        if !bridge_encode_type(m, fty, expr, "${prefix}_${fi}", mut out, item)? { return false }
+        fi += 1u64
+    }
+    true
+}
+
+priv fn bridge_encode_type(m: compiler.BirModule, ty: u32, expr: str, prefix: str, mut out: Vec<str>, item: str) -> bool fails { RustEmitError } {
+    if scalar_like(m, ty) {
+        if ty.to_u64() >= m.types.len() { return false }
+        match m.types[ty.to_u64()] {
+            .Scalar { scalar } => {
+                if compiler.is_float(scalar) {
+                    out.push("    __blood_w.push((${expr}).to_bits() as u64);\n")
+                } else {
+                    out.push("    __blood_w.push((${expr}) as u64);\n")
+                }
+                return true
+            },
+            .Bool => {
+                out.push("    __blood_w.push(if ${expr} { 1u64 } else { 0u64 });\n")
+                return true
+            },
+            .Unit => {
+                out.push("    __blood_w.push(0u64);\n")
+                return true
+            },
+            _ => return false
+        }
+    }
+    if ty.to_u64() >= m.types.len() { return false }
+    match m.types[ty.to_u64()] {
+        .Array { elem, len } => {
+            let a = "__blood_a${prefix}"
+            let i = "__blood_i${prefix}"
+            out.push("    { let ${a} = (${expr}).as_ref().unwrap(); for ${i} in 0..${len} {\n")
+            let elem_expr = "${a}[${i}]"
+            if !bridge_encode_type(m, elem, elem_expr, "${prefix}_e", mut out, item)? { return false }
+            out.push("    } }\n")
+            true
+        },
+        .Struct { def } => {
+            let base = "(${expr}).as_ref().unwrap()"
+            bridge_encode_struct(m, def, base, prefix, mut out, item)?
+        },
+        _ => false,
+    }
+}
+
+priv fn bridge_decode_struct(m: compiler.BirModule, def: u32, base: str, prefix: str, mut out: Vec<str>, item: str) -> bool fails { RustEmitError } {
+    let row = compiler.struct_at(m, def) ?? return false
+    let s = m.structs[row.to_u64()]
+    let fi = 0u64
+    while fi < s.fields.len() {
+        let fty = s.fields[fi].ty
+        let expr = "(${base}).f${fi}"
+        if !bridge_decode_type(m, fty, expr, "${prefix}_${fi}", mut out, item)? { return false }
+        fi += 1u64
+    }
+    true
+}
+
+priv fn bridge_decode_type(m: compiler.BirModule, ty: u32, expr: str, prefix: str, mut out: Vec<str>, item: str) -> bool fails { RustEmitError } {
+    if scalar_like(m, ty) {
+        if ty.to_u64() >= m.types.len() { return false }
+        match m.types[ty.to_u64()] {
+            .Scalar { scalar } => {
+                let rn = scalar_type_name(scalar) ?? return false
+                if scalar is compiler.BirScalar.F32 {
+                    out.push("    ${expr} = f32::from_bits((__blood_w[__blood_pos]) as u32); __blood_pos += 1;\n")
+                } else if scalar is compiler.BirScalar.F64 {
+                    out.push("    ${expr} = f64::from_bits(__blood_w[__blood_pos]); __blood_pos += 1;\n")
+                } else if compiler.is_float(scalar) {
+                    return false
+                } else {
+                    out.push("    ${expr} = (__blood_w[__blood_pos] as ${rn}); __blood_pos += 1;\n")
+                }
+                return true
+            },
+            .Bool => {
+                out.push("    ${expr} = (__blood_w[__blood_pos] != 0); __blood_pos += 1;\n")
+                return true
+            },
+            .Unit => {
+                out.push("    __blood_pos += 1;\n")
+                return true
+            },
+            _ => return false
+        }
+    }
+    if ty.to_u64() >= m.types.len() { return false }
+    match m.types[ty.to_u64()] {
+        .Array { elem, len } => {
+            let a = "__blood_a${prefix}"
+            let i = "__blood_i${prefix}"
+            out.push("    { let ${a} = (${expr}).as_mut().unwrap(); for ${i} in 0..${len} {\n")
+            let elem_expr = "${a}[${i}]"
+            if !bridge_decode_type(m, elem, elem_expr, "${prefix}_e", mut out, item)? { return false }
+            out.push("    } }\n")
+            true
+        },
+        .Struct { def } => {
+            let base = "(${expr}).as_mut().unwrap()"
+            bridge_decode_struct(m, def, base, prefix, mut out, item)?
+        },
+        _ => false,
+    }
+}
+
+priv fn bridge_wrapper_expr(m: compiler.BirModule, def: u32, item: str) -> Option<str> fails { RustEmitError } {
+    let row = compiler.struct_at(m, def) ?? return .None
+    let s = m.structs[row.to_u64()]
+    if s.fields.len() != 1 { return .None }
+    let fty = s.fields[0].ty
+    let .Scalar { scalar } = m.types[fty.to_u64()] else { return .None }
+    if scalar is compiler.BirScalar.F32 {
+        .Some("S${def} { f0: f32::from_bits((__blood_r) as u32) }")
+    } else if scalar is compiler.BirScalar.F64 {
+        .Some("S${def} { f0: f64::from_bits(__blood_r) }")
+    } else {
+        let rn = scalar_type_name(scalar) ?? return .None
+        .Some("S${def} { f0: (__blood_r as ${rn}) }")
+    }
+}
+
+priv fn bridge_return_expr(m: compiler.BirModule, sig: compiler.CSignature, dst_ty: u32, item: str) -> Option<str> fails { RustEmitError } {
+    match sig.ret {
+        .Void => .Some(""),
+        .Int { scalar } => {
+            let rn = scalar_type_name(scalar) ?? return .None
+            .Some("(__blood_r as ${rn})")
+        },
+        .Float { scalar } => if scalar is compiler.BirScalar.F32 {
+            .Some("f32::from_bits((__blood_r) as u32)")
+        } else if scalar is compiler.BirScalar.F64 {
+            .Some("f64::from_bits(__blood_r)")
+        } else { .None },
+        .TargetInt { .. } => .Some("(__blood_r as i64)"),
+        .Handle { nullable } => {
+            if dst_ty.to_u64() < m.types.len() {
+                match m.types[dst_ty.to_u64()] {
+                    .Struct { def } => return bridge_wrapper_expr(m, def, item)?,
+                    _ => (),
+                }
+            }
+            .Some("__blood_r")
+        },
+        .StructVal { def } => bridge_wrapper_expr(m, def, item)?,
+        _ => .None,
+    }
+}
+
+/// Lower a CCall to one call into the audited native Vein/Artery bridge.
+/// Generated application Rust passes only scalar words and borrowed slices;
+/// the bridge C code owns every native struct layout and pointer.
+priv fn bridge_call(m: compiler.BirModule, f: compiler.BirFunction, sig: compiler.CSignature, args: Vec<compiler.BirCallArg>, item: str, dst_ty: u32 = 0u32) -> Option<str> fails { RustEmitError } {
+    if !bridge_symbol(sig.symbol) { return .None }
+    if !(sig.kind is .Plain) || sig.callbacks.len() != 0 || sig.ctx_params.len() != 0
+        || sig.variadic_from is .Some || sig.errno || sig.target_mask != 255 { return .None }
+    if args.len() != sig.params.len() { return .None }
+
+    let pre: Vec<str> = []
+    let post: Vec<str> = []
+    let cstrs: Vec<BridgeCStr> = []
+    let j = 0u64
+    while j < args.len() {
+        let arg = args[j]
+        let param = sig.params[j]
+        let arg_ty = call_arg_ty(m, f, arg)
+        let writable = bridge_arg_is_mut(arg)
+        let tag = "a${j}"
+        match param {
+            .CStr => {
+                let .Some(expr) = text_call_arg(m, f, arg, item)? else { return .None }
+                pre.push("    __blood_w.push((${expr}).as_ptr() as u64);\n")
+                post.push("    __blood_pos += 1;\n")
+            },
+            .Int { scalar } => {
+                let .Some(expr) = scalar_call_arg(m, f, arg, scalar, item)? else { return .None }
+                pre.push("    __blood_w.push((${expr}) as u64);\n")
+                post.push("    __blood_pos += 1;\n")
+            },
+            .Float { scalar } => {
+                let .Some(expr) = scalar_call_arg(m, f, arg, scalar, item)? else { return .None }
+                pre.push("    __blood_w.push((${expr}).to_bits() as u64);\n")
+                post.push("    __blood_pos += 1;\n")
+            },
+            .TargetInt { .. } => {
+                let expr = target_int_call_arg(m, f, arg, item)? ?? return .None
+                pre.push("    __blood_w.push((${expr}) as u64);\n")
+                post.push("    __blood_pos += 1;\n")
+            },
+            .ScalarPtr { scalar, nullable } => {
+                let .Some(ptr) = bridge_scalar_ptr(m, f, arg, scalar, item)? else { return .None }
+                if scalar is compiler.BirScalar.F32 {
+                    pre.push("    __blood_w.push((*(${ptr})).to_bits() as u64);\n")
+                    post.push("    *(${ptr}) = f32::from_bits((__blood_w[__blood_pos]) as u32); __blood_pos += 1;\n")
+                } else if scalar is compiler.BirScalar.F64 {
+                    pre.push("    __blood_w.push((*(${ptr})).to_bits() as u64);\n")
+                    post.push("    *(${ptr}) = f64::from_bits(__blood_w[__blood_pos]); __blood_pos += 1;\n")
+                } else {
+                    let rn = scalar_type_name(scalar) ?? return .None
+                    pre.push("    __blood_w.push((*(${ptr})) as u64);\n")
+                    post.push("    *(${ptr}) = (__blood_w[__blood_pos] as ${rn}); __blood_pos += 1;\n")
+                }
+            },
+            .Handle { nullable } => {
+                let cs = cstr_call_arg(m, f, arg, item)?
+                match cs {
+                    .Some((def, ro)) => {
+                        cstrs.push(BridgeCStr { index: j, def, ro })
+                        pre.push("    __blood_w.push((__blood_p${j}.as_ptr() as u64));\n")
+                        post.push("    __blood_pos += 1;\n")
+                    },
+                    .None => {
+                        let .Some(def) = bridge_struct_def(m, arg_ty) else { return .None }
+                        let .Some(base) = bridge_struct_base(m, f, arg, false, item)? else { return .None }
+                        if !bridge_encode_struct(m, def, base, tag, mut pre, item)? { return .None }
+                        let words = bridge_type_words(m, arg_ty, 0u64)
+                        if words == 0u64 { return .None }
+                        post.push("    __blood_pos += ${words};\n")
+                    },
+                }
+            },
+            .HandlePtr { nullable } => {
+                let .Some(def) = bridge_struct_def(m, arg_ty) else { return .None }
+                let .Some(base) = bridge_struct_base(m, f, arg, true, item)? else { return .None }
+                if !bridge_encode_struct(m, def, base, tag, mut pre, item)? { return .None }
+                if !bridge_decode_struct(m, def, base, tag, mut post, item)? { return .None }
+            },
+            .SlicePtr { writable, nullable } => {
+                let .Some(elem) = bridge_slice_elem(m, arg_ty) else { return .None }
+                if scalar_like(m, elem) {
+                    let .Scalar { scalar } = m.types[elem.to_u64()] else { return .None }
+                    let .Some(slice) = slice_call_arg(m, f, arg, writable, scalar, item)? else { return .None }
+                    if writable {
+                        pre.push("    __blood_w.push((${slice}).as_mut_ptr() as u64);\n")
+                    } else {
+                        pre.push("    __blood_w.push((${slice}).as_ptr() as u64);\n")
+                    }
+                    post.push("    __blood_pos += 1;\n")
+                } else {
+                    let .Some((elem_ty, slice)) = bridge_struct_slice_expr(m, f, arg, writable, item)? else { return .None }
+                    let .Some(def) = bridge_struct_def(m, elem_ty) else { return .None }
+                    pre.push("    let __blood_s${j} = ${slice};\n")
+                    pre.push("    __blood_w.push((__blood_s${j}).len() as u64);\n")
+                    pre.push("    for __blood_i${j} in 0..(__blood_s${j}).len() {\n")
+                    let enc_base = "(__blood_s${j}[__blood_i${j}]).as_ref().unwrap()"
+                    if !bridge_encode_struct(m, def, enc_base, tag, mut pre, item)? { return .None }
+                    pre.push("    }\n")
+                    if writable {
+                        post.push("    { let __blood_n${j} = __blood_w[__blood_pos] as usize; __blood_pos += 1;\n")
+                        post.push("      for __blood_i${j} in 0..__blood_n${j} {\n")
+                        let dec_base = "(__blood_s${j}[__blood_i${j}]).as_mut().unwrap()"
+                        if !bridge_decode_struct(m, def, dec_base, tag, mut post, item)? { return .None }
+                        post.push("      }\n    }\n")
+                    } else {
+                        let words = bridge_type_words(m, elem_ty, 0u64)
+                        if words == 0u64 { return .None }
+                        post.push("    { let __blood_n${j} = __blood_w[__blood_pos] as usize; __blood_pos += 1 + __blood_n${j} * ${words}; }\n")
+                    }
+                }
+            },
+            .StructVal { def } => {
+                let .Some(base) = bridge_struct_base(m, f, arg, false, item)? else { return .None }
+                if !bridge_encode_struct(m, def, base, tag, mut pre, item)? { return .None }
+                let words = bridge_type_words(m, arg_ty, 0u64)
+                if words == 0u64 { return .None }
+                post.push("    __blood_pos += ${words};\n")
+            },
+            .StructPtr { writable, nullable } => {
+                let .Some(def) = bridge_struct_def(m, arg_ty) else { return .None }
+                let .Some(base) = bridge_struct_base(m, f, arg, writable, item)? else { return .None }
+                if !bridge_encode_struct(m, def, base, tag, mut pre, item)? { return .None }
+                if writable {
+                    if !bridge_decode_struct(m, def, base, tag, mut post, item)? { return .None }
+                } else {
+                    let words = bridge_type_words(m, arg_ty, 0u64)
+                    if words == 0u64 { return .None }
+                    post.push("    __blood_pos += ${words};\n")
+                }
+            },
+            _ => return .None,
+        }
+        j += 1u64
+    }
+
+    let ret = bridge_return_expr(m, sig, dst_ty, item)? ?? return .None
+    let block = "{ let mut __blood_w: Vec<u64> = Vec::new();\n"
+    for stmt in pre { block.push(stmt) }
+    if sig.ret is .Void {
+        block.push("    blood_rust_host::vein_native_call(\"${sig.symbol}\", &mut __blood_w);\n")
+    } else {
+        block.push("    let __blood_r: u64 = blood_rust_host::vein_native_call(\"${sig.symbol}\", &mut __blood_w);\n")
+    }
+    if post.len() != 0u64 {
+        block.push("    let mut __blood_pos: usize = 0usize;\n")
+        for stmt in post { block.push(stmt) }
+    }
+    if ret != "" {
+        block.push("    ${ret}\n")
+    } else {
+        block.push("    let _ = &mut __blood_w;\n")
+    }
+    block.push("}")
+    let ci = 0u64
+    while ci < cstrs.len() {
+        let c = cstrs[ci]
+        block = "{ let E${c.def}::V0 { f0: __blood_k${c.index} } = ${c.ro}; blood_rust_runtime::with_cstr(*__blood_k${c.index}, |__blood_p${c.index}| ${block}) }"
+        ci += 1u64
+    }
+    .Some(block)
+}

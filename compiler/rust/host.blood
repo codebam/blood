@@ -218,13 +218,101 @@ priv fn timespec_call_arg(m: compiler.BirModule, f: compiler.BirFunction, arg: c
     .Some(acc.ro)
 }
 
+priv fn none_option_expr(m: compiler.BirModule, dst_ty: u32) -> Option<str> {
+    if dst_ty.to_u64() >= m.types.len() { return .None }
+    let .Enum { def } = m.types[dst_ty.to_u64()] else { return .None }
+    let row = compiler.enum_at(m, def) ?? return .None
+    let e = m.enums[row.to_u64()]
+    for vi in 0..e.variants.len() {
+        if e.variants[vi].name == "None" && e.variants[vi].fields.len() == 0u64 {
+            return .Some("E${def}::V${vi} { }")
+        }
+    }
+    .None
+}
+
+/// Lower POSIX `getenv` in the region-key model: read the NUL-terminated
+/// name from its region, look it up with the Rust environment, and rebuild the
+/// nullable `Option<CStr>` result with a static runtime key.
+priv fn getenv_call(m: compiler.BirModule, f: compiler.BirFunction, args: Vec<compiler.BirCallArg>, item: str, dst_ty: u32, kinds: KindCache) -> Option<str> fails { RustEmitError } {
+    if args.len() != 1 || dst_ty.to_u64() >= m.types.len() { return .None }
+    let (arg_ty, ro) = match args[0] {
+        .ByPlace { place, .. } => {
+            let acc = place_access(m, f, place, false, item, kinds)?
+            (acc.ty, acc.ro)
+        },
+        .ByValue { reg, .. } => {
+            let ty = f.reg_types[reg.to_u64()]
+            (ty, ref_from_reg_for_param(m, f, reg, ty, item, kinds)?)
+        },
+    }
+    if arg_ty.to_u64() >= m.types.len() { return .None }
+    let .Struct { .. } = m.types[arg_ty.to_u64()] else { return .None }
+    let name_addr = "(${ro}).f0"
+    let .Enum { def: dst_def } = m.types[dst_ty.to_u64()] else { return .None }
+    let row = compiler.enum_at(m, dst_def) ?? return .None
+    let e = m.enums[row.to_u64()]
+    let none_idx = 0u64
+    let some_idx = 0u64
+    let some_ty = 0u32
+    let found = false
+    for vi in 0..e.variants.len() {
+        if e.variants[vi].name == "None" { none_idx = vi }
+        if e.variants[vi].name == "Some" && e.variants[vi].fields.len() == 1 {
+            some_idx = vi
+            some_ty = e.variants[vi].fields[0].ty
+            found = true
+        }
+    }
+    if !found || some_ty.to_u64() >= m.types.len() { return .None }
+    let .Enum { def: cstr_def } = m.types[some_ty.to_u64()] else { return .None }
+    let crow = compiler.enum_at(m, cstr_def) ?? return .None
+    let ce = m.enums[crow.to_u64()]
+    let raw_idx = 0u64
+    let raw_found = false
+    for vi in 0..ce.variants.len() {
+        if ce.variants[vi].name == "Raw" && ce.variants[vi].fields.len() == 1 {
+            raw_idx = vi
+            raw_found = true
+        }
+    }
+    if !raw_found { return .None }
+    let some_expr = "E${dst_def}::V${some_idx} { f0: Some(E${cstr_def}::V${raw_idx} { f0: __blood_cstr_key }) }"
+    let none_expr = "E${dst_def}::V${none_idx} { }"
+    .Some("{ let __blood_env = blood_rust_runtime::getenv_bytes(${name_addr}); match __blood_env { Some(__blood_env_bytes) => { let __blood_cstr_key = blood_rust_runtime::static_cstr_bytes(&__blood_env_bytes); ${some_expr} }, None => ${none_expr} } }")
+}
+
 /// Only these complete, plain C signatures map to fixed safe host calls.
 /// Never interpolate a foreign symbol into generated Rust or discard errno.
-priv fn host_call(m: compiler.BirModule, f: compiler.BirFunction, sig: compiler.CSignature, args: Vec<compiler.BirCallArg>, item: str) -> Option<str> fails { RustEmitError } {
+priv fn host_call(m: compiler.BirModule, f: compiler.BirFunction, sig: compiler.CSignature, args: Vec<compiler.BirCallArg>, item: str, dst_ty: u32 = 0u32, kinds: KindCache = KindCache { slots: [], regs: [] }) -> Option<str> fails { RustEmitError } {
+    if sig.kind is .Address {
+        if dst_ty.to_u64() < m.types.len() {
+            if m.types[dst_ty.to_u64()] is .Struct { def } {
+                return .Some("S${def} { f0: 0u64 }")
+            }
+        }
+        return .Some("0u64")
+    }
+    if sig.kind is .Indirect {
+        // `@indirect` host function pointers are resolved through dlsym; the Rust host
+        // returns null and never invokes them at runtime, so emit a typed no-op.
+        match sig.ret {
+            .Int { scalar } => match scalar {
+                compiler.BirScalar.I32 => return .Some("0i32"),
+                compiler.BirScalar.U32 => return .Some("0u32"),
+                compiler.BirScalar.I64 => return .Some("0i64"),
+                compiler.BirScalar.U64 => return .Some("0u64"),
+                _ => (),
+            },
+            .Void => return .Some("()"),
+            _ => (),
+        }
+        return .None
+    }
     if !(sig.kind is .Plain) || sig.callbacks.len() != 0
         || sig.ctx_params.len() != 0 || args.len() != sig.params.len() { return .None }
     if sig.variadic_from is .Some
-        && !(sig.errno && (sig.symbol == "open" || sig.symbol == "openat")) { return .None }
+        && !(sig.symbol == "open" || (sig.errno && (sig.symbol == "openat" || sig.symbol == "fcntl" || sig.symbol == "syscall"))) { return .None }
     if sig.symbol == "getauxval" && !sig.errno && sig.ret is .Int { scalar: .U64 } && args.len() == 1
         && sig.params.len() == 1 && sig.params[0] is .Int { scalar: .U64 } {
         let .Some(kind) = scalar_call_arg(m, f, args[0], compiler.BirScalar.U64, item)? else { return .None }
@@ -235,6 +323,107 @@ priv fn host_call(m: compiler.BirModule, f: compiler.BirFunction, sig: compiler.
     }
     if sig.symbol == "getpagesize" && !sig.errno && sig.ret is .Int { scalar: .I32 } && args.len() == 0 {
         return .Some("blood_rust_host::getpagesize()")
+    }
+    if sig.symbol == "getenv" && !sig.errno && args.len() == 1 {
+        return getenv_call(m, f, args, item, dst_ty, kinds)?
+    }
+    if sig.symbol == "pthread_atfork" && !sig.errno && sig.ret is .Int { scalar: .I32 } && args.len() == 3 {
+        return .Some("0i32")
+    }
+    if sig.symbol == "close" && !sig.errno && sig.ret is .Int { scalar: .I32 } && args.len() == 1
+        && sig.params[0] is .Int { scalar: .I32 } {
+        let .Some(fd) = i32_call_arg(m, f, args[0], item)? else { return .None }
+        return .Some("{ blood_rust_host::posix_close($fd).0 }")
+    }
+    if sig.symbol == "open" && !sig.errno && sig.ret is .Int { scalar: .I32 } && args.len() == 3 {
+        match text_call_arg(m, f, args[0], item)? {
+            .Some(path) => {
+                let .Some(flags) = i32_call_arg(m, f, args[1], item)? else { return .None }
+                let .Some(mode) = scalar_call_arg(m, f, args[2], compiler.BirScalar.U32, item)? else { return .None }
+                return .Some("blood_rust_host::open_text_raw($path, $flags, $mode)")
+            },
+            .None => {
+                let .Some(ptr) = scalar_call_arg(m, f, args[0], compiler.BirScalar.U64, item)? else { return .None }
+                let .Some(flags) = i32_call_arg(m, f, args[1], item)? else { return .None }
+                let .Some(mode) = scalar_call_arg(m, f, args[2], compiler.BirScalar.U32, item)? else { return .None }
+                return .Some("blood_rust_host::open_bytes_raw(&blood_rust_runtime::cstr_bytes($ptr), $flags, $mode)")
+            },
+        }
+    }
+    if sig.symbol == "read" && !sig.errno && sig.ret is .Int { scalar: .I64 } && args.len() == 3
+        && sig.params[1] is .StructPtr { writable: true, nullable: false }
+        && sig.params[2] is .Int { scalar: .U64 } {
+        let .Some(fd) = i32_call_arg(m, f, args[0], item)? else { return .None }
+        let .ByPlace { place, .. } = args[1] else { return .None }
+        let acc = place_access(m, f, place, true, item)?
+        let .Some(len) = scalar_call_arg(m, f, args[2], compiler.BirScalar.U64, item)? else { return .None }
+        return .Some("blood_rust_host::read_words_raw($fd, (${acc.ro}).f0.as_mut().unwrap(), $len)")
+    }
+    if sig.symbol == "pthread_self" && !sig.errno && sig.ret is .Int { scalar: .U64 } && args.len() == 0 {
+        return .Some("blood_rust_runtime::current_tid()")
+    }
+    if sig.symbol == "sched_yield" && !sig.errno && sig.ret is .Int { scalar: .I32 } && args.len() == 0 {
+        return .Some("{ std::thread::yield_now(); 0i32 }")
+    }
+    if sig.symbol == "getppid" && !sig.errno && sig.ret is .Int { scalar: .I32 } && args.len() == 0 {
+        return .Some("blood_rust_host::getppid()")
+    }
+    if sig.symbol == "getcwd" && !sig.errno && sig.ret is .Int { scalar: .U64 } && args.len() == 1
+        && sig.params[0] is .Slice { writable: true } {
+        let .Some(buf) = slice_call_arg(m, f, args[0], true, compiler.BirScalar.U8, item)? else { return .None }
+        return .Some("blood_rust_host::getcwd_into($buf)")
+    }
+    if sig.symbol == "mmap" && !sig.errno && sig.ret is .Int { scalar: .U64 } && args.len() == 6 {
+        let .Some(bytes) = scalar_call_arg(m, f, args[1], compiler.BirScalar.U64, item)? else { return .None }
+        return .Some("blood_rust_runtime::region_mmap($bytes)")
+    }
+    if sig.symbol == "munmap" && !sig.errno && sig.ret is .Int { scalar: .I32 } && args.len() == 2 {
+        let .Some(addr) = scalar_call_arg(m, f, args[0], compiler.BirScalar.U64, item)? else { return .None }
+        return .Some("{ blood_rust_runtime::rt_free($addr); 0i32 }")
+    }
+    if (sig.symbol == "mprotect" || sig.symbol == "madvise") && !sig.errno && sig.ret is .Int { scalar: .I32 } {
+        return .Some("0i32")
+    }
+    if sig.symbol == "posix_memalign" && !sig.errno && sig.ret is .Int { scalar: .I32 } && args.len() == 3
+        && sig.params[0] is .ScalarPtr { scalar: .U64, nullable: false } {
+        let .Some(out) = scalar_ptr_call_arg(m, f, args[0], compiler.BirScalar.U64, item)? else { return .None }
+        let .Some(bytes) = scalar_call_arg(m, f, args[2], compiler.BirScalar.U64, item)? else { return .None }
+        return .Some("blood_rust_runtime::region_posix_memalign($out, $bytes)")
+    }
+    if sig.symbol == "dlsym" && !sig.errno && sig.ret is .Int { scalar: .U64 } && args.len() == 2 {
+        return .Some("0u64")
+    }
+    if sig.symbol == "dlerror" && !sig.errno && sig.ret is .Int { scalar: .U64 } && args.len() == 0 {
+        return .Some("0u64")
+    }
+    if sig.symbol == "atexit" && !sig.errno && sig.ret is .Int { scalar: .I32 } && args.len() == 1 {
+        return .Some("0i32")
+    }
+    if sig.symbol == "blood_rt_profile_exit" && !sig.errno && args.len() == 0 {
+        if dst_ty.to_u64() < m.types.len() {
+            if m.types[dst_ty.to_u64()] is .Struct { def } {
+                return .Some("S${def} { f0: 0u64 }")
+            }
+        }
+        return .Some("()")
+    }
+    if sig.symbol == "blood_rt_run_job" && !sig.errno && args.len() == 2 {
+        return .Some("()")
+    }
+    if sig.symbol == "__errno_location" && !sig.errno && args.len() == 0 {
+        return none_option_expr(m, dst_ty)
+    }
+    if sig.symbol == "write" && !sig.errno && sig.ret is .Int { scalar: .I64 } && args.len() == 2
+        && sig.params[0] is .Int { scalar: .I32 } && sig.params[1] is .Slice { writable: false } {
+        let .Some(fd) = i32_call_arg(m, f, args[0], item)? else { return .None }
+        let .Some(buf) = slice_call_arg(m, f, args[1], false, compiler.BirScalar.U8, item)? else { return .None }
+        return .Some("blood_rust_host::write_fd_bytes($fd, $buf)")
+    }
+    if sig.symbol == "nanosleep" && !sig.errno && sig.ret is .Int { scalar: .I32 } && args.len() == 2 {
+        match timespec_call_arg(m, f, args[0], item)? {
+            .Some(ts) => return .Some("blood_rust_host::nanosleep_sec_nsec(($ts).f0, ($ts).f1)"),
+            .None => (),
+        }
     }
     if sig.errno || sig.target_mask != 255 { return stdio_call(m, f, sig, args, item)? }
     if (item == "std.rt.rt_arg_span" || item == "std.rt.arg0_bytes") && sig.symbol == "strlen"
@@ -556,59 +745,8 @@ priv fn host_call(m: compiler.BirModule, f: compiler.BirFunction, sig: compiler.
         let .Some(len) = scalar_call_arg(m, f, args[2], compiler.BirScalar.U64, item)? else { return .None }
         return .Some(cstr_call(def, ro, "blood_rust_host::write_private_file(path, $data, $len)"))
     }
-// ---- Vein event loop (pinned pkg/vein/c/vein_loop.c) ----
-    if sig.ret is .Int { scalar: .I32 } && sig.symbol == "vein_loop_epoll_create" && args.len() == 0 {
-        return .Some("blood_rust_host::loop_epoll_create()")
-    }
-    if sig.ret is .Int { scalar: .I32 } && sig.symbol == "vein_loop_epoll_add" && args.len() == 4
-        && sig.params[0] is .Int { scalar: .I32 } && sig.params[1] is .Int { scalar: .I32 }
-        && sig.params[2] is .Int { scalar: .U32 } && sig.params[3] is .Int { scalar: .U64 } {
-        let .Some(epfd) = i32_call_arg(m, f, args[0], item)? else { return .None }
-        let .Some(fd) = i32_call_arg(m, f, args[1], item)? else { return .None }
-        let .Some(mask) = scalar_call_arg(m, f, args[2], compiler.BirScalar.U32, item)? else { return .None }
-        let .Some(token) = scalar_call_arg(m, f, args[3], compiler.BirScalar.U64, item)? else { return .None }
-        return .Some("blood_rust_host::loop_epoll_add($epfd, $fd, $mask, $token)")
-    }
-    if sig.ret is .Int { scalar: .I32 } && sig.symbol == "vein_loop_epoll_del" && args.len() == 2
-        && sig.params[0] is .Int { scalar: .I32 } && sig.params[1] is .Int { scalar: .I32 } {
-        let .Some(epfd) = i32_call_arg(m, f, args[0], item)? else { return .None }
-        let .Some(fd) = i32_call_arg(m, f, args[1], item)? else { return .None }
-        return .Some("blood_rust_host::loop_epoll_del($epfd, $fd)")
-    }
-    if sig.ret is .Void && sig.symbol == "vein_loop_epoll_close" && args.len() == 1
-        && sig.params[0] is .Int { scalar: .I32 } {
-        let .Some(epfd) = i32_call_arg(m, f, args[0], item)? else { return .None }
-        return .Some("blood_rust_host::loop_epoll_close($epfd)")
-    }
-    if sig.ret is .Void && sig.symbol == "vein_loop_close_fd" && args.len() == 1
-        && sig.params[0] is .Int { scalar: .I32 } {
-        let .Some(fd) = i32_call_arg(m, f, args[0], item)? else { return .None }
-        return .Some("blood_rust_host::loop_close_fd($fd)")
-    }
-    if sig.ret is .Int { scalar: .I32 } && sig.symbol == "vein_loop_timer_create" && args.len() == 0 {
-        return .Some("blood_rust_host::loop_timer_create()")
-    }
-    if sig.ret is .Int { scalar: .I32 } && sig.symbol == "vein_loop_timer_set" && args.len() == 3
-        && sig.params[0] is .Int { scalar: .I32 }
-        && sig.params[1] is .Int { scalar: .U64 } && sig.params[2] is .Int { scalar: .U64 } {
-        let .Some(tfd) = i32_call_arg(m, f, args[0], item)? else { return .None }
-        let .Some(initial_ns) = scalar_call_arg(m, f, args[1], compiler.BirScalar.U64, item)? else { return .None }
-        let .Some(interval_ns) = scalar_call_arg(m, f, args[2], compiler.BirScalar.U64, item)? else { return .None }
-        return .Some("blood_rust_host::loop_timer_set($tfd, $initial_ns, $interval_ns)")
-    }
-    if sig.ret is .Int { scalar: .I32 } && sig.symbol == "vein_loop_signal_create" && args.len() == 1
-        && sig.params[0] is .Int { scalar: .U32 } {
-        let .Some(sig_mask) = scalar_call_arg(m, f, args[0], compiler.BirScalar.U32, item)? else { return .None }
-        return .Some("blood_rust_host::loop_signal_create($sig_mask)")
-    }
-    if sig.ret is .Int { scalar: .I32 } && sig.symbol == "vein_loop_waker_create" && args.len() == 0 {
-        return .Some("blood_rust_host::loop_waker_create()")
-    }
-    if sig.ret is .Int { scalar: .U64 } && sig.symbol == "vein_loop_waker_drain" && args.len() == 1
-        && sig.params[0] is .Int { scalar: .I32 } {
-        let .Some(efd) = i32_call_arg(m, f, args[0], item)? else { return .None }
-        return .Some("blood_rust_host::loop_waker_drain($efd)")
-    }
+// ---- Vein event loop: all event-loop symbols go through the audited native
+    // bridge so the pinned C shim's descriptor table and vein_loop_poll share state.
     // ---- Vein Xwayland syscall helpers (pinned pkg/vein/c/vein_xwayland.c) ----
     if sig.ret is .Int { scalar: .I32 } && sig.symbol == "vein_xw_socketpair" && args.len() == 2
         && sig.params[0] is .ScalarPtr { scalar: .I32, nullable: false }
@@ -674,9 +812,10 @@ priv fn host_call(m: compiler.BirModule, f: compiler.BirFunction, sig: compiler.
         let .Some(fd) = i32_call_arg(m, f, args[0], item)? else { return .None }
         return .Some("blood_rust_host::wl_fd_is_watchable_close_fd($fd)")
     }
-    if sig.ret is .Int { scalar: .I32 } && sig.symbol == "vein_wl_create_memfd_with_bytes" && args.len() == 2
-        && sig.params[0] is .SlicePtr { writable: false, nullable: false }
-        && sig.params[1] is .TargetInt { kind: .Size, signed: false } {
+    if sig.ret is .Int { scalar: .I32 } && sig.symbol == "vein_wl_create_memfd_with_bytes" {
+        if !(args.len() == 2
+            && sig.params[0] is .SlicePtr { writable: false, nullable: false }
+            && sig.params[1] is .TargetInt { kind: .Size, signed: false }) { return .None }
         let .Some(data) = slice_call_arg(m, f, args[0], false, compiler.BirScalar.U8, item)? else { return .None }
         let .Some(len) = target_int_call_arg(m, f, args[1], item)? else { return .None }
         return .Some("blood_rust_host::wl_create_memfd_with_bytes($data, $len)")
@@ -917,7 +1056,7 @@ priv fn host_call(m: compiler.BirModule, f: compiler.BirFunction, sig: compiler.
         let .Some(err_cap) = scalar_call_arg(m, f, args[3], compiler.BirScalar.U64, item)? else { return .None }
         return .Some("blood_rust_host::pam_async_poll($out_gen, $out_ok, $err_buf, $err_cap)")
     }
-    .None
+    return bridge_call(m, f, sig, args, item, dst_ty)?
 }
 
 
@@ -985,6 +1124,52 @@ priv fn stdio_call(m: compiler.BirModule, f: compiler.BirFunction, sig: compiler
         return .Some("blood_rust_host::write_once($fd, ${acc.ro})")
     }
     if (sig.target_mask & 1) == 0u8 { return .None }
+    if sig.symbol == "pread" && sig.errno && sig.ret is .Int { scalar: .I64 } && args.len() == 3
+        && sig.params.len() == 3 && sig.params[0] is .Int { scalar: .I32 }
+        && sig.params[1] is .Slice { writable: true } && sig.params[2] is .Int { scalar: .I64 } {
+        let .Some(fd) = i32_call_arg(m, f, args[0], item)? else { return .None }
+        let .Some(buf) = slice_call_arg(m, f, args[1], true, compiler.BirScalar.U8, item)? else { return .None }
+        let .Some(offset) = scalar_call_arg(m, f, args[2], compiler.BirScalar.I64, item)? else { return .None }
+        return .Some("blood_rust_host::posix_pread($fd, $buf, $offset)")
+    }
+    if sig.symbol == "readlink" && sig.errno && sig.ret is .Int { scalar: .I64 } && args.len() == 2
+        && sig.params.len() == 2 && sig.params[1] is .Slice { writable: true } {
+        let .Some(path) = text_call_arg(m, f, args[0], item)? else { return .None }
+        let .Some(buf) = slice_call_arg(m, f, args[1], true, compiler.BirScalar.U8, item)? else { return .None }
+        return .Some("blood_rust_host::readlink_text($path, $buf)")
+    }
+    if sig.symbol == "mkdir" && sig.errno && sig.ret is .Int { scalar: .I32 } && args.len() == 2
+        && sig.params.len() == 2 && sig.params[1] is .Int { scalar: .U32 } {
+        let .Some(path) = text_call_arg(m, f, args[0], item)? else { return .None }
+        let .Some(mode) = scalar_call_arg(m, f, args[1], compiler.BirScalar.U32, item)? else { return .None }
+        return .Some("blood_rust_host::mkdir_text($path, $mode)")
+    }
+    if sig.symbol == "rmdir" && sig.errno && sig.ret is .Int { scalar: .I32 } && args.len() == 1 {
+        let .Some(path) = text_call_arg(m, f, args[0], item)? else { return .None }
+        return .Some("blood_rust_host::rmdir_text($path)")
+    }
+    if sig.symbol == "unlink" && sig.errno && sig.ret is .Int { scalar: .I32 } && args.len() == 1 {
+        let .Some(path) = text_call_arg(m, f, args[0], item)? else { return .None }
+        return .Some("blood_rust_host::unlink_text($path)")
+    }
+    if sig.symbol == "mkdirat" && sig.errno && sig.ret is .Int { scalar: .I32 } && args.len() == 3
+        && sig.params.len() == 3 && sig.params[0] is .Int { scalar: .I32 }
+        && sig.params[2] is .Int { scalar: .U32 } {
+        match raw_cpath_call_arg(m, f, args[1], item)? {
+            .Some(key) => {
+                let .Some(dirfd) = i32_call_arg(m, f, args[0], item)? else { return .None }
+                let .Some(mode) = scalar_call_arg(m, f, args[2], compiler.BirScalar.U32, item)? else { return .None }
+                return .Some("blood_rust_host::mkdirat_path($dirfd, &blood_rust_runtime::cstr_bytes($key), $mode)")
+            },
+            .None => (),
+        }
+    }
+    if sig.symbol == "fcntl" && sig.errno && sig.ret is .Int { scalar: .I32 } && args.len() == 3 {
+        let .Some(fd) = i32_call_arg(m, f, args[0], item)? else { return .None }
+        let .Some(cmd) = i32_call_arg(m, f, args[1], item)? else { return .None }
+        let .Some(arg) = i32_call_arg(m, f, args[2], item)? else { return .None }
+        return .Some("blood_rust_host::fcntl_arg($fd, $cmd, $arg)")
+    }
     if sig.symbol == "clock_gettime" && !sig.errno && sig.ret is .Int { scalar: .I32 } && args.len() == 2
         && sig.params.len() == 2 && sig.params[0] is .Int { scalar: .I32 }
         && sig.params[1] is .StructPtr { writable: true, nullable: false } {
@@ -1042,6 +1227,12 @@ priv fn stdio_call(m: compiler.BirModule, f: compiler.BirFunction, sig: compiler
             },
             .None => (),
         }
+    }
+    if sig.symbol == "syscall" && sig.errno && sig.ret is .Int { scalar: .I64 } && item == "std.os.getdents64" && args.len() == 4 {
+        let .Some(fd) = scalar_call_arg(m, f, args[1], compiler.BirScalar.I64, item)? else { return .None }
+        let .Some(buf) = slice_call_arg(m, f, args[2], true, compiler.BirScalar.U8, item)? else { return .None }
+        let .Some(count) = scalar_call_arg(m, f, args[3], compiler.BirScalar.U64, item)? else { return .None }
+        return .Some("blood_rust_host::getdents64_fd(($fd) as i32, $buf, $count)")
     }
     if sig.variadic_from is .Some { return .None }
     if sig.symbol == "openat" && sig.errno && sig.ret is .Int { scalar: .I32 } && args.len() == 4

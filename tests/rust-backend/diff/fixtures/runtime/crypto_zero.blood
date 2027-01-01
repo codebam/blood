@@ -1,0 +1,15 @@
+// diff: expect-exit 42
+// SHA-256 block compression and volatile zeroing lower to safe Rust.
+pub fn main() -> u8 {
+    let data: [u8; 3] = [97u8, 98u8, 99u8]
+    let d = std.crypto.sha256(data)
+    if d[0] != 0xbau8 || d[1] != 0x78u8 || d[2] != 0x16u8 || d[3] != 0xbfu8 { return 1u8 }
+    if d[31] != 0xadu8 { return 2u8 }
+    let z: [u32; 4] = [1u32, 2u32, 3u32, 4u32]
+    std.mem.volatile_zero_slice(mut z)
+    if z[0] != 0u32 || z[3] != 0u32 { return 3u8 }
+    let bytes: [u8; 4] = [9u8, 8u8, 7u8, 6u8]
+    std.mem.volatile_zero(mut bytes)
+    if bytes[0] != 0u8 || bytes[3] != 0u8 { return 4u8 }
+    42u8
+}

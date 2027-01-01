@@ -35,6 +35,13 @@ priv fn word_record(m: compiler.BirModule, layout: compiler.BirStructDef) -> boo
 }
 
 /// `std.bytes.Bytes` shape: an owned `buf<u8>` followed by its length.
+/// Stack scratch record of plain 64-bit words exposed through `atomic_addr`
+/// (its `@repr` is irrelevant because it never crosses a C ABI).
+priv fn scratch_word_record(m: compiler.BirModule, layout: compiler.BirStructDef) -> bool {
+    !layout.linear && layout.fields.len() != 0u64
+        && layout.fields.all({ f => m.types[f.ty.to_u64()] is .Scalar { scalar: .U64 } })
+}
+
 priv fn bytes_shape(m: compiler.BirModule, layout: compiler.BirStructDef) -> bool {
     layout.repr is .Default && !layout.linear && layout.fields.len() == 2
         && (match m.types[layout.fields[0].ty.to_u64()] { .Buf { elem } => is_u8_type(m, elem), _ => false })
@@ -48,6 +55,17 @@ priv fn byte_array_len(m: compiler.BirModule, layout: compiler.BirStructDef) -> 
         .Array { elem, len } => if is_u8_type(m, elem) && len > 0u32 && len % 8u32 == 0u32 { .Some(len.to_u64()) } else { .None },
         _ => .None,
     }
+}
+
+/// Number of instructions that write `root` anywhere in `f`.
+priv fn slot_write_count(f: compiler.BirFunction, root: u32) -> u64 {
+    let count = 0u64
+    for block in f.blocks {
+        for inst in block.insts {
+            if compiler.local_operands(inst.op).writes.contains(root) { count += 1u64 }
+        }
+    }
+    count
 }
 
 /// Whether any instruction reachable after `(bi, ii)` in the CFG writes `root`.
@@ -74,21 +92,12 @@ priv fn root_written_after(f: compiler.BirFunction, root: u32, bi: u64, ii: u64)
 /// Transfer a local to addressable storage. Plain word records expose their words;
 /// `Bytes` and `CNameStack256` publish a snapshot of their path bytes under a region key.
 priv fn local_word_values(m: compiler.BirModule, f: compiler.BirFunction, dst: u32, place: compiler.BirPlace, bi: u64, ii: u64, item: str) -> str fails { RustEmitError } {
-    let gap = RustEmitError.Unsupported { item: item.clone(), message: "AtomicAddr of an aliased or non-word local" }
     let root = place.root
+    let gap = RustEmitError.Unsupported { item: item.clone(), message: "AtomicAddr of an aliased or non-word local" }
     let slot = f.slots[root.to_u64()]
     if place.projections.len() != 0u64 { fail RustEmitError.Unsupported { item: item.clone(), message: "AtomicAddr with a projected place" } }
-    // Re-entering the address site could overwrite storage still named by an
-    // earlier key. Until the backend tracks loop-carried raw loans, refuse it.
-    let pending = term_succs(f, f.blocks[bi].term)
-    let next = 0u64
-    while next < pending.len() {
-        let b = pending[next].to_u64()
-        if b == bi { fail gap }
-        next += 1u64
-        for s in term_succs(f, f.blocks[b].term) { set_add(mut pending, s) }
-    }
     let acc = place_access(m, f, place, false, item)?
+    let word_rec = false
     if m.types[slot.ty.to_u64()] is .Struct { def } {
         let row = compiler.struct_at(m, def) ?? fail gap
         let layout = m.structs[row.to_u64()]
@@ -111,25 +120,53 @@ priv fn local_word_values(m: compiler.BirModule, f: compiler.BirFunction, dst: u
             },
             .None => (),
         }
+        if scratch_word_record(m, layout) { word_rec = true }
     }
     if !(slot.kind is .Local || slot.kind is .Temp) { fail RustEmitError.Unsupported { item: item.clone(), message: "AtomicAddr of a non-local slot" } }
+    // Re-entering the address site could overwrite storage still named by an
+    // earlier key. Until the backend tracks loop-carried raw loans, refuse it
+    // (plain C word records are local scratch layouts and may sit in a loop).
+    if !word_rec {
+        let pending = term_succs(f, f.blocks[bi].term)
+        let next = 0u64
+        while next < pending.len() {
+            let b = pending[next].to_u64()
+            if b == bi { fail gap }
+            next += 1u64
+            for s in term_succs(f, f.blocks[b].term) { set_add(mut pending, s) }
+        }
+    }
+    let forward: Vec<u32> = [bi.to_u32()]
+    let scan = term_succs(f, f.blocks[bi].term)
+    let sn = 0u64
+    while sn < scan.len() {
+        let b = scan[sn].to_u64()
+        sn += 1u64
+        if !forward.contains(b.to_u32()) {
+            forward.push(b.to_u32())
+            for s in term_succs(f, f.blocks[b].term) { set_add(mut scan, s) }
+        }
+    }
     for b in 0..f.blocks.len() {
+        if !forward.contains(b.to_u32()) { continue }
         for i in 0..f.blocks[b].insts.len() {
-            if b == bi && i == ii { continue }
+            if b == bi && i <= ii { continue }
             let op = f.blocks[b].insts[i].op
             if op_writes_reg(f, op, dst) { fail gap }
             let operands = compiler.local_operands(op)
             if !(operands.slots.contains(root) || operands.places.any({ p => p.root == root })) { continue }
-            if b == bi && i < ii && op is .StorePlace { place: init, .. }
-                && init.root == root && init.projections.len() == 0u64 { continue }
+            // Reading the snapshot source after its address escaped is harmless:
+            // the LocalWords copy already holds the value and nothing mutates it.
+            if op is .LoadPlace { place: rp, .. } && rp.root == root { continue }
+            if op is .DropSlot { slot: ds } && ds == root { continue }
             fail gap
         }
     }
     if m.types[slot.ty.to_u64()] is .Scalar { scalar: .U64 } { return "[${acc.raw}]" }
-    let .Struct { def } = m.types[slot.ty.to_u64()] else { fail gap }
-    let row = compiler.struct_at(m, def) ?? fail gap
-    let layout = m.structs[row.to_u64()]
-    if word_record(m, layout) {
+    if word_rec {
+        let .Struct { def } = m.types[slot.ty.to_u64()] else { fail gap }
+        let row = compiler.struct_at(m, def) ?? fail gap
+        let layout = m.structs[row.to_u64()]
         let words = "["
         for i in 0..layout.fields.len() {
             words.push("(${acc.ro}).f$i, ")
@@ -137,7 +174,7 @@ priv fn local_word_values(m: compiler.BirModule, f: compiler.BirFunction, dst: u
         words.push("]")
         return words
     }
-    fail RustEmitError.Unsupported { item: item.clone(), message: "AtomicAddr of an unsupported struct" }
+    fail gap
 }
 
 priv fn is_u64_register(m: compiler.BirModule, f: compiler.BirFunction, reg: u32) -> bool {
@@ -153,6 +190,15 @@ priv fn address_load_order(f: compiler.BirFunction, bi: u64, ii: u64, reg: u32) 
         _ => 4u64,
     }
     match tag { 0u64 => "Relaxed", 1u64 => "Acquire", _ => "SeqCst" }
+}
+
+priv fn atomic_order_name(f: compiler.BirFunction, bi: u64, ii: u64, reg: u32) -> str {
+    let tag = match preceding_reg_def(f, bi, ii, reg) {
+        .Some(.Const { value: .Scalar { bits, .. }, .. }) => bits,
+        .Some(.MakeEnum { variant_idx, fields, .. }) if fields.len() == 0u64 => variant_idx.to_u64(),
+        _ => 4u64,
+    }
+    match tag { 0u64 => "Relaxed", 1u64 => "Acquire", 2u64 => "Release", 3u64 => "AcqRel", _ => "SeqCst" }
 }
 
 priv fn runtime_cell_words(m: compiler.BirModule, ty: u32, cell: compiler.RtCell, item: str) -> u64 fails { RustEmitError } {
@@ -221,6 +267,307 @@ priv fn runtime_prelude() -> str {
         fn drop(&mut self) { LOCALS.with_borrow_mut(|locals| locals.remove(&self.0)); }
     }
 
+    pub trait AtomicWord: Send + Sync {
+        fn aw_load(&self, order: Ordering) -> u64;
+        fn aw_store(&self, value: u64, order: Ordering);
+        fn aw_cas(&self, expected: u64, desired: u64, ok: Ordering, fail: Ordering) -> (u64, bool);
+    }
+    impl AtomicWord for std::sync::atomic::AtomicU8 {
+        fn aw_load(&self, order: Ordering) -> u64 { self.load(order) as u64 }
+        fn aw_store(&self, value: u64, order: Ordering) { self.store(value as u8, order); }
+        fn aw_cas(&self, expected: u64, desired: u64, ok: Ordering, fail: Ordering) -> (u64, bool) {
+            match self.compare_exchange(expected as u8, desired as u8, ok, fail) { Ok(v) => (v as u64, true), Err(v) => (v as u64, false) }
+        }
+    }
+    impl AtomicWord for std::sync::atomic::AtomicU16 {
+        fn aw_load(&self, order: Ordering) -> u64 { self.load(order) as u64 }
+        fn aw_store(&self, value: u64, order: Ordering) { self.store(value as u16, order); }
+        fn aw_cas(&self, expected: u64, desired: u64, ok: Ordering, fail: Ordering) -> (u64, bool) {
+            match self.compare_exchange(expected as u16, desired as u16, ok, fail) { Ok(v) => (v as u64, true), Err(v) => (v as u64, false) }
+        }
+    }
+    impl AtomicWord for std::sync::atomic::AtomicU32 {
+        fn aw_load(&self, order: Ordering) -> u64 { self.load(order) as u64 }
+        fn aw_store(&self, value: u64, order: Ordering) { self.store(value as u32, order); }
+        fn aw_cas(&self, expected: u64, desired: u64, ok: Ordering, fail: Ordering) -> (u64, bool) {
+            match self.compare_exchange(expected as u32, desired as u32, ok, fail) { Ok(v) => (v as u64, true), Err(v) => (v as u64, false) }
+        }
+    }
+    impl AtomicWord for std::sync::atomic::AtomicU64 {
+        fn aw_load(&self, order: Ordering) -> u64 { self.load(order) }
+        fn aw_store(&self, value: u64, order: Ordering) { self.store(value, order); }
+        fn aw_cas(&self, expected: u64, desired: u64, ok: Ordering, fail: Ordering) -> (u64, bool) {
+            match self.compare_exchange(expected, desired, ok, fail) { Ok(v) => (v, true), Err(v) => (v, false) }
+        }
+    }
+    impl AtomicWord for std::sync::atomic::AtomicI8 {
+        fn aw_load(&self, order: Ordering) -> u64 { self.load(order) as u64 }
+        fn aw_store(&self, value: u64, order: Ordering) { self.store(value as i8, order); }
+        fn aw_cas(&self, expected: u64, desired: u64, ok: Ordering, fail: Ordering) -> (u64, bool) {
+            match self.compare_exchange(expected as i8, desired as i8, ok, fail) { Ok(v) => (v as u64, true), Err(v) => (v as u64, false) }
+        }
+    }
+    impl AtomicWord for std::sync::atomic::AtomicI16 {
+        fn aw_load(&self, order: Ordering) -> u64 { self.load(order) as u64 }
+        fn aw_store(&self, value: u64, order: Ordering) { self.store(value as i16, order); }
+        fn aw_cas(&self, expected: u64, desired: u64, ok: Ordering, fail: Ordering) -> (u64, bool) {
+            match self.compare_exchange(expected as i16, desired as i16, ok, fail) { Ok(v) => (v as u64, true), Err(v) => (v as u64, false) }
+        }
+    }
+    impl AtomicWord for std::sync::atomic::AtomicI32 {
+        fn aw_load(&self, order: Ordering) -> u64 { self.load(order) as u64 }
+        fn aw_store(&self, value: u64, order: Ordering) { self.store(value as i32, order); }
+        fn aw_cas(&self, expected: u64, desired: u64, ok: Ordering, fail: Ordering) -> (u64, bool) {
+            match self.compare_exchange(expected as i32, desired as i32, ok, fail) { Ok(v) => (v as u64, true), Err(v) => (v as u64, false) }
+        }
+    }
+    impl AtomicWord for std::sync::atomic::AtomicI64 {
+        fn aw_load(&self, order: Ordering) -> u64 { self.load(order) as u64 }
+        fn aw_store(&self, value: u64, order: Ordering) { self.store(value as i64, order); }
+        fn aw_cas(&self, expected: u64, desired: u64, ok: Ordering, fail: Ordering) -> (u64, bool) {
+            match self.compare_exchange(expected as i64, desired as i64, ok, fail) { Ok(v) => (v as u64, true), Err(v) => (v as u64, false) }
+        }
+    }
+    impl AtomicWord for std::sync::atomic::AtomicBool {
+        fn aw_load(&self, order: Ordering) -> u64 { if self.load(order) { 1u64 } else { 0u64 } }
+        fn aw_store(&self, value: u64, order: Ordering) { self.store(value != 0, order); }
+        fn aw_cas(&self, expected: u64, desired: u64, ok: Ordering, fail: Ordering) -> (u64, bool) {
+            match self.compare_exchange(expected != 0, desired != 0, ok, fail) { Ok(v) => (v as u64, true), Err(v) => (v as u64, false) }
+        }
+    }
+    static ATOMIC_CELL_KEYS: std::sync::Mutex<std::collections::BTreeMap<u64, std::sync::Arc<dyn AtomicWord>>> =
+        std::sync::Mutex::new(std::collections::BTreeMap::new());
+    static ATOMIC_CELL_PTRS: std::sync::Mutex<std::collections::BTreeMap<u64, u64>> =
+        std::sync::Mutex::new(std::collections::BTreeMap::new());
+    pub fn atomic_cell_key<T: AtomicWord + 'static>(cell: &std::sync::Arc<T>) -> u64 {
+        let ptr = std::sync::Arc::as_ptr(cell) as usize as u64;
+        let mut ptrs = ATOMIC_CELL_PTRS.lock().unwrap();
+        if let Some(key) = ptrs.get(&ptr) { return *key; }
+        let key = region_key(1);
+        let shared: std::sync::Arc<T> = std::sync::Arc::clone(cell);
+        let dynamic: std::sync::Arc<dyn AtomicWord> = shared;
+        ATOMIC_CELL_KEYS.lock().unwrap().insert(key, dynamic);
+        ptrs.insert(ptr, key);
+        key
+    }
+    fn atomic_word_handle(base: u64) -> Option<std::sync::Arc<dyn AtomicWord>> {
+        ATOMIC_CELL_KEYS.lock().unwrap().get(&(base & !(REGION - 1))).cloned()
+    }
+    // Typed heap cells hold aggregates stored by Cell/thread operations. Raw
+    // word storage remains the checked region table above.
+    std::thread_local! {
+        static HEAP_VALUES: std::cell::RefCell<std::collections::BTreeMap<u64, Box<dyn std::any::Any>>> =
+            std::cell::RefCell::new(std::collections::BTreeMap::new());
+    }
+    pub fn rt_alloc(bytes: u64) -> u64 {
+        let words = ((bytes + 7) / 8).max(1) as usize;
+        let key = region_key(1);
+        let cells: Vec<AtomicU64> = (0..words).map(|_| AtomicU64::new(0)).collect();
+        LOCALS.with_borrow_mut(|locals| { locals.insert(key, cells); });
+        key
+    }
+    pub fn rt_free(addr: u64) {
+        if addr == 0 { return; }
+        let key = addr & !(REGION - 1);
+        if key == ROOT || key == ARGV { return; }
+        LOCALS.with_borrow_mut(|locals| { locals.remove(&key); });
+        HEAP_VALUES.with_borrow_mut(|values| { values.retain(|&k, _| (k & !(REGION - 1)) != key); });
+    }
+    pub fn region_mmap(bytes: u64) -> u64 {
+        if bytes == 0u64 { return 0u64; }
+        rt_alloc(bytes)
+    }
+    pub fn region_posix_memalign(out: &mut u64, bytes: u64) -> i32 {
+        *out = rt_alloc(bytes);
+        0i32
+    }
+    pub fn mem_copy_bytes(dst: u64, doff: u64, src: u64, soff: u64, len: u64) {
+        let mut i = 0u64;
+        while i < len {
+            let b = load_byte(src, soff + i);
+            store_byte(dst, doff + i, b);
+            i += 1u64;
+        }
+    }
+    pub fn mem_move_bytes(dst: u64, doff: u64, src: u64, soff: u64, len: u64) {
+        if dst == src && doff > soff {
+            let mut i = len;
+            while i > 0u64 {
+                i -= 1u64;
+                let b = load_byte(src, soff + i);
+                store_byte(dst, doff + i, b);
+            }
+        } else {
+            let mut i = 0u64;
+            while i < len {
+                let b = load_byte(src, soff + i);
+                store_byte(dst, doff + i, b);
+                i += 1u64;
+            }
+        }
+    }
+    pub fn mem_cmp_bytes(lhs: u64, rhs: u64, len: u64) -> i32 {
+        let mut i = 0u64;
+        while i < len {
+            let a = load_byte(lhs, i);
+            let b = load_byte(rhs, i);
+            if a != b {
+                return if a < b { -1i32 } else { 1i32 };
+            }
+            i += 1u64;
+        }
+        0i32
+    }
+    pub fn atomic_add_i64(base: u64, off: u64, delta: i64) -> i64 {
+        if let Some(cell) = atomic_word_handle(base) {
+            loop {
+                let old = cell.aw_load(Ordering::Acquire);
+                let next = old.wrapping_add(delta as u64);
+                let (prev, done) = cell.aw_cas(old, next, Ordering::AcqRel, Ordering::Acquire);
+                if done { return prev as i64; }
+            }
+        }
+        with_cells(cell_offset(base, off), |cells, off| {
+            assert_eq!(off % 8, 0, \"unaligned_atomic\");
+            cells[off / 8].fetch_add(delta as u64, Ordering::AcqRel) as i64
+        })
+    }
+    static NEXT_THREAD_ID_LOCAL: AtomicU64 = AtomicU64::new(1);
+    std::thread_local! {
+        static CURRENT_THREAD_ID: u64 = NEXT_THREAD_ID_LOCAL.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn current_tid() -> u64 {
+        CURRENT_THREAD_ID.with(|t| *t)
+    }
+    static PARKERS: std::sync::Mutex<std::collections::BTreeMap<u64, std::sync::Arc<std::sync::Condvar>>> =
+        std::sync::Mutex::new(std::collections::BTreeMap::new());
+    pub fn park_wait(addr: u64, expected: u32) {
+        loop {
+            let mut guard = PARKERS.lock().unwrap();
+            let cur = atomic_load_width(addr, 4, Ordering::Acquire) as u32;
+            if cur != expected { return; }
+            let cv = {
+                let entry = guard.entry(addr).or_insert_with(|| std::sync::Arc::new(std::sync::Condvar::new()));
+                std::sync::Arc::clone(entry)
+            };
+            let _parked = cv.wait(guard).unwrap();
+        }
+    }
+    pub fn park_wake(addr: u64, all: bool) {
+        let guard = PARKERS.lock().unwrap();
+        if let Some(cv) = guard.get(&addr) {
+            if all { cv.notify_all(); } else { cv.notify_one(); }
+        }
+    }
+    pub fn crc32_ieee(crc: u32, bytes: &[u8]) -> u32 {
+        let mut c = !crc;
+        for &b in bytes {
+            c ^= b as u32;
+            for _ in 0..8 {
+                c = if (c & 1) != 0 { (c >> 1) ^ 0xEDB88320u32 } else { c >> 1 };
+            }
+        }
+        !c
+    }
+    pub fn cell_store<T: Clone + 'static>(addr: u64, value: T) {
+        HEAP_VALUES.with_borrow_mut(|values| { values.insert(addr, Box::new(value)); });
+    }
+    pub fn cell_load<T: Clone + 'static>(addr: u64) -> T {
+        HEAP_VALUES.with_borrow(|values| {
+            let value = values.get(&addr).and_then(|v| v.downcast_ref::<T>()).expect(\"invalid_runtime_address\");
+            T::clone(value)
+        })
+    }
+    pub fn cell_load_ref<T: Clone + 'static>(addr: u64) -> &'static T {
+        let value: T = cell_load::<T>(addr);
+        Box::leak(Box::new(value))
+    }
+    pub fn cell_load_slice<T: Clone + 'static>(addr: u64) -> &'static [Option<T>] {
+        if let Some(slice) = SLICE_HANDLES.with_borrow(|handles| handles.get(&addr).and_then(|b| b.downcast_ref::<Vec<Option<T>>>()).cloned()) {
+            return Box::leak(slice.into_boxed_slice());
+        }
+        let data = load_word(addr, 0);
+        let len = load_word(addr, 8) as usize;
+        let value: T = cell_load::<T>(data);
+        let slice: Box<[Option<T>]> = (0..len).map(|_| Some(T::clone(&value))).collect::<Vec<_>>().into_boxed_slice();
+        Box::leak(slice)
+    }
+    pub trait CellWord: Clone + 'static {
+        fn from_word(w: u64) -> Self;
+    }
+    impl CellWord for u8 { fn from_word(w: u64) -> Self { w as u8 } }
+    impl CellWord for u16 { fn from_word(w: u64) -> Self { w as u16 } }
+    impl CellWord for u32 { fn from_word(w: u64) -> Self { w as u32 } }
+    impl CellWord for u64 { fn from_word(w: u64) -> Self { w } }
+    impl CellWord for i8 { fn from_word(w: u64) -> Self { w as i8 } }
+    impl CellWord for i16 { fn from_word(w: u64) -> Self { w as i16 } }
+    impl CellWord for i32 { fn from_word(w: u64) -> Self { w as i32 } }
+    impl CellWord for i64 { fn from_word(w: u64) -> Self { w as i64 } }
+    impl CellWord for bool { fn from_word(w: u64) -> Self { w != 0 } }
+    pub fn cell_load_ref_word<T: CellWord>(addr: u64) -> &'static T {
+        let value: T = T::from_word(load_word(addr, 0));
+        Box::leak(Box::new(value))
+    }
+    pub fn cell_load_slice_word<T: CellWord>(addr: u64) -> &'static [T] {
+        if let Some(slice) = SLICE_HANDLES.with_borrow(|handles| handles.get(&addr).and_then(|b| b.downcast_ref::<Vec<T>>()).cloned()) {
+            return Box::leak(slice.into_boxed_slice());
+        }
+        let data = load_word(addr, 0);
+        let len = load_word(addr, 8) as usize;
+        let value: T = T::from_word(load_word(data, 0));
+        let slice: Box<[T]> = vec![value; len].into_boxed_slice();
+        Box::leak(slice)
+    }
+    pub fn cell_load_str(addr: u64) -> &'static str {
+        let value: String = cell_load::<String>(addr);
+        Box::leak(value.into_boxed_str())
+    }
+    static THREAD_RESULTS: std::sync::Mutex<std::collections::BTreeMap<u64, Box<dyn std::any::Any + Send>>> =
+        std::sync::Mutex::new(std::collections::BTreeMap::new());
+    static THREAD_RESULTS_READY: std::sync::Condvar = std::sync::Condvar::new();
+    static THREAD_JOINS: std::sync::Mutex<std::collections::BTreeMap<u64, std::thread::JoinHandle<()>>> =
+        std::sync::Mutex::new(std::collections::BTreeMap::new());
+    static NEXT_THREAD_ID: AtomicU64 = AtomicU64::new(1);
+    pub fn thread_spawn_result<T: Send + 'static, F: FnOnce() -> T + Send + 'static>(entry: F) -> u64 {
+        let id = NEXT_THREAD_ID.fetch_add(1, Ordering::Relaxed);
+        let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(entry)));
+        let worker = std::sync::Arc::clone(&slot);
+        match std::thread::Builder::new().spawn(move || {
+            let func = worker.lock().unwrap().take().expect(\"thread_entry\");
+            let value = func();
+            THREAD_RESULTS.lock().unwrap().insert(id, Box::new(value));
+            THREAD_RESULTS_READY.notify_all();
+        }) {
+            Ok(handle) => {
+                THREAD_JOINS.lock().unwrap().insert(id, handle);
+            },
+            Err(_) => {
+                let func = slot.lock().unwrap().take().expect(\"thread_entry\");
+                let value = func();
+                THREAD_RESULTS.lock().unwrap().insert(id, Box::new(value));
+                THREAD_RESULTS_READY.notify_all();
+            },
+        }
+        id
+    }
+    pub fn thread_is_finished(id: u64) -> bool {
+        THREAD_RESULTS.lock().unwrap().contains_key(&id)
+    }
+    pub fn thread_take_result<T: Send + 'static>(id: u64) -> T {
+        let value = {
+            let mut guard = THREAD_RESULTS.lock().unwrap();
+            loop {
+                if let Some(value) = guard.remove(&id) { break value; }
+                guard = THREAD_RESULTS_READY.wait(guard).unwrap();
+            }
+        };
+        let handle = THREAD_JOINS.lock().unwrap().remove(&id);
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+        *value.downcast::<T>().expect(\"thread_result_type\")
+    }
+
     // getauxval(AT_PLATFORM) is a synthetic region holding the platform name.
     // It is never a host pointer.
     const AUX_PLATFORM_KEY: u64 = 0xFFFF_FFFF_0000_0000;
@@ -272,16 +619,126 @@ priv fn runtime_prelude() -> str {
         (base & !(REGION - 1)) + within
     }
     pub fn atomic_load(base: u64, off: u64, order: Ordering) -> u64 {
+        if let Some(cell) = atomic_word_handle(base) { return cell.aw_load(load_order(order)); }
         with_cells(cell_offset(base, off), |cells, off| {
             assert_eq!(off % 8, 0, \"unaligned_atomic\");
-            cells[off / 8].load(order)
+            cells[off / 8].load(load_order(order))
         })
     }
     pub fn atomic_store(base: u64, off: u64, val: u64, order: Ordering) {
+        if let Some(cell) = atomic_word_handle(base) { cell.aw_store(val, store_order(order)); return; }
         with_cells(cell_offset(base, off), |cells, off| {
             assert_eq!(off % 8, 0, \"unaligned_atomic\");
-            cells[off / 8].store(val, order);
+            cells[off / 8].store(val, store_order(order));
         })
+    }
+    pub fn atomic_cmp_exchange(base: u64, off: u64, expected: u64, desired: u64, ok: Ordering, fail: Ordering) -> (u64, bool) {
+        if let Some(cell) = atomic_word_handle(base) { return cell.aw_cas(expected, desired, ok, load_order(fail)); }
+        with_cells(cell_offset(base, off), |cells, off| {
+            assert_eq!(off % 8, 0, \"unaligned_atomic\");
+            match cells[off / 8].compare_exchange(expected, desired, ok, load_order(fail)) {
+                Ok(prev) => (prev, true),
+                Err(prev) => (prev, false),
+            }
+        })
+    }
+    fn load_order(order: Ordering) -> Ordering {
+        match order {
+            Ordering::Release => Ordering::Relaxed,
+            Ordering::AcqRel => Ordering::Acquire,
+            _ => order,
+        }
+    }
+    fn store_order(order: Ordering) -> Ordering {
+        match order {
+            Ordering::Acquire => Ordering::Relaxed,
+            Ordering::AcqRel => Ordering::Release,
+            _ => order,
+        }
+    }
+    fn width_mask(width: u64) -> u64 {
+        match width { 1 => 0xff, 2 => 0xffff, 4 => 0xffff_ffff, _ => u64::MAX }
+    }
+    pub fn atomic_load_width(base: u64, width: u64, order: Ordering) -> u64 {
+        if width == 8 { return atomic_load(base, 0, order); }
+        let aligned = base & !7u64;
+        let shift = ((base & 7) * 8) as u32;
+        (atomic_load(aligned, 0, order) >> shift) & width_mask(width)
+    }
+    pub fn atomic_store_width(base: u64, width: u64, val: u64, order: Ordering) {
+        if width == 8 { atomic_store(base, 0, val, order); return; }
+        let aligned = base & !7u64;
+        let shift = ((base & 7) * 8) as u32;
+        let mask = width_mask(width);
+        loop {
+            let old = atomic_load(aligned, 0, order);
+            let next = (old & !(mask << shift)) | ((val & mask) << shift);
+            let (_, done) = atomic_cmp_exchange(aligned, 0, old, next, order, Ordering::Relaxed);
+            if done { return; }
+        }
+    }
+    pub fn atomic_rmw_width(base: u64, width: u64, val: u64, op: &str, order: Ordering) -> u64 {
+        if width == 8 {
+            if let Some(cell) = atomic_word_handle(base) {
+                loop {
+                    let old = cell.aw_load(load_order(order));
+                    let updated = match op {
+                        \"xchg\" => val,
+                        \"add\" => old.wrapping_add(val),
+                        \"sub\" => old.wrapping_sub(val),
+                        \"and\" => old & val,
+                        \"or\" => old | val,
+                        _ => old ^ val,
+                    };
+                    let (prev, done) = cell.aw_cas(old, updated, order, Ordering::Relaxed);
+                    if done { return prev; }
+                }
+            }
+            return with_cells(cell_offset(base, 0), |cells, off| {
+                assert_eq!(off % 8, 0, \"unaligned_atomic\");
+                let cell = &cells[off / 8];
+                match op {
+                    \"xchg\" => cell.swap(val, order),
+                    \"add\" => cell.fetch_add(val, order),
+                    \"sub\" => cell.fetch_sub(val, order),
+                    \"and\" => cell.fetch_and(val, order),
+                    \"or\" => cell.fetch_or(val, order),
+                    _ => cell.fetch_xor(val, order),
+                }
+            });
+        }
+        let aligned = base & !7u64;
+        let shift = ((base & 7) * 8) as u32;
+        let mask = width_mask(width);
+        loop {
+            let old = atomic_load(aligned, 0, order);
+            let cur = (old >> shift) & mask;
+            let updated = match op {
+                \"xchg\" => val,
+                \"add\" => cur.wrapping_add(val),
+                \"sub\" => cur.wrapping_sub(val),
+                \"and\" => cur & val,
+                \"or\" => cur | val,
+                _ => cur ^ val,
+            } & mask;
+            let next = (old & !(mask << shift)) | (updated << shift);
+            let (_, done) = atomic_cmp_exchange(aligned, 0, old, next, order, Ordering::Relaxed);
+            if done { return cur; }
+        }
+    }
+    pub fn atomic_cas_width(base: u64, width: u64, expected: u64, desired: u64, ok: Ordering, fail: Ordering) -> (u64, bool) {
+        if width == 8 { return atomic_cmp_exchange(base, 0, expected, desired, ok, fail); }
+        let aligned = base & !7u64;
+        let shift = ((base & 7) * 8) as u32;
+        let mask = width_mask(width);
+        loop {
+            let old = atomic_load(aligned, 0, ok);
+            let cur = (old >> shift) & mask;
+            if cur != (expected & mask) { return (cur, false); }
+            let next = (old & !(mask << shift)) | ((desired & mask) << shift);
+            let (_, done) = atomic_cmp_exchange(aligned, 0, old, next, ok, fail);
+            if done { return (cur, true); }
+        }
     }
 
     struct Args { first: u64, entries: Vec<Vec<u8>> }
@@ -311,6 +768,31 @@ priv fn runtime_prelude() -> str {
             _ => panic!(\"unsupported_runtime_state\"),
         }
     }
+    static STATE_WORDS: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+    pub fn state_value(slot: u8) -> u64 {
+        if slot == ${std.rt.STATE_ARGC} || slot == ${std.rt.STATE_ARGV} { return state_get(slot); }
+        let idx = slot as usize;
+        if idx >= STATE_WORDS.len() { return 0; }
+        let stored = STATE_WORDS[idx].load(Ordering::Relaxed);
+        if slot == ${std.rt.STATE_HEAP_DEADLINE} && stored == 0 { return u64::MAX; }
+        stored
+    }
+    pub fn state_set_value(slot: u8, val: u64) {
+        let idx = slot as usize;
+        if idx < STATE_WORDS.len() { STATE_WORDS[idx].store(val, Ordering::Relaxed); }
+    }
+    pub fn rt_trap(kind: u8, site: u64) -> ! {
+        panic!(\"blood_trap kind={} site={}\", kind, site)
+    }
+    pub fn ordering(code: u64) -> Ordering {
+        match code {
+            0 => Ordering::Relaxed,
+            1 => Ordering::Acquire,
+            2 => Ordering::Release,
+            3 => Ordering::AcqRel,
+            _ => Ordering::SeqCst,
+        }
+    }
     fn arg_bytes<T>(args: &Args, addr: u64, f: impl FnOnce(&[u8]) -> T) -> Option<T> {
         let index = usize::try_from((addr & !(REGION - 1)).checked_sub(args.first)? / REGION).ok()?;
         let bytes = args.entries.get(index)?.get((addr % REGION) as usize..)?;
@@ -323,6 +805,7 @@ priv fn runtime_prelude() -> str {
         })).expect(\"invalid_argument_address\")
     }
     pub fn load_word(base: u64, off: u64) -> u64 {
+        if let Some(cell) = atomic_word_handle(base) { return cell.aw_load(Ordering::Relaxed); }
         if (base & !(REGION - 1)) == AUX_PLATFORM_KEY {
             let mut bytes = [0u8; 8];
             for i in 0..8 {
@@ -354,7 +837,28 @@ priv fn runtime_prelude() -> str {
             u64::from_ne_bytes(word)
         })
     }
+    pub fn store_byte(base: u64, off: u64, value: u8) {
+        if let Some(cell) = atomic_word_handle(base) {
+            let shift = ((off % 8) * 8) as u32;
+            loop {
+                let old = cell.aw_load(Ordering::Relaxed);
+                let next = (old & !(0xffu64 << shift)) | ((value as u64) << shift);
+                let (_, done) = cell.aw_cas(old, next, Ordering::Relaxed, Ordering::Relaxed);
+                if done { return; }
+            }
+        }
+        let addr = cell_offset(base, off);
+        with_cells(addr, |cells, off| {
+            let idx = off / 8;
+            let shift = ((off % 8) * 8) as u32;
+            let mask = !(0xffu64 << shift);
+            cells[idx].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+                Some((old & mask) | ((value as u64) << shift))
+            }).unwrap();
+        })
+    }
     pub fn store_word(base: u64, off: u64, value: u64) {
+        if let Some(cell) = atomic_word_handle(base) { cell.aw_store(value, Ordering::Relaxed); return; }
         with_cells(cell_offset(base, off), |cells, off| {
             let start = off % 8;
             if start == 0 { cells[off / 8].store(value, Ordering::Relaxed); return; }
@@ -373,6 +877,7 @@ priv fn runtime_prelude() -> str {
         })
     }
     pub fn load_byte(base: u64, off: u64) -> u8 {
+        if let Some(cell) = atomic_word_handle(base) { return ((cell.aw_load(Ordering::Relaxed) >> ((off % 8) * 8)) & 0xff) as u8; }
         if (base & !(REGION - 1)) == AUX_PLATFORM_KEY {
             let pos = (base % REGION).checked_add(off).expect(\"bounds_check\");
             assert!(pos < REGION, \"bounds_check\");
@@ -386,6 +891,17 @@ priv fn runtime_prelude() -> str {
     }
     pub fn text_from_bytes(bytes: &[u8]) -> Text {
         std::str::from_utf8(bytes).expect(\"utf8_boundary\").to_owned()
+    }
+    pub fn text_zeroize(text: &mut Text) {
+        let mut bytes = std::mem::take(text).into_bytes();
+        for b in bytes.iter_mut() { *b = 0u8; }
+        drop(bytes);
+    }
+    pub fn bytes_zeroize_block(v: &mut Vec<u8>, keep: u64) {
+        for b in v.iter_mut() { *b = 0u8; }
+        if v.len() as u64 > keep {
+            v.truncate(keep as usize);
+        }
     }
     pub fn text_with_capacity(cap: u64) -> Text {
         let n = usize::try_from(cap).expect(\"bounds_check\");
@@ -402,12 +918,14 @@ priv fn runtime_prelude() -> str {
             return text_from_bytes(&inline[..count]);
         }
         if data == 0 { return Text::new(); }
-        assert!(owner == 0 || owner == ${std.rt.STR_CAP_BORROWED}u64, \"unsupported_string_owner\");
         let len = usize::try_from(len).expect(\"bounds_check\");
-        let guard = ARGS.read().unwrap();
-        guard.as_ref().and_then(|args| arg_bytes(args, data, |bytes| {
-            text_from_bytes(bytes.get(..len).expect(\"bounds_check\"))
-        })).expect(\"invalid_argument_address\")
+        let mut bytes: Vec<u8> = Vec::with_capacity(len);
+        let mut i = 0usize;
+        while i < len {
+            bytes.push(load_byte(data, i as u64));
+            i += 1;
+        }
+        text_from_bytes(&bytes)
     }
 
     // Unwind operations and raw TLS reads share the same mask word.
@@ -421,6 +939,7 @@ priv fn runtime_prelude() -> str {
     }
     std::thread_local! {
         static FRAMES: std::cell::RefCell<Vec<Frame>> = const { std::cell::RefCell::new(Vec::new()) };
+        static STATIC_CSTRS: std::cell::RefCell<Vec<(u64, std::ffi::CString)>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     fn arena_key() -> u64 {
         use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -460,7 +979,60 @@ priv fn runtime_prelude() -> str {
         });
         key
     }
+    pub fn static_cstr(text: &str) -> u64 {
+        static_cstr_bytes(text.as_bytes())
+    }
+    pub fn static_cstr_bytes(bytes: &[u8]) -> u64 {
+        let string = std::ffi::CString::new(bytes).expect(\"interior_nul\");
+        let key = publish_path_bytes(bytes);
+        STATIC_CSTRS.with_borrow_mut(|strings| { strings.push((key, string)); });
+        key
+    }
+    pub fn slice_ptr_key(bytes: &[u8]) -> u64 {
+        publish_path_bytes(bytes)
+    }
+    std::thread_local! {
+        static SLICE_HANDLES: std::cell::RefCell<std::collections::BTreeMap<u64, Box<dyn std::any::Any>>> =
+            const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+    }
+    pub fn slice_handle_key<T: Clone + 'static>(slice: &[T]) -> u64 {
+        let key = region_key(1);
+        let owned: Vec<T> = slice.to_vec();
+        SLICE_HANDLES.with_borrow_mut(|handles| { handles.insert(key, Box::new(owned)); });
+        key
+    }
+    pub fn region_bytes(addr: u64, len: u64) -> &'static [u8] {
+        let mut bytes: Vec<u8> = Vec::with_capacity(len as usize);
+        let mut i = 0u64;
+        while i < len {
+            bytes.push(load_byte(addr, i));
+            i += 1u64;
+        }
+        Box::leak(bytes.into_boxed_slice())
+    }
+    pub fn region_bytes_mut(addr: u64, len: u64) -> &'static mut [u8] {
+        let mut bytes: Vec<u8> = Vec::with_capacity(len as usize);
+        let mut i = 0u64;
+        while i < len {
+            bytes.push(load_byte(addr, i));
+            i += 1u64;
+        }
+        Box::leak(bytes.into_boxed_slice())
+    }
+    pub fn getenv_bytes(addr: u64) -> Option<Vec<u8>> {
+        use std::os::unix::ffi::OsStringExt;
+        let name_bytes = cstr_bytes(addr);
+        let name = std::ffi::OsString::from_vec(name_bytes);
+        std::env::var_os(&name).map(|value| value.into_vec())
+    }
     pub fn with_cstr<T>(key: u64, use_string: impl FnOnce(&std::ffi::CStr) -> T) -> T {
+        let in_static = STATIC_CSTRS.with_borrow(|strings| strings.iter().any(|(id, _)| *id == key));
+        if in_static {
+            return STATIC_CSTRS.with_borrow(|strings| {
+                let (_, string) = strings.iter().rev().find(|(id, _)| *id == key).expect(\"use_after_free\");
+                use_string(string)
+            });
+        }
         FRAMES.with_borrow(|frames| {
             let (_, string) = frames.iter().rev().flat_map(|frame| frame.strings.iter().rev())
                 .find(|(id, _)| *id == key).expect(\"use_after_free\");
@@ -574,6 +1146,51 @@ priv fn runtime_prelude() -> str {
         let end = at_i + count_i;
         if end > dst.len() { dst.resize(end, fill); }
         dst[at_i..end].clone_from_slice(&chunk);
+    }
+
+    // FIPS 180-4 SHA-256 block compression over full 64-byte blocks.
+    pub fn sha256_blocks(state: &mut [u32], blocks: &[u8], checked: bool) {
+        if checked { assert!(state.len() >= 8, \"bounds_check\"); }
+        const K: [u32; 64] = [
+            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+            0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+            0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+            0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+            0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+            0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+            0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+            0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+        ];
+        let nblocks = blocks.len() >> 6;
+        for bi in 0..nblocks {
+            let off = bi * 64;
+            let mut w = [0u32; 64];
+            for i in 0..16 {
+                let at = off + i * 4;
+                w[i] = u32::from_be_bytes([blocks[at], blocks[at + 1], blocks[at + 2], blocks[at + 3]]);
+            }
+            for i in 16..64 {
+                let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+                let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+                w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+            }
+            let mut a = state[0]; let mut b = state[1]; let mut c = state[2]; let mut d = state[3];
+            let mut e = state[4]; let mut f = state[5]; let mut g = state[6]; let mut h = state[7];
+            for r in 0..64 {
+                let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+                let ch = (e & f) ^ ((!e) & g);
+                let t1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[r]).wrapping_add(w[r]);
+                let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+                let maj = (a & b) ^ (a & c) ^ (b & c);
+                let t2 = s0.wrapping_add(maj);
+                h = g; g = f; f = e; e = d.wrapping_add(t1);
+                d = c; c = b; b = a; a = t1.wrapping_add(t2);
+            }
+            state[0] = state[0].wrapping_add(a); state[1] = state[1].wrapping_add(b);
+            state[2] = state[2].wrapping_add(c); state[3] = state[3].wrapping_add(d);
+            state[4] = state[4].wrapping_add(e); state[5] = state[5].wrapping_add(f);
+            state[6] = state[6].wrapping_add(g); state[7] = state[7].wrapping_add(h);
+        }
     }
 }
 "

@@ -87,8 +87,21 @@ if grep -q 'forbid(unsafe_code)' "$work/host.rs"; then
   exit 1
 fi
 
+echo "== native bridge"
+bridge_dir="$work/native"
+if ! bash "$repo_root/tools/libvein_native/build.sh" "$bridge_dir" >"$work/bridge.log" 2>&1; then
+  echo "FAIL: could not build the native Vein/Artery bridge"
+  sed 's/^/  /' "$work/bridge.log"
+  exit 1
+fi
+if [ ! -s "$bridge_dir/libvein_native.a" ] || [ ! -s "$bridge_dir/link-flags.txt" ]; then
+  echo "FAIL: native bridge build produced no archive or link flags"
+  exit 1
+fi
+link_flags=$(cat "$bridge_dir/link-flags.txt")
+
 echo "== host-wrapper tests"
-if ! "$RUSTC" --edition 2021 --test "$work/host.rs" -o "$work/host-tests" >"$work/host-tests.log" 2>&1; then
+if ! "$RUSTC" --edition 2021 --test "$work/host.rs" -L native="$bridge_dir" $link_flags -o "$work/host-tests" >"$work/host-tests.log" 2>&1; then
   echo "FAIL: host tests did not compile"
   sed 's/^/  /' "$work/host-tests.log"
   exit 1
@@ -102,6 +115,7 @@ grep 'test result:' "$work/host-tests.out"
 
 echo "== host rlib"
 if ! "$RUSTC" --edition 2021 --crate-name blood_rust_host --crate-type rlib \
+    -L native="$bridge_dir" $link_flags \
     "$work/host.rs" -o "$work/libblood_rust_host.rlib" >"$work/host-rlib.log" 2>&1; then
   echo "FAIL: host rlib did not compile"
   sed 's/^/  /' "$work/host-rlib.log"
@@ -161,6 +175,7 @@ for fx in "$fixtures"/*.blood; do
     exit 1
   fi
   if ! "$RUSTC" -F unsafe-code --edition 2021 "$dir/out.rs" \
+      -L native="$bridge_dir" $link_flags \
       --extern blood_rust_host="$work/libblood_rust_host.rlib" -o "$dir/rust-bin" >"$dir/rustc.log" 2>&1; then
     echo "FAIL: rustc rejected emitted Rust for $name"
     sed 's/^/  /' "$dir/rustc.log"

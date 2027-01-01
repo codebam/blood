@@ -1,0 +1,14 @@
+// diff: expect-exit 42
+// Map insert/get/remove lowers through SwapPlaces and mutable slice lending.
+pub struct Pair { pub a: u64, pub b: u64 }
+pub fn main() -> u8 {
+    let m: Map<u64, Pair> = Map.new<u64, Pair>()
+    m.insert(1u64, Pair { a: 10u64, b: 11u64 })
+    m.insert(2u64, Pair { a: 20u64, b: 21u64 })
+    let old = m.remove(1u64)
+    if old is .Some(p) { if p.a != 10u64 { return 1u8 } } else { return 2u8 }
+    if m.len() != 1u64 { return 3u8 }
+    let got = m.get(2u64) ?? Pair { a: 0u64, b: 0u64 }
+    if got.a != 20u64 { return 4u8 }
+    42u8
+}

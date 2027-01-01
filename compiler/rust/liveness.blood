@@ -3,6 +3,7 @@ namespace blood.rust;
 priv struct LiveInfo {
     priv inst_before: Vec<Vec<Vec<u32>>>,
     priv term_before: Vec<Vec<u32>>,
+    priv inst_defs: Vec<Vec<Vec<u32>>>,
 }
 
 /// Which clearable cells may still hold a value before each instruction or terminator.
@@ -14,6 +15,9 @@ priv struct HeldInfo {
     /// Cells that may still be held when any dispatch arm ends. Rust's loop
     /// backedge lets any arm follow any other, so dead ones are cleared at arm entry.
     priv arm_exit: Vec<u32>,
+    priv slot_kinds: Vec<CellKind>,
+    priv reg_kinds: Vec<CellKind>,
+    priv protected: Vec<u32>,
 }
 
 priv fn set_add(mut s: Vec<u32>, x: u32) {
@@ -39,6 +43,7 @@ priv fn set_same(a: Vec<u32>, b: Vec<u32>) -> bool {
 }
 
 priv fn block_index(f: compiler.BirFunction, id: u32) -> u64 {
+    if id.to_u64() < f.blocks.len() && f.blocks[id.to_u64()].id == id { return id.to_u64() }
     for i in 0..f.blocks.len() {
         if f.blocks[i].id == id { return i }
     }
@@ -92,6 +97,13 @@ priv fn block_succ_idxs(f: compiler.BirFunction, bi: u64) -> Vec<u64> {
 /// Rust loop, so a Rust loop backedge never links unrelated dispatch arms.
 priv fn scc_order(f: compiler.BirFunction) -> Vec<Vec<u64>> {
     let n = f.blocks.len()
+    let raw_succs = block_succ_table(f)
+    let succs: Vec<Vec<u64>> = []
+    for bi in 0..n {
+        let row: Vec<u64> = []
+        for s in raw_succs[bi] { row.push(s.to_u64()) }
+        succs.push(row)
+    }
     let visited: Vec<bool> = Vec.filled<bool>(n, false)
     let order: Vec<u64> = []
     for start in 0..n {
@@ -100,7 +112,7 @@ priv fn scc_order(f: compiler.BirFunction) -> Vec<Vec<u64>> {
         visited[start] = true
         while stack.len() != 0u64 {
             let (v, idx) = stack[stack.len() - 1u64]
-            let succ = block_succ_idxs(f, v)
+            let succ = succs[v]
             if idx < succ.len() {
                 stack[stack.len() - 1u64] = (v, idx + 1u64)
                 let w = succ[idx]
@@ -116,7 +128,7 @@ priv fn scc_order(f: compiler.BirFunction) -> Vec<Vec<u64>> {
     }
     let rev: Vec<Vec<u64>> = Vec.filled<Vec<u64>>(n, [])
     for v in 0..n {
-        for w in block_succ_idxs(f, v) {
+        for w in succs[v] {
             rev[w].push(v)
         }
     }
@@ -160,8 +172,59 @@ priv fn term_succs(f: compiler.BirFunction, term: compiler.BirTerminator) -> Vec
     }
 }
 
+priv fn block_succ_table(f: compiler.BirFunction) -> Vec<Vec<u32>> {
+    let out: Vec<Vec<u32>> = []
+    for b in 0..f.blocks.len() { out.push(term_succs(f, f.blocks[b].term)) }
+    out
+}
+
+priv fn block_postorder(f: compiler.BirFunction, succs: Vec<Vec<u32>>) -> Vec<u32> {
+    let n = f.blocks.len()
+    let visited: Vec<bool> = Vec.filled<bool>(n, false)
+    let order: Vec<u32> = []
+    for start in 0..n {
+        if visited[start] { continue }
+        let stack: Vec<(u64, u64)> = [(start, 0u64)]
+        visited[start] = true
+        while stack.len() != 0u64 {
+            let (v, idx) = stack[stack.len() - 1u64]
+            let succ = succs[v]
+            if idx < succ.len() {
+                stack[stack.len() - 1u64] = (v, idx + 1u64)
+                let w = succ[idx].to_u64()
+                if !visited[w] {
+                    visited[w] = true
+                    stack.push((w, 0u64))
+                }
+            } else {
+                order.push(v.to_u32())
+                let _ = stack.pop() ?? (0u64, 0u64)
+            }
+        }
+    }
+    order
+}
+
 priv fn compute_live(m: compiler.BirModule, f: compiler.BirFunction, item: str) -> LiveInfo {
     let nb = f.blocks.len()
+    let succs = block_succ_table(f)
+    let order = block_postorder(f, succs)
+    let inst_uses: Vec<Vec<Vec<u32>>> = []
+    let inst_defs: Vec<Vec<Vec<u32>>> = []
+    let term_uses_tbl: Vec<Vec<u32>> = []
+    for bi in 0..nb {
+        let block = f.blocks[bi]
+        let pu: Vec<Vec<u32>> = Vec.filled<Vec<u32>>(block.insts.len(), [])
+        let pd: Vec<Vec<u32>> = Vec.filled<Vec<u32>>(block.insts.len(), [])
+        for ii in 0..block.insts.len() {
+            let (uses, defs) = op_uses_defs(f, block.insts[ii].op)
+            pu[ii] = uses
+            pd[ii] = defs
+        }
+        inst_uses.push(pu)
+        inst_defs.push(pd)
+        term_uses_tbl.push(term_uses(f, block.term))
+    }
     let block_in: Vec<Vec<u32>> = Vec.filled<Vec<u32>>(nb, [])
     let block_out: Vec<Vec<u32>> = Vec.filled<Vec<u32>>(nb, [])
     let changed = true
@@ -169,24 +232,22 @@ priv fn compute_live(m: compiler.BirModule, f: compiler.BirFunction, item: str) 
     while changed && iter < 128u64 {
         changed = false
         iter += 1u64
-        let bi = 0u64
-        while bi < nb {
+        for bi_u32 in order {
+            let bi = bi_u32.to_u64()
             let block = f.blocks[bi]
             let out: Vec<u32> = []
-            for si in term_succs(f, block.term) {
-                let merged = set_union(out, block_in[si.to_u64()])
-                out = merged
+            for si in succs[bi] {
+                for x in block_in[si.to_u64()] { set_add(mut out, x) }
             }
             let live = out.clone()
-            for u in term_uses(f, block.term) { set_add(mut live, u) }
+            for u in term_uses_tbl[bi] { set_add(mut live, u) }
             let k = block.insts.len()
             while k > 0u64 {
                 let ii = k - 1u64
-                let (uses, defs) = op_uses_defs(f, block.insts[ii].op)
-                let next = set_remove(live, defs)
-                let with_uses = set_union(next, uses)
-                live.clear()
-                for x in with_uses { live.push(x) }
+                let uses = inst_uses[bi][ii]
+                let defs = inst_defs[bi][ii]
+                live.retain { x => !defs.contains(x) }
+                for x in uses { set_add(mut live, x) }
                 k = ii
             }
             if !set_same(live, block_in[bi]) || !set_same(out, block_out[bi]) {
@@ -194,7 +255,6 @@ priv fn compute_live(m: compiler.BirModule, f: compiler.BirFunction, item: str) 
                 block_out[bi] = out
                 changed = true
             }
-            bi += 1u64
         }
     }
     let inst_before: Vec<Vec<Vec<u32>>> = []
@@ -203,50 +263,98 @@ priv fn compute_live(m: compiler.BirModule, f: compiler.BirFunction, item: str) 
         let block = f.blocks[bi]
         let per: Vec<Vec<u32>> = Vec.filled<Vec<u32>>(block.insts.len(), [])
         let live = block_out[bi].clone()
-        for u in term_uses(f, block.term) { set_add(mut live, u) }
+        for u in term_uses_tbl[bi] { set_add(mut live, u) }
         term_before.push(live.clone())
         let ii = block.insts.len()
         while ii > 0u64 {
             ii -= 1u64
-            let (uses, defs) = op_uses_defs(f, block.insts[ii].op)
-            let next = set_remove(live, defs)
-            let with_uses = set_union(next, uses)
-            per[ii] = with_uses.clone()
-            live = with_uses
+            let uses = inst_uses[bi][ii]
+            let defs = inst_defs[bi][ii]
+            live.retain { x => !defs.contains(x) }
+            for x in uses { set_add(mut live, x) }
+            per[ii] = live.clone()
         }
         inst_before.push(per)
     }
-    LiveInfo { inst_before, term_before }
+    LiveInfo { inst_before, term_before, inst_defs }
 }
 
-priv fn cell_is_mutbox(m: compiler.BirModule, f: compiler.BirFunction, id: u32) -> bool {
-    let base = f.slots.len().to_u32()
-    if id < base { slot_kind(m, f, id) is .MutBox } else { reg_kind(m, f, id - base) is .MutBox }
+priv fn cell_is_mutbox_kinds(id: u32, base: u32, slot_kinds: Vec<CellKind>, reg_kinds: Vec<CellKind>) -> bool {
+    if id < base {
+        slot_kinds[id.to_u64()] is .MutBox
+    } else {
+        let j = (id - base).to_u64()
+        j < reg_kinds.len() && reg_kinds[j] is .MutBox
+    }
 }
 
 priv fn live_has_borrowed(m: compiler.BirModule, f: compiler.BirFunction, live: Vec<u32>) -> bool {
     let base = f.slots.len().to_u32()
-    for i in 0..f.slots.len() {
-        let k = slot_kind(m, f, i.to_u32())
-        if (k is .SharedBox || k is .MutBox) && live.contains(i.to_u32()) { return true }
-    }
-    for j in 0..f.reg_types.len() {
-        let k = reg_kind(m, f, j.to_u32())
-        if (k is .SharedBox || k is .MutBox) && live.contains(base + j.to_u32()) { return true }
+    for id in live {
+        let k = if id < base { slot_kind(m, f, id) } else { reg_kind(m, f, id - base) }
+        if k is .SharedBox || k is .MutBox { return true }
+        if k is .OwnedBox {
+            let ty = if id < base { f.slots[id.to_u64()].ty } else { f.reg_types[(id - base).to_u64()] }
+            if is_closure_ty(m, ty) || type_has_borrow(m, ty, 0u64) || (ty.to_u64() < m.types.len() && m.types[ty.to_u64()] is .Str) {
+                return true
+            }
+        }
     }
     false
 }
 
-priv fn compute_held(m: compiler.BirModule, f: compiler.BirFunction, live: LiveInfo, item: str) -> HeldInfo {
+priv fn live_has_borrowed_kinds(base: u32, live: Vec<u32>, slot_box: Vec<bool>, reg_box: Vec<bool>) -> bool {
+    for id in live {
+        if id < base {
+            if slot_box[id.to_u64()] { return true }
+        } else {
+            let j = (id - base).to_u64()
+            if j < reg_box.len() && reg_box[j] { return true }
+        }
+    }
+    false
+}
+
+priv fn compute_held(m: compiler.BirModule, f: compiler.BirFunction, live: LiveInfo, kinds: KindCache, item: str) -> HeldInfo {
     let n = f.blocks.len()
+    let base = f.slots.len().to_u32()
+    let slot_kinds: Vec<CellKind> = []
+    let slot_box: Vec<bool> = []
+    for s in 0..kinds.slots.len() {
+        let k = kinds.slots[s]
+        slot_kinds.push(k)
+        slot_box.push(k is .SharedBox || k is .MutBox)
+    }
+    let reg_kinds: Vec<CellKind> = []
+    let reg_box: Vec<bool> = []
+    for j in 0..kinds.regs.len() {
+        let k = kinds.regs[j]
+        reg_kinds.push(k)
+        reg_box.push(k is .SharedBox || k is .MutBox)
+    }
     let block_in: Vec<Vec<u32>> = Vec.filled<Vec<u32>>(n, [])
     let block_out: Vec<Vec<u32>> = Vec.filled<Vec<u32>>(n, [])
+    let succs = block_succ_table(f)
+    let preds: Vec<Vec<u32>> = Vec.filled<Vec<u32>>(n, [])
+    for pb in 0..n {
+        for s in succs[pb] { preds[s.to_u64()].push(pb.to_u32()) }
+    }
     let entry_held: Vec<u32> = []
     for s in 0..f.slots.len() {
         if !f.params.any({ p => p.slot == s.to_u32() }) { continue }
-        let k = slot_kind(m, f, s.to_u32())
+        let k = slot_kinds[s]
         if k is .OwnedBox || k is .SharedBox || k is .MutBox { entry_held.push(s.to_u32()) }
     }
+    let inst_live_borrowed: Vec<Vec<bool>> = []
+    for bi in 0..n {
+        let pb: Vec<bool> = Vec.filled<bool>(f.blocks[bi].insts.len(), false)
+        for ii in 0..f.blocks[bi].insts.len() {
+            pb[ii] = live_has_borrowed_kinds(base, live.inst_before[bi][ii], slot_box, reg_box)
+        }
+        inst_live_borrowed.push(pb)
+    }
+    let term_live_borrowed: Vec<bool> = []
+    for bi in 0..n { term_live_borrowed.push(live_has_borrowed_kinds(base, live.term_before[bi], slot_box, reg_box)) }
     let changed = true
     let iter = 0u64
     while changed && iter < 64u64 {
@@ -254,11 +362,9 @@ priv fn compute_held(m: compiler.BirModule, f: compiler.BirFunction, live: LiveI
         iter += 1u64
         for bi in 0..n {
             let incoming: Vec<u32> = if bi == 0u64 { entry_held.clone() } else { [] }
-            for pb in 0..n {
-                if term_succs(f, f.blocks[pb].term).contains(bi.to_u32()) {
-                    let merged = set_union(incoming, block_out[pb])
-                    incoming = merged
-                }
+            for pb in preds[bi] {
+                let merged = set_union(incoming, block_out[pb.to_u64()])
+                incoming = merged
             }
             if !set_same(incoming, block_in[bi]) {
                 block_in[bi] = incoming.clone()
@@ -268,19 +374,19 @@ priv fn compute_held(m: compiler.BirModule, f: compiler.BirFunction, live: LiveI
             let held = cur.clone()
             for ii in 0..f.blocks[bi].insts.len() {
                 let live_i = live.inst_before[bi][ii]
-                let live_borrowed = live_has_borrowed(m, f, live_i.clone())
+                let live_borrowed = inst_live_borrowed[bi][ii]
                 let kept: Vec<u32> = []
                 for c in held {
-                    if live_i.contains(c) || (live_borrowed && cell_is_mutbox(m, f, c)) { kept.push(c) }
+                    if live_i.contains(c) || (live_borrowed && cell_is_mutbox_kinds(c, base, slot_kinds, reg_kinds)) { kept.push(c) }
                 }
-                let (_, defs) = op_uses_defs(f, f.blocks[bi].insts[ii].op)
+                let defs = live.inst_defs[bi][ii]
                 held = set_union(kept, defs)
             }
             let live_t = live.term_before[bi]
-            let live_borrowed_t = live_has_borrowed(m, f, live_t.clone())
+            let live_borrowed_t = term_live_borrowed[bi]
             let out: Vec<u32> = []
             for c in held {
-                if live_t.contains(c) || (live_borrowed_t && cell_is_mutbox(m, f, c)) { out.push(c) }
+                if live_t.contains(c) || (live_borrowed_t && cell_is_mutbox_kinds(c, base, slot_kinds, reg_kinds)) { out.push(c) }
             }
             if !set_same(out, block_out[bi]) {
                 block_out[bi] = out.clone()
@@ -296,12 +402,12 @@ priv fn compute_held(m: compiler.BirModule, f: compiler.BirFunction, live: LiveI
         for ii in 0..f.blocks[bi].insts.len() {
             per[ii] = held.clone()
             let live_i = live.inst_before[bi][ii]
-            let live_borrowed = live_has_borrowed(m, f, live_i.clone())
+            let live_borrowed = inst_live_borrowed[bi][ii]
             let kept: Vec<u32> = []
             for c in held {
-                if live_i.contains(c) || (live_borrowed && cell_is_mutbox(m, f, c)) { kept.push(c) }
+                if live_i.contains(c) || (live_borrowed && cell_is_mutbox_kinds(c, base, slot_kinds, reg_kinds)) { kept.push(c) }
             }
-            let (_, defs) = op_uses_defs(f, f.blocks[bi].insts[ii].op)
+            let defs = live.inst_defs[bi][ii]
             held = set_union(kept, defs)
         }
         inst_before.push(per)
@@ -311,10 +417,10 @@ priv fn compute_held(m: compiler.BirModule, f: compiler.BirFunction, live: LiveI
     for out in block_out {
         for c in out { set_add(mut arm_exit, c) }
     }
-    HeldInfo { inst_before, term_before, arm_exit }
+    HeldInfo { inst_before, term_before, arm_exit, slot_kinds, reg_kinds, protected: borrowed_call_sources(m, f) }
 }
 
-priv fn emit_borrow_clears(m: compiler.BirModule, f: compiler.BirFunction, live: Vec<u32>, held_in: Vec<u32>, arm_exit: Vec<u32>, arm_entry: bool, mut out: str) {
+priv fn emit_borrow_clears(m: compiler.BirModule, f: compiler.BirFunction, live: Vec<u32>, held_in: Vec<u32>, arm_exit: Vec<u32>, arm_entry: bool, slot_kinds: Vec<CellKind>, reg_kinds: Vec<CellKind>, protected: Vec<u32>, mut out: str) {
     let held = held_in.clone()
     if arm_entry {
         for c in arm_exit { set_add(mut held, c) }
@@ -324,34 +430,38 @@ priv fn emit_borrow_clears(m: compiler.BirModule, f: compiler.BirFunction, live:
     // while another borrowed cell is live would conflict. Delay those clears until
     // no live borrowed cell remains.
     let live_borrowed = false
-    for i in 0..f.slots.len() {
-        let k = slot_kind(m, f, i.to_u32())
-        if (k is .SharedBox || k is .MutBox) && live.contains(i.to_u32()) { live_borrowed = true }
+    for id in live {
+        let k = if id < base { slot_kinds[id.to_u64()] } else { reg_kinds[(id - base).to_u64()] }
+        if k is .SharedBox || k is .MutBox { live_borrowed = true; break }
+        if k is .OwnedBox {
+            let ty = if id < base { f.slots[id.to_u64()].ty } else { f.reg_types[(id - base).to_u64()] }
+            if is_closure_ty(m, ty) || type_has_borrow(m, ty, 0u64) || (ty.to_u64() < m.types.len() && m.types[ty.to_u64()] is .Str) {
+                live_borrowed = true; break
+            }
+        }
     }
-    for j in 0..f.reg_types.len() {
-        let k = reg_kind(m, f, j.to_u32())
-        if (k is .SharedBox || k is .MutBox) && live.contains(base + j.to_u32()) { live_borrowed = true }
-    }
     for i in 0..f.slots.len() {
-        let k = slot_kind(m, f, i.to_u32())
+        let k = slot_kinds[i]
         let owned_borrowing = k is .OwnedBox
-            && (is_closure_ty(m, f.slots[i].ty) || type_has_borrow(m, f.slots[i].ty, 0u64))
+            && (is_closure_ty(m, f.slots[i].ty) || type_has_borrow(m, f.slots[i].ty, 0u64) || (f.slots[i].ty.to_u64() < m.types.len() && m.types[f.slots[i].ty.to_u64()] is .Str))
         let drop = (k is .SharedBox || k is .MutBox) || owned_borrowing
         let owned_slice = k is .SharedBox && own_shared_slices(m, f) && slice_elem_type(m, f.slots[i].ty) is .Some
         if drop && held.contains(i.to_u32()) && !live.contains(i.to_u32()) {
-            if (k is .MutBox || owned_slice) && live_borrowed { continue }
+            if protected.contains(i.to_u32()) { continue }
+            if (k is .MutBox || owned_slice || owned_borrowing) && live_borrowed { continue }
             out.push("    slot$i = None;
 ")
         }
     }
     for j in 0..f.reg_types.len() {
-        let k = reg_kind(m, f, j.to_u32())
+        let k = reg_kinds[j]
         let owned_borrowing = k is .OwnedBox
-            && (is_closure_ty(m, f.reg_types[j]) || type_has_borrow(m, f.reg_types[j], 0u64))
+            && (is_closure_ty(m, f.reg_types[j]) || type_has_borrow(m, f.reg_types[j], 0u64) || (f.reg_types[j].to_u64() < m.types.len() && m.types[f.reg_types[j].to_u64()] is .Str))
         let drop = (k is .SharedBox || k is .MutBox) || owned_borrowing
         let owned_slice = k is .SharedBox && own_shared_slices(m, f) && slice_elem_type(m, f.reg_types[j]) is .Some
         if drop && held.contains(base + j.to_u32()) && !live.contains(base + j.to_u32()) {
-            if (k is .MutBox || owned_slice) && live_borrowed { continue }
+            if protected.contains(base + j.to_u32()) { continue }
+            if (k is .MutBox || owned_slice || owned_borrowing) && live_borrowed { continue }
             out.push("    r$j = None;
 ")
         }

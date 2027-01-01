@@ -15,7 +15,7 @@ compile_error!(\"blood_rust_host requires Linux/glibc\");
 compile_error!(\"unsupported Linux ABI\");
 
 use std::collections::{BTreeMap, VecDeque};
-use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString, OsStr};
+use std::ffi::{c_char, c_int, c_long, c_uint, c_void, CStr, CString, OsStr};
 use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
@@ -40,6 +40,10 @@ const ENOSPC: i32 = 28;
 const ENAMETOOLONG: i32 = 36;
 const ELOOP: i32 = 40;
 
+#[cfg(target_arch = \"x86_64\")]
+const SYS_GETDENTS64: c_long = 217;
+#[cfg(target_arch = \"aarch64\")]
+const SYS_GETDENTS64: c_long = 61;
 const O_RDONLY: c_int = 0;
 const O_WRONLY: c_int = 1;
 const O_CREAT: c_int = 0o100;
@@ -246,6 +250,20 @@ unsafe extern \"C\" {
     fn c_open(path: *const c_char, flags: c_int, ...) -> c_int;
     #[link_name = \"unlink\"]
     fn c_unlink(path: *const c_char) -> c_int;
+    #[link_name = \"mkdir\"]
+    fn c_mkdir(path: *const c_char, mode: c_uint) -> c_int;
+    #[link_name = \"rmdir\"]
+    fn c_rmdir(path: *const c_char) -> c_int;
+    #[link_name = \"mkdirat\"]
+    fn c_mkdirat(dirfd: c_int, path: *const c_char, mode: c_uint) -> c_int;
+    #[link_name = \"pread\"]
+    fn c_pread(fd: c_int, buf: *mut c_void, count: usize, offset: i64) -> isize;
+    #[link_name = \"getcwd\"]
+    fn c_getcwd(buf: *mut c_char, size: usize) -> *mut c_char;
+    #[link_name = \"getppid\"]
+    fn c_getppid() -> c_int;
+    #[link_name = \"syscall\"]
+    fn c_syscall(number: c_long, arg1: c_long, arg2: *mut c_void, arg3: c_long) -> c_long;
     #[link_name = \"rename\"]
     fn c_rename(old: *const c_char, new: *const c_char) -> c_int;
     #[link_name = \"fchmod\"]
@@ -404,6 +422,31 @@ fn register_fd(fd: c_int) {
     OWNED_FDS.lock().unwrap().insert(fd, owner);
 }
 
+/// Register a descriptor created by the audited native bridge so every
+/// descriptor path shares one owner map and the descriptor is closed exactly
+/// once. The bridge only calls this for a fresh descriptor it hands to Blood.
+#[no_mangle]
+pub extern \"C\" fn blood_rust_host_track_fd(fd: i32) {
+    if fd < 0 { return; }
+    let mut owned = OWNED_FDS.lock().unwrap();
+    if !owned.contains_key(&fd) {
+        // SAFETY: the audited bridge transfers ownership of a fresh descriptor.
+        let owner = unsafe { OwnedFd::from_raw_fd(fd) };
+        owned.insert(fd, owner);
+    }
+}
+
+/// Release the host crate's bookkeeping for a descriptor the audited native
+/// bridge is about to consume or close. The descriptor stays open.
+#[no_mangle]
+pub extern \"C\" fn blood_rust_host_forget_fd(fd: i32) {
+    if fd < 0 { return; }
+    let removed = OWNED_FDS.lock().unwrap().remove(&fd);
+    if let Some(owner) = removed {
+        std::mem::forget(owner);
+    }
+}
+
 pub fn unix_connect(path: &CStr, nonblock: i32) -> i32 {
     let mut addr = UnixAddress { family: AF_UNIX as u16, path: [0; 108] };
     let bytes = path.to_bytes_with_nul();
@@ -515,6 +558,104 @@ pub fn unlink(path: &CStr) -> i32 {
     // SAFETY: path is a live NUL-terminated C string for the duration of the call.
     if unsafe { c_unlink(path.as_ptr()) } != 0 { return -errno(); }
     0
+}
+
+pub fn open_text_raw(path: &str, flags: i32, mode: u32) -> i32 {
+    let path = match CString::new(path) { Ok(p) => p, Err(_) => return -EINVAL };
+    // SAFETY: path is a live NUL-terminated C string; mode is a plain integer.
+    unsafe { c_open(path.as_ptr(), flags, mode as c_uint) }
+}
+
+pub fn open_bytes_raw(path: &[u8], flags: i32, mode: u32) -> i32 {
+    let path = match CString::new(path) { Ok(p) => p, Err(_) => return -EINVAL };
+    // SAFETY: path is a live NUL-terminated C string; mode is a plain integer.
+    unsafe { c_open(path.as_ptr(), flags, mode as c_uint) }
+}
+
+pub fn read_words_raw(fd: i32, words: &mut [u64], len: u64) -> i64 {
+    let max_bytes = std::mem::size_of_val(words) as u64;
+    let want = if len < max_bytes { len } else { max_bytes };
+    // SAFETY: words is live exclusive storage for at least want bytes.
+    unsafe { c_read(fd, words.as_mut_ptr().cast(), want as usize) as i64 }
+}
+
+pub fn fcntl_arg(fd: i32, cmd: i32, arg: i32) -> (i32, i32) {
+    // SAFETY: fcntl takes plain descriptor and command integers.
+    let rc = unsafe { c_fcntl(fd, cmd, arg) };
+    (rc, if rc < 0 { errno() } else { 0 })
+}
+
+pub fn unlink_text(path: &str) -> (i32, i32) {
+    let path = match CString::new(path) { Ok(p) => p, Err(_) => return (-1, EINVAL) };
+    // SAFETY: path is a live NUL-terminated C string; unlink takes no other pointer.
+    let rc = unsafe { c_unlink(path.as_ptr()) };
+    (rc, if rc != 0 { errno() } else { 0 })
+}
+
+pub fn mkdir_text(path: &str, mode: u32) -> (i32, i32) {
+    let path = match CString::new(path) { Ok(p) => p, Err(_) => return (-1, EINVAL) };
+    // SAFETY: path is a live NUL-terminated C string; mode is a plain integer.
+    let rc = unsafe { c_mkdir(path.as_ptr(), mode as c_uint) };
+    (rc, if rc != 0 { errno() } else { 0 })
+}
+
+pub fn rmdir_text(path: &str) -> (i32, i32) {
+    let path = match CString::new(path) { Ok(p) => p, Err(_) => return (-1, EINVAL) };
+    // SAFETY: path is a live NUL-terminated C string.
+    let rc = unsafe { c_rmdir(path.as_ptr()) };
+    (rc, if rc != 0 { errno() } else { 0 })
+}
+
+pub fn mkdirat_path(dirfd: i32, path: &[u8], mode: u32) -> (i32, i32) {
+    let path = match CString::new(path) { Ok(p) => p, Err(_) => return (-1, EINVAL) };
+    // SAFETY: path is a live NUL-terminated C string; mode is a plain integer.
+    let rc = unsafe { c_mkdirat(dirfd, path.as_ptr(), mode as c_uint) };
+    (rc, if rc != 0 { errno() } else { 0 })
+}
+
+pub fn readlink_text(path: &str, buf: &mut [u8]) -> (i64, i32) {
+    let path = match CString::new(path) { Ok(p) => p, Err(_) => return (-1, EINVAL) };
+    // SAFETY: path is NUL-terminated and buf is exclusive storage for buf.len() bytes.
+    let n = unsafe { c_readlink(path.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+    (n as i64, if n < 0 { errno() } else { 0 })
+}
+
+pub fn posix_pread(fd: i32, buf: &mut [u8], offset: i64) -> (i64, i32) {
+    // SAFETY: buf is a live exclusive slice for the duration of the call.
+    let n = unsafe { c_pread(fd, buf.as_mut_ptr().cast(), buf.len(), offset) };
+    (n as i64, if n < 0 { errno() } else { 0 })
+}
+
+pub fn getcwd_into(buf: &mut [u8]) -> u64 {
+    if buf.is_empty() { return 0u64; }
+    // SAFETY: buf is live storage for buf.len() bytes.
+    let p = unsafe { c_getcwd(buf.as_mut_ptr().cast(), buf.len()) };
+    if p.is_null() { 0u64 } else { 1u64 }
+}
+
+pub fn getdents64_fd(fd: i32, buf: &mut [u8], count: u64) -> (i64, i32) {
+    let cap = count.min(buf.len() as u64) as c_long;
+    // SAFETY: buf is a live mutable slice of at least cap bytes.
+    let n = unsafe { c_syscall(SYS_GETDENTS64, fd as c_long, buf.as_mut_ptr().cast(), cap) };
+    (n as i64, if n < 0 { errno() } else { 0 })
+}
+
+pub fn getppid() -> i32 {
+    // SAFETY: getppid takes no arguments.
+    unsafe { c_getppid() }
+}
+
+pub fn nanosleep_sec_nsec(sec: i64, nsec: i64) -> i32 {
+    if sec < 0 || nsec < 0 || nsec >= 1_000_000_000 { return -1; }
+    let req = Timespec { tv_sec: sec, tv_nsec: nsec };
+    let mut rem = Timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: req and rem are live, aligned Timespec storage.
+    unsafe { c_nanosleep(&req, &mut rem) }
+}
+
+pub fn write_fd_bytes(fd: i32, buf: &[u8]) -> i64 {
+    // SAFETY: buf is a live shared slice for the duration of the call.
+    unsafe { c_write(fd, buf.as_ptr().cast(), buf.len()) as i64 }
 }
 
 pub fn kill(pid: i32, sig: i32) -> i32 {
@@ -4145,6 +4286,46 @@ mod pam_host_tests {
     }
 }")?
     std.sys.Stdio.write_out(r##"
+// Audited native Vein/Artery bridge. Every unsafe FFI call stays inside this
+// trusted crate; generated application Rust only sees safe wrappers and
+// scalar words. The bridge archive and shared libraries are built by
+// tools/libvein_native/build.sh.
+#[link(name = "vein_native", kind = "static")]
+#[link(name = "wayland-server")]
+#[link(name = "wayland-client")]
+#[link(name = "drm")]
+#[link(name = "gbm")]
+#[link(name = "EGL")]
+#[link(name = "GLESv2")]
+#[link(name = "vulkan")]
+#[link(name = "seat")]
+#[link(name = "udev")]
+#[link(name = "input")]
+#[link(name = "xkbcommon")]
+#[link(name = "xcb")]
+#[link(name = "xcb-icccm")]
+#[link(name = "xcb-ewmh")]
+#[link(name = "xcb-xfixes")]
+#[link(name = "xcb-composite")]
+#[link(name = "xcb-render")]
+#[link(name = "xcb-res")]
+#[link(name = "pipewire-0.3")]
+#[link(name = "m")]
+#[link(name = "dl")]
+unsafe extern "C" {
+    fn blood_vein_native_call(name: *const c_char, words: *mut u64, word_count: u64) -> u64;
+}
+
+/// Call one audited native bridge operation with 64-bit scalar words only.
+/// The symbol name is always a fixed literal chosen by the Blood emitter from
+/// its allowlist, and the bridge C code owns every native pointer and layout.
+pub fn vein_native_call(name: &str, words: &mut [u64]) -> u64 {
+    let cname = CString::new(name).expect("bridge symbol");
+    // SAFETY: cname is live and NUL-terminated for this call; words is the sole
+    // buffer the bridge may read and write, for exactly words.len() words.
+    unsafe { blood_vein_native_call(cname.as_ptr(), words.as_mut_ptr(), words.len() as u64) }
+}
+
 unsafe extern "C" {
     #[link_name = "lstat"]
     fn c_lstat(path: *const c_char, buf: *mut c_void) -> c_int;
@@ -4319,6 +4500,57 @@ pub fn getauxval(kind: u64) -> u64 {
 }
 
 #[test]
+fn posix_extra_wrappers_roundtrip() {
+    let _g = TEST_LOCK.lock().unwrap();
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let base = std::env::temp_dir().join(format!("blood-rust-host-extra-{}-{}", std::process::id(), nonce));
+    let dir = base.to_str().unwrap().to_string();
+    let (rc, err) = mkdir_text(&dir, 0o700);
+    assert_eq!((rc, err), (0, 0));
+    let (rc, err) = mkdir_text(&dir, 0o700);
+    assert_eq!((rc, err), (-1, EEXIST));
+    let file = format!("{}/data.txt", dir);
+    let (rc, err) = unlink_text(&file);
+    assert_eq!((rc, err), (-1, ENOENT));
+    let (fd, err) = open_text(&file, O_WRONLY | O_CREAT | O_EXCL, 0o600);
+    assert!(fd >= 0 && err == 0);
+    assert_eq!(write_fd_bytes(fd, b"abcdef"), 6);
+    assert_eq!(posix_close(fd), (0, 0));
+    let (fd, err) = open_text(&file, O_RDONLY, 0);
+    assert!(fd >= 0 && err == 0);
+    let mut buf = [0u8; 4];
+    let (n, err) = posix_pread(fd, &mut buf, 2);
+    assert_eq!((n, err), (4, 0));
+    assert_eq!(&buf[..], b"cdef");
+    assert_eq!(posix_close(fd), (0, 0));
+    let link = format!("{}/link", dir);
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    let mut lbuf = [0u8; 256];
+    let (ln, lerr) = readlink_text(&link, &mut lbuf);
+    assert!(ln > 0 && lerr == 0);
+    assert_eq!(std::str::from_utf8(&lbuf[..ln as usize]).unwrap(), file);
+    assert_eq!(unlink_text(&link), (0, 0));
+    let (dfd, derr) = open_text(&dir, O_RDONLY | O_DIRECTORY, 0);
+    assert!(dfd >= 0 && derr == 0);
+    let mut dbuf = [0u8; 4096];
+    let (dn, dnerr) = getdents64_fd(dfd, &mut dbuf, 4096);
+    assert!(dn > 0 && dnerr == 0);
+    assert_eq!(posix_close(dfd), (0, 0));
+    let (crc, cerr) = fcntl_arg(dfd, 1, 0);
+    assert_eq!((crc, cerr), (-1, EBADF));
+    let mut cwd = [0u8; 4096];
+    assert_eq!(getcwd_into(&mut cwd), 1);
+    assert_eq!(cwd[0], b'/');
+    assert!(getppid() > 0);
+    assert_eq!(nanosleep_sec_nsec(0, 0), 0);
+    assert_eq!(unlink_text(&file), (0, 0));
+    assert_eq!(rmdir_text(&dir), (0, 0));
+    let (rc, err) = rmdir_text(&dir);
+    assert_eq!((rc, err), (-1, ENOENT));
+}
+
+#[test]
 fn posix_file_wrappers_roundtrip() {
     let _g = TEST_LOCK.lock().unwrap();
     let nonce = std::time::SystemTime::now()
@@ -4377,6 +4609,79 @@ fn posix_file_wrappers_roundtrip() {
     assert_eq!(unlinkat_path(-100, moved_bytes, 0), (0, 0));
     assert_eq!(fstatat_path(-100, moved_bytes, 0, &mut st2), (-1, ENOENT));
     let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn native_bridge_roundtrip() {
+    let _g = TEST_LOCK.lock().unwrap();
+    let mut empty: [u64; 0] = [];
+    let disp = vein_native_call("vein_wl_display_create", &mut empty);
+    assert!(disp != 0, "vein_wl_display_create");
+    let mut w = [disp];
+    assert!(vein_native_call("vein_wl_display_get_fd", &mut w) as i32 >= 0);
+    let mut w = [0x1234u64];
+    assert_eq!(vein_native_call("vein_wl_obj_client", &mut w), 0);
+    let mut w = [disp];
+    assert_eq!(vein_native_call("vein_wl_event_count", &mut w), 0);
+    let mut w = [disp];
+    vein_native_call("vein_wl_flush_clients", &mut w);
+    let app = CString::new("blood-rust-host").unwrap();
+    let title = CString::new("bridge").unwrap();
+    let mut w = [disp, 7u64, app.as_ptr() as u64, title.as_ptr() as u64];
+    vein_native_call("vein_wl_upsert_toplevel_snap", &mut w);
+    let mut w = [disp, 7u64];
+    vein_native_call("vein_wl_remove_toplevel_snap", &mut w);
+    let mut w = [disp];
+    vein_native_call("vein_wl_display_destroy", &mut w);
+
+    let mut fds = [u64::MAX, u64::MAX];
+    assert_eq!(vein_native_call("vein_xw_socketpair", &mut fds) as i32, 0);
+    assert!(fds[0] as i32 >= 0 && fds[1] as i32 >= 0);
+    let mut c0 = [fds[0]];
+    vein_native_call("vein_xw_close_fd", &mut c0);
+    let mut c1 = [fds[1]];
+    vein_native_call("vein_xw_close_fd", &mut c1);
+
+    let mut creds = [0u64; 5];
+    assert_eq!(vein_native_call("vein_wl_client_get_creds", &mut creds) as i32, -1);
+    assert!(creds[1..].iter().all(|&v| v == 0));
+
+    let epfd = vein_native_call("vein_loop_epoll_create", &mut empty) as i32;
+    assert!(epfd >= 0);
+    let tfd = vein_native_call("vein_loop_timer_create", &mut empty) as i32;
+    assert!(tfd >= 0);
+    let mut add = [epfd as u64, tfd as u64, 1u64, 0x1234u64];
+    assert_eq!(vein_native_call("vein_loop_epoll_add", &mut add) as i32, 0);
+    let mut set = [tfd as u64, 1_000_000u64, 0u64];
+    assert_eq!(vein_native_call("vein_loop_timer_set", &mut set) as i32, 0);
+    let mut poll_words: Vec<u64> = vec![epfd as u64, 500, 1];
+    poll_words.extend_from_slice(&[0u64; 8]);
+    poll_words.extend_from_slice(&[1, tfd as u64, u64::MAX, u64::MAX]);
+    let got = vein_native_call("vein_loop_poll", &mut poll_words) as i32;
+    assert_eq!(got, 1);
+    let base = 3usize;
+    assert_eq!(poll_words[base], 0x1234u64);
+    assert_eq!(poll_words[base + 1], 2u64);
+    assert_eq!(poll_words[base + 2] as i32, tfd);
+    assert_eq!(poll_words[base + 5], 1u64);
+    let mut del = [epfd as u64, tfd as u64];
+    assert_eq!(vein_native_call("vein_loop_epoll_del", &mut del) as i32, 0);
+    let mut cl_ep = [epfd as u64];
+    vein_native_call("vein_loop_epoll_close", &mut cl_ep);
+    let mut cl_t = [tfd as u64];
+    vein_native_call("vein_loop_close_fd", &mut cl_t);
+
+    let mut gles_words: Vec<u64> = vec![0];
+    gles_words.extend_from_slice(&[0u64; 22]);
+    assert_eq!(vein_native_call("vein_gles_import_dmabuf", &mut gles_words), 0);
+
+    let mut pair: [i32; 2] = [-1, -1];
+    let mut sock_words = [pair.as_mut_ptr() as u64];
+    assert_eq!(vein_native_call("artery_sys_socketpair", &mut sock_words) as i32, 0);
+    assert!(pair[0] >= 0 && pair[1] >= 0);
+    assert_eq!(fd_close(pair[0]), 0);
+    assert_eq!(fd_close(pair[1]), 0);
+    assert_eq!(fd_close(pair[0]), -EBADF);
 }
 "##)?
 }

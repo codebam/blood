@@ -578,14 +578,20 @@ pub fn main() -> u8 {
         let text = emit_rust_source(prog)?
         assert text.contains("#![forbid(unsafe_code)]")
         for name in [
-            "loop_epoll_create()", "loop_epoll_add(", "loop_epoll_del(", "loop_epoll_close(",
-            "loop_close_fd(", "loop_timer_create()", "loop_timer_set(", "loop_signal_create(",
-            "loop_waker_create()", "loop_waker_drain(", "xw_socketpair(", "xw_pipe(",
+            "xw_socketpair(", "xw_pipe(",
             "xw_waitpid(", "xw_kill(", "xw_sleep_ms(", "xw_close_fd(", "wl_close_fd(",
             "wl_fd_is_unix_listening_socket(", "wl_fd_is_watchable_close_fd(",
             "seat_socketpair_unix(", "seat_fd_close(", "pam_async_in_flight(", "pam_async_poll(",
         ] {
             assert text.contains("blood_rust_host::${name}")
+        }
+        for name in [
+            "vein_loop_epoll_create", "vein_loop_epoll_add", "vein_loop_epoll_del",
+            "vein_loop_epoll_close", "vein_loop_close_fd", "vein_loop_timer_create",
+            "vein_loop_timer_set", "vein_loop_signal_create", "vein_loop_waker_create",
+            "vein_loop_waker_drain",
+        ] {
+            assert text.contains("blood_rust_host::vein_native_call(\"${name}\"")
         }
         assert !text.contains("unsafe {") && !text.contains("extern ")
     }
@@ -682,6 +688,72 @@ test "rust emit: target-int C host shim reads the size word" {
         compiler.BirCallArg.ByValue { reg: 1u32, convention: .Read },
     ]
     assert host_call(m, f, wrong, wrong_args, "t")? is .None
+}
+
+test "rust emit: native bridge lowering stays inside the safe host wrapper" {
+    assert bridge_symbol("vein_wl_display_create")
+    assert !bridge_symbol("rp_flush")
+    let m = compiler.empty_module()
+    m.types = [
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U64 },
+    ]
+    let f = compiler.BirFunction {
+        def: 0, always_inline: false, budget: .None, overflow: .None,
+        params: [], return_type: 0u32,
+        slots: [], reg_types: [0u32], uses_arena: false,
+        fails: .None, wired: [], needs: [], call_caps: [], blocks: [],
+    }
+    let sig = compiler.CSignature {
+        symbol: "vein_wl_obj_client", kind: .Plain, errno: false,
+        ret: .Int { scalar: .U64 },
+        params: [.Int { scalar: .U64 }],
+        variadic_from: .None, callbacks: [], target_mask: 255,
+    }
+    let ret_check = bridge_return_expr(m, sig, 0u32, "t")?
+    assert ret_check is .Some
+    let direct = bridge_call(m, f, sig, [compiler.BirCallArg.ByValue { reg: 0u32, convention: .Read }], "t")?
+    assert direct is .Some
+    let out = host_call(m, f, sig, [compiler.BirCallArg.ByValue { reg: 0u32, convention: .Read }], "t")?
+    let .Some(expr) = out else { assert false; return }
+    assert expr.contains("blood_rust_host::vein_native_call(\"vein_wl_obj_client\"")
+    assert expr.contains("__blood_w.push((r0) as u64)")
+    assert !expr.contains("unsafe")
+    assert bridge_symbol("vein_wl_display_create")
+    assert !bridge_symbol("rp_flush")
+}
+
+test "rust emit: SwapPlaces lowers to sequential safe reads and writes" {
+    let m = compiler.empty_module()
+    m.types = [.Scalar { scalar: .U64 }, .Scalar { scalar: .U64 }]
+    let f = compiler.BirFunction {
+        def: 0, always_inline: false, budget: .None, overflow: .None,
+        params: [], return_type: 0u32,
+        slots: [
+            compiler.BirSlot { id: 0u32, name: "a", ty: 0u32, kind: .Local },
+            compiler.BirSlot { id: 1u32, name: "b", ty: 0u32, kind: .Local },
+        ],
+        reg_types: [0u32], uses_arena: false,
+        fails: .None, wired: [], needs: [], call_caps: [],
+        blocks: [compiler.BirBlock { id: 0u32, label: "swap", insts: [
+            compiler.BirInst {
+                origin: .None, ownership: .None,
+                op: .SwapPlaces {
+                    a: compiler.BirPlace { root: 0u32, projections: [] },
+                    b: compiler.BirPlace { root: 1u32, projections: [] },
+                },
+                body_start: 0u64, body_len: 0u64,
+            },
+        ], term: .Return { value: 0u32, origin: .None }, loop_origin: .None }],
+    }
+    let types: Vec<u32> = []
+    let pending: Vec<u32> = []
+    let out = ""
+    emit_function(m, f, mut types, mut pending, mut out)?
+    assert out.contains("let __blood_swap_a =")
+    assert out.contains("let __blood_swap_b =")
+    assert out.contains("= __blood_swap_b;")
+    assert out.contains("= __blood_swap_a;")
+    assert !out.contains("unsafe {")
 }
 
 test "rust emit: masked cleanup saves and restores the depth" {
@@ -1794,14 +1866,8 @@ test "rust emit: function values use fn pointers and closure coercions" {
     assert enum_out.contains("borrow_mut()")
     assert enum_out.contains("unreachable!(\"closure\")")
     m.types.push(compiler.BirTypeNode.Closure { params: [], ret: 0u32, forwards_fails: true })
-    let fwd = try {
-        let _ = closure_rust_type(m, 5u32, "", "t")?
-        false
-    } catch {
-        RustEmitError.Unsupported { message, .. } => message.contains("forwarding closure")
-        _ => ?
-    }
-    assert fwd
+    let fwd = closure_rust_type(m, 5u32, "", "t")?
+    assert fwd == "std::rc::Rc<C5<'_>>"
 }
 
 test "rust emit: owned buffer reads clone the element" {

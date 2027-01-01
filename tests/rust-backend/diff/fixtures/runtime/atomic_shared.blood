@@ -1,0 +1,16 @@
+// diff: expect-exit 42
+// Single-scalar @interior_mut atomics and Shared<Atomic<T>> lower to Arc<Atomic*>.
+pub fn main() -> u8 {
+    let flag = std.sync.Shared.new_atomic<u64>(0u64);
+    std.sync.Shared.with(flag, { a => a.store(1u64, std.sync.Ordering.Release) });
+    let v = std.sync.Shared.with(flag, { a => a.load(std.sync.Ordering.Acquire) });
+    let old = std.sync.Shared.with(flag, { a => a.fetch_add(41u64, std.sync.Ordering.AcqRel) });
+    let now = std.sync.Shared.with(flag, { a => a.load(std.sync.Ordering.Acquire) });
+    let swapped = std.sync.Shared.with(flag, { a => a.swap(7u64, std.sync.Ordering.AcqRel) });
+    std.sync.Shared.release_atomic(move flag);
+    if v != 1u64 { return 1u8 }
+    if old != 1u64 { return 2u8 }
+    if now != 42u64 { return 3u8 }
+    if swapped != 42u64 { return 4u8 }
+    42u8
+}

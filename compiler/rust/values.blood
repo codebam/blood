@@ -3,6 +3,14 @@ namespace blood.rust;
 @derive(Copy)
 priv enum CellKind { Scalar, OwnedBox, SharedBox, MutBox, SharedDirect, MutDirect }
 
+priv struct KindCache {
+    priv slots: Vec<CellKind>,
+    priv regs: Vec<CellKind>,
+    priv base_root: u32 = 0xFFFF_FFFFu32,
+    priv base_expr: str = "",
+}
+
+
 priv struct PlaceAccess {
     priv ty: u32,
     priv kind: CellKind,
@@ -15,6 +23,7 @@ priv struct PlaceAccess {
 priv struct ReturnLoan {
     priv borrowed: bool,
     priv lifetime: str,
+    priv params: Vec<u32>,
 }
 
 priv const ORIGIN_LOCAL: u32 = 0xFFFF_FFFEu32
@@ -71,6 +80,97 @@ priv fn slice_elem_type(m: compiler.BirModule, ty: u32) -> Option<u32> {
     }
 }
 
+priv fn view_owned_inner(m: compiler.BirModule, ty: u32) -> Option<u32> {
+    if ty.to_u64() >= m.types.len() { return .None }
+    match m.types[ty.to_u64()] {
+        .View { elem } => if elem.to_u64() < m.types.len() {
+            match m.types[elem.to_u64()] {
+                .Struct { .. } | .Tuple { .. } | .Enum { .. } | .Str => .Some(elem),
+                _ => .None,
+            }
+        } else { .None },
+        _ => .None,
+    }
+}
+
+/// A view of a struct, tuple or enum stored inside an aggregate is owned
+/// (cloned) so aggregates never retain borrows into other state.
+priv fn view_struct_owned_inner(m: compiler.BirModule, ty: u32) -> Option<u32> {
+    if ty.to_u64() >= m.types.len() { return .None }
+    match m.types[ty.to_u64()] {
+        .View { elem } => if elem.to_u64() < m.types.len() {
+            match m.types[elem.to_u64()] {
+                .Struct { .. } | .Tuple { .. } | .Enum { .. } => .Some(elem),
+                _ => .None,
+            }
+        } else { .None },
+        _ => .None,
+    }
+}
+
+/// Whether an aggregate type's generated Rust definition needs a lifetime
+/// parameter: only borrowed slice/mut views and view of non-struct values do.
+priv fn nominal_borrows(m: compiler.BirModule, ty: u32, depth: u64 = 0u64) -> bool {
+    if depth > 16u64 || ty.to_u64() >= m.types.len() { return false }
+    let seen: Vec<bool> = Vec.filled<bool>(m.types.len(), false)
+    let frontier: Vec<u32> = [ty]
+    let d = depth
+    while frontier.len() != 0u64 && d <= 16u64 {
+        let next: Vec<u32> = []
+        for t in frontier {
+            let ti = t.to_u64()
+            if ti >= m.types.len() || seen[ti] { continue }
+            seen[ti] = true
+            match m.types[ti] {
+                .View { .. } => match view_struct_owned_inner(m, t) {
+                    .Some(elem) => next.push(elem),
+                    .None => return true,
+                },
+                .Slice { .. } | .Mut { .. } => return true,
+                .Tuple { items } => for c in items { next.push(c) },
+                .Array { elem, .. } | .Buf { elem } => next.push(elem),
+                .Struct { def } => match compiler.struct_at(m, def) {
+                    .Some(row) => for fld in m.structs[row.to_u64()].fields { next.push(fld.ty) },
+                    .None => (),
+                },
+                .Enum { def } => match compiler.enum_at(m, def) {
+                    .Some(row) => for v in m.enums[row.to_u64()].variants {
+                        for fld in v.fields { next.push(fld.ty) }
+                    },
+                    .None => (),
+                },
+                _ => (),
+            }
+        }
+        frontier = next
+        d += 1u64
+    }
+    false
+}
+
+/// Basic Rust type for an owned cell. A view of a struct, tuple, enum or
+/// string is stored as that owned value when it is kept in a local.
+priv fn owned_type_lt(m: compiler.BirModule, ty: u32, lifetime: str, item: str) -> str fails { RustEmitError } {
+    match view_owned_inner(m, ty) {
+        .Some(elem) => basic_type_lt(m, elem, lifetime, item)?,
+        .None => basic_type_lt(m, ty, lifetime, item)?,
+    }
+}
+
+priv fn mut_slice_elem_type(m: compiler.BirModule, ty: u32) -> Option<u32> {
+    if ty.to_u64() >= m.types.len() { return .None }
+    match m.types[ty.to_u64()] {
+        .Slice { elem } => .Some(elem),
+        .Mut { elem } => if elem.to_u64() < m.types.len() {
+            match m.types[elem.to_u64()] {
+                .Slice { elem: inner } => .Some(inner),
+                _ => .None,
+            }
+        } else { .None },
+        _ => .None,
+    }
+}
+
 /// Functions that do not return borrowed data keep shared slice views in owned
 /// snapshot storage, so a Rust borrow never has to cross a state-machine arm.
 priv fn own_shared_slices(m: compiler.BirModule, f: compiler.BirFunction) -> bool {
@@ -80,55 +180,63 @@ priv fn own_shared_slices(m: compiler.BirModule, f: compiler.BirFunction) -> boo
 /// Whether a value of `ty` carries a borrowed slice/view/mutable view, either
 /// directly or inside an aggregate. Such aggregates get a lifetime parameter.
 priv fn type_has_borrow(m: compiler.BirModule, ty: u32, depth: u64) -> bool {
-    if depth > 16u64 || ty.to_u64() >= m.types.len() { return false }
-    match m.types[ty.to_u64()] {
-        .Slice { .. } | .View { .. } | .Mut { .. } => true,
-        .Tuple { items } => {
-            for t in items { if type_has_borrow(m, t, depth + 1u64) { return true } }
-            false
-        },
-        .Array { elem, .. } | .Buf { elem } => type_has_borrow(m, elem, depth + 1u64),
-        .Struct { def } => match compiler.struct_at(m, def) {
-            .Some(row) => {
-                for fld in m.structs[row.to_u64()].fields {
-                    if type_has_borrow(m, fld.ty, depth + 1u64) { return true }
-                }
-                false
-            },
-            .None => false,
-        },
-        .Enum { def } => match compiler.enum_at(m, def) {
-            .Some(row) => {
-                for v in m.enums[row.to_u64()].variants {
-                    for fld in v.fields {
-                        if type_has_borrow(m, fld.ty, depth + 1u64) { return true }
-                    }
-                }
-                false
-            },
-            .None => false,
-        },
-        _ => false,
+    if depth > 16u64 { return false }
+    let seen: Vec<bool> = Vec.filled<bool>(m.types.len(), false)
+    let frontier: Vec<u32> = [ty]
+    let d = depth
+    while frontier.len() != 0u64 && d <= 16u64 {
+        let next: Vec<u32> = []
+        for t in frontier {
+            let ti = t.to_u64()
+            if ti >= m.types.len() || seen[ti] { continue }
+            seen[ti] = true
+            match m.types[ti] {
+                .Slice { .. } | .View { .. } | .Mut { .. } => return true,
+                .Tuple { items } => for c in items { next.push(c) },
+                .Array { elem, .. } | .Buf { elem } => next.push(elem),
+                .Struct { def } => match compiler.struct_at(m, def) {
+                    .Some(row) => for fld in m.structs[row.to_u64()].fields { next.push(fld.ty) },
+                    .None => (),
+                },
+                .Enum { def } => match compiler.enum_at(m, def) {
+                    .Some(row) => for v in m.enums[row.to_u64()].variants {
+                        for fld in v.fields { next.push(fld.ty) }
+                    },
+                    .None => (),
+                },
+                _ => (),
+            }
+        }
+        frontier = next
+        d += 1u64
     }
+    false
 }
 
 /// Fail-closed ownership check for a type stored in a buffer: copying it bitwise
 /// or cloning it would duplicate an owner.
 priv fn type_owns_heap(m: compiler.BirModule, ty: u32, depth: u64) -> bool {
+    let seen: Vec<u32> = []
+    type_owns_heap_seen(m, ty, depth, mut seen)
+}
+
+priv fn type_owns_heap_seen(m: compiler.BirModule, ty: u32, depth: u64, mut seen: Vec<u32>) -> bool {
     if depth > 32u64 || ty.to_u64() >= m.types.len() { return true }
+    if seen.contains(ty) { return false }
+    seen.push(ty)
     match m.types[ty.to_u64()] {
         .Unit | .Bool | .Scalar { .. } | .Simd { .. } | .Slice { .. } | .View { .. } | .Mut { .. }
         | .Fn { .. } | .Closure { .. } => false,
         .Str | .Buf { .. } | .RuntimeCell { .. } => true,
         .Tuple { items } => {
-            for t in items { if type_owns_heap(m, t, depth + 1u64) { return true } }
+            for t in items { if type_owns_heap_seen(m, t, depth + 1u64, mut seen) { return true } }
             false
         },
-        .Array { elem, .. } => type_owns_heap(m, elem, depth + 1u64),
+        .Array { elem, .. } => type_owns_heap_seen(m, elem, depth + 1u64, mut seen),
         .Struct { def } => match compiler.struct_at(m, def) {
             .Some(row) => {
                 for f in m.structs[row.to_u64()].fields {
-                    if type_owns_heap(m, f.ty, depth + 1u64) { return true }
+                    if type_owns_heap_seen(m, f.ty, depth + 1u64, mut seen) { return true }
                 }
                 false
             },
@@ -138,7 +246,7 @@ priv fn type_owns_heap(m: compiler.BirModule, ty: u32, depth: u64) -> bool {
             .Some(row) => {
                 for v in m.enums[row.to_u64()].variants {
                     for f in v.fields {
-                        if type_owns_heap(m, f.ty, depth + 1u64) { return true }
+                        if type_owns_heap_seen(m, f.ty, depth + 1u64, mut seen) { return true }
                     }
                 }
                 false
@@ -159,8 +267,8 @@ priv fn basic_type_lt(m: compiler.BirModule, ty: u32, lifetime: str, item: str) 
         .Unit => "()",
         .Bool => "bool",
         .Scalar { scalar } => scalar_type_name(scalar) ?? fail RustEmitError.Unsupported { item: item.clone(), message: "type ${compiler.scalar_spelling(scalar)}" },
-        .Struct { def } => if type_has_borrow(m, ty, 0u64) { "S$def<${lifetime}>" } else { "S$def" },
-        .Enum { def } => if type_has_borrow(m, ty, 0u64) { "E$def<${lifetime}>" } else { "E$def" },
+        .Struct { def } => if nominal_borrows(m, ty) { "S$def<${lifetime}>" } else { "S$def" },
+        .Enum { def } => if nominal_borrows(m, ty) { "E$def<${lifetime}>" } else { "E$def" },
         .Str => "blood_rust_runtime::Text",
         .Buf { elem } => if is_u8_type(m, elem) {
             "blood_rust_runtime::Bytes"
@@ -168,7 +276,7 @@ priv fn basic_type_lt(m: compiler.BirModule, ty: u32, lifetime: str, item: str) 
             "Vec<${elem_slot_type_lt(m, elem, lifetime, item)?}>"
         },
         .Array { elem, len } => "[${elem_slot_type_lt(m, elem, lifetime, item)?}; ${len}]",
-        .Tuple { .. } => if type_has_borrow(m, ty, 0u64) { "Tuple$ty<${lifetime}>" } else { "Tuple$ty" },
+        .Tuple { .. } => if nominal_borrows(m, ty) { "Tuple$ty<${lifetime}>" } else { "Tuple$ty" },
         .Simd { lane, width } => {
             let ln = scalar_type_name(lane) ?? fail RustEmitError.Unsupported { item: item.clone(), message: "type ${compiler.scalar_spelling(lane)}" }
             "[$ln; $width]"
@@ -287,7 +395,8 @@ priv fn reg_mut_defined(f: compiler.BirFunction, reg: u32) -> bool {
 
 /// Whether a slot expects a mutable view: an Inout parameter, or a borrowed/local
 /// slice or view that the function mutates.
-priv fn slot_takes_mut_view(m: compiler.BirModule, f: compiler.BirFunction, slot: u32) -> bool {
+priv fn slot_takes_mut_view(m: compiler.BirModule, f: compiler.BirFunction, slot: u32, depth: u64 = 0u64) -> bool {
+    if depth > 12u64 { return false }
     for p in f.params {
         if p.slot == slot { return p.convention is .Inout }
     }
@@ -296,20 +405,38 @@ priv fn slot_takes_mut_view(m: compiler.BirModule, f: compiler.BirFunction, slot
     if scalar_like(m, ty) { return false }
     match m.types[ty.to_u64()] {
         .Mut { .. } => true,
-        .Slice { .. } | .View { .. } => slot_mut_used(f, slot),
-        _ => if slot_borrowed(f, slot) { slot_mut_used(f, slot) } else { false },
+        .Slice { .. } | .View { .. } => slot_mut_used(m, f, slot, depth + 1u64),
+        _ => if slot_borrowed(f, slot) { slot_mut_used(m, f, slot, depth + 1u64) } else { false },
     }
 }
 
 /// Whether a register's value ends up in a place that mutates through it, following
 /// slice-to-slice views through copies and subslices.
+priv fn reg_is_mut_view(m: compiler.BirModule, f: compiler.BirFunction, reg: u32, depth: u64) -> bool {
+    if depth > 12u64 || reg.to_u64() >= f.reg_types.len() { return false }
+    let ty = f.reg_types[reg.to_u64()]
+    if scalar_like(m, ty) { return false }
+    match m.types[ty.to_u64()] {
+        .Mut { .. } => true,
+        .Slice { .. } => reg_mut_defined(f, reg) || reg_used_mutably(m, f, reg, depth + 1u64),
+        .View { .. } => reg_mut_defined(f, reg),
+        _ => false,
+    }
+}
+
 priv fn reg_used_mutably(m: compiler.BirModule, f: compiler.BirFunction, reg: u32, depth: u64) -> bool {
     if depth > 16u64 { return false }
     for block in f.blocks {
         for inst in block.insts {
             match inst.op {
                 .StorePlace { place, src } =>
-                    if src == reg && slot_takes_mut_view(m, f, place.root) { return true },
+                    if src == reg && slot_takes_mut_view(m, f, place.root, depth + 1u64) {
+                        let is_param = f.params.any { p => p.slot == place.root }
+                        let owned = !is_param && place.projections.len() == 0u64 && place.root.to_u64() < f.slots.len()
+                            && own_shared_slices(m, f)
+                            && slice_elem_type(m, f.slots[place.root.to_u64()].ty) is .Some
+                        if !owned { return true }
+                    },
                 .Copy { dst, src } =>
                     if src == reg && reg_used_mutably(m, f, dst, depth + 1u64) { return true },
                 .SliceSub { dst, src, .. } =>
@@ -326,12 +453,25 @@ priv fn reg_used_mutably(m: compiler.BirModule, f: compiler.BirFunction, reg: u3
     false
 }
 
-priv fn reg_kind(m: compiler.BirModule, f: compiler.BirFunction, reg: u32) -> CellKind {
+priv fn reg_defined_by_vec_op(f: compiler.BirFunction, reg: u32) -> bool {
+    for block in f.blocks {
+        for inst in block.insts {
+            match inst.op {
+                .BufFilled { dst, .. } | .ArenaAllocSlice { dst, .. } => if dst == reg { return true },
+                _ => (),
+            }
+        }
+    }
+    false
+}
+
+priv fn reg_kind(m: compiler.BirModule, f: compiler.BirFunction, reg: u32, kinds: KindCache = KindCache { slots: [], regs: [] }) -> CellKind {
+    if reg.to_u64() < kinds.regs.len() { return kinds.regs[reg.to_u64()] }
     let ty = f.reg_types[reg.to_u64()]
     if scalar_like(m, ty) { return .Scalar }
     match m.types[ty.to_u64()] {
         .Mut { .. } => .MutBox,
-        .Slice { .. } => if reg_mut_defined(f, reg) || reg_used_mutably(m, f, reg, 0u64) { .MutBox } else { .SharedBox },
+        .Slice { .. } => if own_shared_slices(m, f) && reg_defined_by_vec_op(f, reg) { .SharedBox } else if reg_mut_defined(f, reg) || reg_used_mutably(m, f, reg, 0u64) { .MutBox } else { .SharedBox },
         .View { .. } => if reg_mut_defined(f, reg) { .MutBox } else { .SharedBox },
         _ => if reg_borrowed(f, reg) { .SharedBox } else { .OwnedBox },
     }
@@ -346,7 +486,8 @@ priv fn args_mut_slot(args: Vec<compiler.BirCallArg>, slot: u32) -> bool {
     false
 }
 
-priv fn slot_mut_used(f: compiler.BirFunction, slot: u32) -> bool {
+priv fn slot_mut_used(m: compiler.BirModule, f: compiler.BirFunction, slot: u32, depth: u64 = 0u64) -> bool {
+    if depth > 12u64 { return false }
     for block in f.blocks {
         for inst in block.insts {
             match inst.op {
@@ -361,8 +502,11 @@ priv fn slot_mut_used(f: compiler.BirFunction, slot: u32) -> bool {
                 | .CryptoSha512Blocks { state: place, .. } | .CryptoSha1Blocks { state: place, .. }
                 => if place.root == slot { return true },
                 .LaneOp { place, .. } => if place is .Some(p) && p.root == slot { return true },
+                .LendPlace { dst, place } => if place.root == slot && reg_is_mut_view(m, f, dst, depth + 1u64) { return true },
+                .LoadPlace { dst, place } => if place.root == slot && reg_is_mut_view(m, f, dst, depth + 1u64) { return true },
                 .SwapPlaces { a, b } => if a.root == slot || b.root == slot { return true },
-                .StorePlace { place, .. } => if place.root == slot && place.projections.len() != 0u64 { return true },
+                .StorePlace { place, src } => if place.root == slot
+                    && (place.projections.len() != 0u64 || reg_is_mut_view(m, f, src, depth + 1u64)) { return true },
                 _ => ()
             }
         }
@@ -384,29 +528,207 @@ priv fn slot_has_owned_store(m: compiler.BirModule, f: compiler.BirFunction, slo
     false
 }
 
-priv fn slot_kind(m: compiler.BirModule, f: compiler.BirFunction, slot: u32) -> CellKind {
+priv fn slot_kind(m: compiler.BirModule, f: compiler.BirFunction, slot: u32, kinds: KindCache = KindCache { slots: [], regs: [] }) -> CellKind {
+    if slot.to_u64() < kinds.slots.len() { return kinds.slots[slot.to_u64()] }
     for p in f.params {
         if p.slot == slot { return param_kind(m, p) }
     }
     let ty = f.slots[slot.to_u64()].ty
+    if own_shared_slices(m, f) && !scalar_like(m, ty) && view_owned_inner(m, ty) is .Some && !slot_mut_used(m, f, slot) { return .OwnedBox }
     if !scalar_like(m, ty) && slot_borrowed(f, slot) {
         let view_like = match m.types[ty.to_u64()] {
             .Mut { .. } | .Slice { .. } | .View { .. } => true,
             _ => false,
         }
-        if !view_like && slot_has_owned_store(m, f, slot) { return .OwnedBox }
-        if slot_mut_used(f, slot) { return .MutBox }
+        if !view_like || (own_shared_slices(m, f) && view_owned_inner(m, ty) is .Some) { return .OwnedBox }
+        if slot_mut_used(m, f, slot) { return .MutBox }
         return .SharedBox
     }
     let k = local_kind(m, ty)
-    if k is .SharedBox && slot_mut_used(f, slot) { return .MutBox }
+    if k is .SharedBox && slot_mut_used(m, f, slot) { return .MutBox }
     k
 }
 
-priv fn cell_storage_type(m: compiler.BirModule, kind: CellKind, ty: u32, lifetime: str, owned_slices: bool, item: str) -> str fails { RustEmitError } {
+priv fn cell_kind_tag(k: CellKind) -> u64 {
+    match k {
+        .Scalar => 0u64,
+        .OwnedBox => 1u64,
+        .SharedBox => 2u64,
+        .MutBox => 3u64,
+        .SharedDirect => 4u64,
+        .MutDirect => 5u64,
+    }
+}
+
+priv fn cache_reg_is_mut_view(m: compiler.BirModule, f: compiler.BirFunction, reg: u32, reg_mut_def: Vec<bool>, reg_used: Vec<bool>) -> bool {
+    if reg.to_u64() >= f.reg_types.len() { return false }
+    let ty = f.reg_types[reg.to_u64()]
+    if scalar_like(m, ty) { return false }
+    match m.types[ty.to_u64()] {
+        .Mut { .. } => true,
+        .Slice { .. } => reg_mut_def[reg.to_u64()] || reg_used[reg.to_u64()],
+        .View { .. } => reg_mut_def[reg.to_u64()],
+        _ => false,
+    }
+}
+
+priv fn cache_slot_takes_mut_view(m: compiler.BirModule, f: compiler.BirFunction, slot: u32, slot_mut: Vec<bool>) -> bool {
+    for p in f.params {
+        if p.slot == slot { return p.convention is .Inout }
+    }
+    if slot.to_u64() >= f.slots.len() || f.slots[slot.to_u64()].ty.to_u64() >= m.types.len() { return false }
+    let ty = f.slots[slot.to_u64()].ty
+    if scalar_like(m, ty) { return false }
+    match m.types[ty.to_u64()] {
+        .Mut { .. } => true,
+        .Slice { .. } | .View { .. } => slot_mut[slot.to_u64()],
+        _ => if slot_borrowed(f, slot) { slot_mut[slot.to_u64()] } else { false },
+    }
+}
+
+priv fn cache_reg_is_owned_kind(m: compiler.BirModule, f: compiler.BirFunction, reg: u32) -> bool {
+    if reg.to_u64() >= f.reg_types.len() { return false }
+    let ty = f.reg_types[reg.to_u64()]
+    if scalar_like(m, ty) { return false }
+    match m.types[ty.to_u64()] {
+        .Mut { .. } | .Slice { .. } | .View { .. } => false,
+        _ => !reg_borrowed(f, reg),
+    }
+}
+
+/// Compute every slot/register CellKind once by propagating the slot/register
+/// mutability rules to a fixed point over the function's instructions. This
+/// mirrors slot_kind/reg_kind exactly but avoids rescanning the whole function
+/// for each register or slot.
+priv fn build_kind_cache(m: compiler.BirModule, f: compiler.BirFunction) -> KindCache {
+    let nslots = f.slots.len()
+    let nregs = f.reg_types.len()
+    let reg_mut_def: Vec<bool> = Vec.filled<bool>(nregs, false)
+    let reg_used: Vec<bool> = Vec.filled<bool>(nregs, false)
+    let slot_mut: Vec<bool> = Vec.filled<bool>(nslots, false)
+    let slot_has_owned: Vec<bool> = Vec.filled<bool>(nslots, false)
+    let changed = true
+    let iter = 0u64
+    while changed && iter < 64u64 {
+        changed = false
+        iter += 1u64
+        for block in f.blocks {
+            for inst in block.insts {
+                match inst.op {
+                    .BufSlice { dst, place, writable, .. } => if writable {
+                        if dst.to_u64() < nregs && !reg_mut_def[dst.to_u64()] { reg_mut_def[dst.to_u64()] = true; changed = true }
+                        if place.root.to_u64() < nslots && !slot_mut[place.root.to_u64()] { slot_mut[place.root.to_u64()] = true; changed = true }
+                    },
+                    .BufGet { source: .Place { place }, take: true, .. } => {
+                        if place.root.to_u64() < nslots && !slot_mut[place.root.to_u64()] { slot_mut[place.root.to_u64()] = true; changed = true }
+                    },
+                    .BufSet { place, .. } | .BufPush { place, .. } | .BufPushWithinCap { place, .. } | .StrPush { place, .. }
+                    | .BufTruncate { place, .. } | .BufPop { place, .. } | .BufDropFrom { place, .. }
+                    | .BufCopyBytes { place, .. } | .BufGrowU8 { place, .. } | .StoreLe { place, .. }
+                    | .VolatileZero { place } | .CryptoSha256Blocks { state: place, .. }
+                    | .CryptoAesCtrXor { dst: place, .. } | .CryptoGhashBlocks { tag: place, .. }
+                    | .CryptoSha512Blocks { state: place, .. } | .CryptoSha1Blocks { state: place, .. } => {
+                        if place.root.to_u64() < nslots && !slot_mut[place.root.to_u64()] { slot_mut[place.root.to_u64()] = true; changed = true }
+                    },
+                    .LaneOp { place: .Some(p), .. } => {
+                        if p.root.to_u64() < nslots && !slot_mut[p.root.to_u64()] { slot_mut[p.root.to_u64()] = true; changed = true }
+                    },
+                    .Call { args, .. } | .CallFn { args, .. } | .CCall { args, .. } => {
+                        for a in args {
+                            match a {
+                                .ByPlace { place, convention: .Inout } => if place.root.to_u64() < nslots && !slot_mut[place.root.to_u64()] { slot_mut[place.root.to_u64()] = true; changed = true },
+                                .ByValue { reg, convention: .Inout } => if reg.to_u64() < nregs && !reg_used[reg.to_u64()] { reg_used[reg.to_u64()] = true; changed = true },
+                                _ => (),
+                            }
+                        }
+                    },
+                    .Copy { dst, src } | .SliceSub { dst, src, .. } => {
+                        if dst.to_u64() < nregs && src.to_u64() < nregs && reg_used[dst.to_u64()] && !reg_used[src.to_u64()] {
+                            reg_used[src.to_u64()] = true
+                            changed = true
+                        }
+                    },
+                    .LendPlace { dst, place } | .LoadPlace { dst, place } => {
+                        if place.root.to_u64() < nslots && cache_reg_is_mut_view(m, f, dst, reg_mut_def, reg_used) && !slot_mut[place.root.to_u64()] {
+                            slot_mut[place.root.to_u64()] = true
+                            changed = true
+                        }
+                    },
+                    .SwapPlaces { a, b } => {
+                        if a.root.to_u64() < nslots && !slot_mut[a.root.to_u64()] { slot_mut[a.root.to_u64()] = true; changed = true }
+                        if b.root.to_u64() < nslots && !slot_mut[b.root.to_u64()] { slot_mut[b.root.to_u64()] = true; changed = true }
+                    },
+                    .StorePlace { place, src } => {
+                        if place.root.to_u64() < nslots {
+                            if (place.projections.len() != 0u64 || cache_reg_is_mut_view(m, f, src, reg_mut_def, reg_used)) && !slot_mut[place.root.to_u64()] {
+                                slot_mut[place.root.to_u64()] = true
+                                changed = true
+                            }
+                            if src.to_u64() < nregs && !reg_used[src.to_u64()] && cache_slot_takes_mut_view(m, f, place.root, slot_mut) {
+                                reg_used[src.to_u64()] = true
+                                changed = true
+                            }
+                        }
+                    },
+                    _ => (),
+                }
+            }
+        }
+    }
+    let slot_kinds: Vec<CellKind> = []
+    for s in 0..nslots {
+        let slot = s.to_u32()
+        let pk: Option<CellKind> = .None
+        for p in f.params {
+            if p.slot == slot { pk = .Some(param_kind(m, p)) }
+        }
+        match pk {
+            .Some(k) => slot_kinds.push(k),
+            .None => {
+                let ty = f.slots[s].ty
+                if own_shared_slices(m, f) && !scalar_like(m, ty) && view_owned_inner(m, ty) is .Some && !slot_mut[s] {
+                    slot_kinds.push(.OwnedBox)
+                } else if !scalar_like(m, ty) && slot_borrowed(f, slot) {
+                    let view_like = match m.types[ty.to_u64()] {
+                        .Mut { .. } | .Slice { .. } | .View { .. } => true,
+                        _ => false,
+                    }
+                    if !view_like || (own_shared_slices(m, f) && view_owned_inner(m, ty) is .Some) {
+                        slot_kinds.push(.OwnedBox)
+                    } else if slot_mut[s] {
+                        slot_kinds.push(.MutBox)
+                    } else {
+                        slot_kinds.push(.SharedBox)
+                    }
+                } else {
+                    let k = local_kind(m, ty)
+                    if k is .SharedBox && slot_mut[s] { slot_kinds.push(.MutBox) } else { slot_kinds.push(k) }
+                }
+            },
+        }
+    }
+    let reg_kinds: Vec<CellKind> = []
+    for j in 0..nregs {
+        let reg = j.to_u32()
+        let ty = f.reg_types[j]
+        if scalar_like(m, ty) {
+            reg_kinds.push(.Scalar)
+        } else {
+            match m.types[ty.to_u64()] {
+                .Mut { .. } => reg_kinds.push(.MutBox),
+                .Slice { .. } => if own_shared_slices(m, f) && reg_defined_by_vec_op(f, reg) { reg_kinds.push(.SharedBox) } else if reg_mut_def[j] || reg_used[j] { reg_kinds.push(.MutBox) } else { reg_kinds.push(.SharedBox) },
+                .View { .. } => if reg_mut_def[j] { reg_kinds.push(.MutBox) } else { reg_kinds.push(.SharedBox) },
+                _ => if reg_borrowed(f, reg) { reg_kinds.push(.SharedBox) } else { reg_kinds.push(.OwnedBox) },
+            }
+        }
+    }
+    KindCache { slots: slot_kinds, regs: reg_kinds }
+}
+
+priv fn cell_storage_type(m: compiler.BirModule, kind: CellKind, ty: u32, lifetime: str, owned_slices: bool, item: str, owned_mut_slices: bool = false) -> str fails { RustEmitError } {
     match kind {
         .Scalar => basic_type_lt(m, ty, lifetime, item)?,
-        .OwnedBox => "Option<${basic_type_lt(m, ty, lifetime, item)?}>",
+        .OwnedBox => "Option<${owned_type_lt(m, ty, lifetime, item)?}>",
         .SharedBox => match slice_elem_type(m, ty) {
             .Some(elem) => if owned_slices {
                 "Option<Vec<${elem_slot_type_lt(m, elem, lifetime, item)?}>>"
@@ -415,7 +737,14 @@ priv fn cell_storage_type(m: compiler.BirModule, kind: CellKind, ty: u32, lifeti
             },
             .None => "Option<${rust_ref(m, ty, lifetime, false, item)?}>",
         },
-        .MutBox => "Option<${rust_ref(m, ty, lifetime, true, item)?}>",
+        .MutBox => match mut_slice_elem_type(m, ty) {
+            .Some(elem) => if owned_mut_slices {
+                "Option<Vec<${elem_slot_type_lt(m, elem, lifetime, item)?}>>"
+            } else {
+                "Option<${rust_ref(m, ty, lifetime, true, item)?}>"
+            },
+            .None => "Option<${rust_ref(m, ty, lifetime, true, item)?}>",
+        },
         .SharedDirect => rust_ref(m, ty, lifetime, false, item)?,
         .MutDirect => rust_ref(m, ty, lifetime, true, item)?,
     }
@@ -433,7 +762,7 @@ priv fn reg_storage_type(m: compiler.BirModule, f: compiler.BirFunction, reg: u3
     // Registers are local storage: an inferred lifetime keeps a local borrow
     // from being tied to a function lifetime it does not outlive.
     let lt = if type_has_borrow(m, ty, 0u64) { "'_" } else { "" }
-    cell_storage_type(m, reg_kind(m, f, reg), ty, lt, own_shared_slices(m, f), item)?
+    cell_storage_type(m, reg_kind(m, f, reg), ty, lt, own_shared_slices(m, f), item, false)?
 }
 
 priv fn slot_storage_type(m: compiler.BirModule, f: compiler.BirFunction, slot: u32, item: str) -> str fails { RustEmitError } {
@@ -443,23 +772,26 @@ priv fn slot_storage_type(m: compiler.BirModule, f: compiler.BirFunction, slot: 
         .SharedDirect | .MutDirect => "'a",
         _ => if type_has_borrow(m, ty, 0u64) { "'_" } else { "" },
     }
-    cell_storage_type(m, kind, ty, lt, own_shared_slices(m, f), item)?
+    let owned_mut = kind is .MutBox && own_shared_slices(m, f) && slice_elem_type(m, ty) is .Some
+    cell_storage_type(m, kind, ty, lt, own_shared_slices(m, f), item, owned_mut)?
 }
 
 priv fn checked_type(m: compiler.BirModule, ty: u32, item: str) -> str fails { RustEmitError } {
     basic_type(m, ty, item)?
 }
 
-priv fn root_access(m: compiler.BirModule, f: compiler.BirFunction, slot: u32, writable: bool, item: str) -> PlaceAccess {
+priv fn root_access(m: compiler.BirModule, f: compiler.BirFunction, slot: u32, writable: bool, item: str, kinds: KindCache = KindCache { slots: [], regs: [] }) -> PlaceAccess {
     let ty = f.slots[slot.to_u64()].ty
-    let kind = slot_kind(m, f, slot)
+    let kind = slot_kind(m, f, slot, kinds)
     let cell = "slot${slot}"
     if kind is .Scalar {
         let ro = if writable { "(&mut $cell)" } else { "(&$cell)" }
         return PlaceAccess { ty, kind: CellKind.Scalar, cell: cell.clone(), ro, raw: cell.clone(), indexed_owned: false }
     }
     if kind is .OwnedBox {
-        let ro = if writable { "$cell.as_mut().unwrap()" } else { "$cell.as_ref().unwrap()" }
+        let ro = if kinds.base_root == slot && kinds.base_expr != "" {
+            kinds.base_expr.clone()
+        } else if writable { "$cell.as_mut().unwrap()" } else { "$cell.as_ref().unwrap()" }
         return PlaceAccess { ty, kind: CellKind.OwnedBox, cell: cell.clone(), ro, raw: "", indexed_owned: false }
     }
     if kind is .SharedBox {
@@ -535,16 +867,32 @@ priv fn access_field(m: compiler.BirModule, acc: PlaceAccess, field_idx: u64, fi
     match m.types[acc.ty.to_u64()] { .Struct | .Tuple => (), _ => fail RustEmitError.Unsupported { item: item.clone(), message: "field projection on a non-record place" } }
     // Project fields directly through a `mut` parameter reference so Rust can
     // split disjoint field borrows; `(&mut *slot).f` would reborrow the whole.
-    let base = if acc.kind is .MutDirect { acc.cell.clone() } else { acc.ro }
+    let base = if acc.kind is .MutDirect && !acc.indexed_owned { acc.cell.clone() } else { acc.ro }
     let field_cell = "(${base}).f${field_idx}"
     if scalar_like(m, field_ty) {
+        let atomic_field = !writable && field_idx == 0u64 && (match m.types[acc.ty.to_u64()] {
+            .Struct { def } => atomic_cell_type(m, def) is .Some,
+            _ => false,
+        })
+        if atomic_field {
+            let load = "(${field_cell}).load(std::sync::atomic::Ordering::SeqCst)"
+            return PlaceAccess { ty: field_ty, kind: CellKind.Scalar, cell: field_cell.clone(), ro: "(&${load})", raw: load, indexed_owned: false }
+        }
         let ro = if writable { "(&mut ${field_cell})" } else { "(&${field_cell})" }
         return PlaceAccess { ty: field_ty, kind: CellKind.Scalar, cell: field_cell.clone(), ro, raw: field_cell, indexed_owned: false }
+    }
+    if view_struct_owned_inner(m, field_ty) is .Some {
+        let ro = if writable {
+            "(${field_cell}).as_mut().unwrap()"
+        } else {
+            "(${field_cell}).as_ref().unwrap()"
+        }
+        return PlaceAccess { ty: field_ty, kind: CellKind.OwnedBox, cell: field_cell, ro, raw: "", indexed_owned: false }
     }
     match m.types[field_ty.to_u64()] {
         .Struct { .. } | .Tuple { .. } | .Enum { .. } | .Str | .Buf { .. } | .Array { .. } | .Fn { .. } => {
             let ro = if writable {
-                "(${field_cell}).as_mut().unwrap()"
+            "(${field_cell}).as_mut().unwrap()"
             } else {
                 "(${field_cell}).as_ref().unwrap()"
             }
@@ -629,16 +977,25 @@ priv fn access_variant(m: compiler.BirModule, acc: PlaceAccess, variant_idx: u32
         let raw = "(*(${view}))"
         return PlaceAccess { ty: field_ty, kind: CellKind.Scalar, cell: raw.clone(), ro: view, raw, indexed_owned: false }
     }
+    if view_struct_owned_inner(m, field_ty) is .Some {
+        if writable {
+            let ro = "(${view}).as_mut().unwrap()"
+            return PlaceAccess { ty: field_ty, kind: CellKind.OwnedBox, cell: view, ro, raw: "", indexed_owned: false }
+        }
+        let ro = "(${view}).as_ref().unwrap()"
+        return PlaceAccess { ty: field_ty, kind: CellKind.OwnedBox, cell: view, ro, raw: "", indexed_owned: false }
+    }
+    let boxed = enum_self_field(m, def, field_ty)
     match m.types[field_ty.to_u64()] {
         .Struct { .. } | .Tuple { .. } | .Enum { .. } | .Str | .Buf { .. } | .Array { .. } => {
             // Match on the borrowed enum, not its value. A consuming access
             // takes just this payload's Option, leaving the other fields live.
             if writable {
                 let cell = "(*(${view}))"
-                let ro = "(${view}).as_mut().unwrap()"
+                let ro = if boxed { "(&mut **(${view}).as_mut().unwrap())" } else { "(${view}).as_mut().unwrap()" }
                 PlaceAccess { ty: field_ty, kind: CellKind.OwnedBox, cell, ro, raw: "", indexed_owned: false }
             } else {
-                let ro = "(${view}).as_ref().unwrap()"
+                let ro = if boxed { "(&**(${view}).as_ref().unwrap())" } else { "(${view}).as_ref().unwrap()" }
                 PlaceAccess { ty: field_ty, kind: CellKind.SharedBox, cell: view, ro, raw: "", indexed_owned: false }
             }
         },
@@ -651,15 +1008,21 @@ priv fn access_variant(m: compiler.BirModule, acc: PlaceAccess, variant_idx: u32
     }
 }
 
-priv fn place_access(m: compiler.BirModule, f: compiler.BirFunction, place: compiler.BirPlace, writable: bool, item: str) -> PlaceAccess fails { RustEmitError } {
-    let acc = root_access(m, f, place.root, writable, item)
+priv fn place_access(m: compiler.BirModule, f: compiler.BirFunction, place: compiler.BirPlace, writable: bool, item: str, kinds: KindCache = KindCache { slots: [], regs: [] }) -> PlaceAccess fails { RustEmitError } {
+    let acc = root_access(m, f, place.root, writable, item, kinds)
     for proj in place.projections {
         acc = match proj {
             .Field { field_idx, field_ty } => access_field(m, acc, field_idx, field_ty, writable, item)?,
             .Index { index, elem_ty, bounds } => access_index(m, f, acc, index, elem_ty, bounds, writable, item)?,
             .Variant { variant_idx, field_idx, field_ty } => access_variant(m, acc, variant_idx, field_idx, field_ty, writable, item)?,
             .Deref { elem_ty, .. } => match m.types[acc.ty.to_u64()] {
-                .View { .. } | .Mut { .. } => PlaceAccess { ty: elem_ty, kind: acc.kind, cell: acc.cell, ro: acc.ro, raw: acc.raw, indexed_owned: acc.indexed_owned },
+                .View { .. } | .Mut { .. } => if scalar_like(m, elem_ty) && (acc.kind is .SharedBox || acc.kind is .SharedDirect || acc.kind is .MutBox || acc.kind is .MutDirect) {
+                    let raw = "(*(${acc.ro}))"
+                    let ro = if writable { "(&mut *(${acc.ro}))" } else { "(&*(${acc.ro}))" }
+                    PlaceAccess { ty: elem_ty, kind: .Scalar, cell: acc.cell, ro, raw, indexed_owned: false }
+                } else {
+                    PlaceAccess { ty: elem_ty, kind: acc.kind, cell: acc.cell, ro: acc.ro, raw: acc.raw, indexed_owned: acc.indexed_owned }
+                },
                 _ => fail RustEmitError.Unsupported { item: item.clone(), message: "deref projection on a non-view place" },
             },
             .UnionField => fail RustEmitError.Unsupported { item: item.clone(), message: "union field projection" },
@@ -668,12 +1031,12 @@ priv fn place_access(m: compiler.BirModule, f: compiler.BirFunction, place: comp
     acc
 }
 
-priv fn place_read_ref(m: compiler.BirModule, f: compiler.BirFunction, place: compiler.BirPlace, item: str) -> str fails { RustEmitError } {
-    place_access(m, f, place, false, item)?.ro
+priv fn place_read_ref(m: compiler.BirModule, f: compiler.BirFunction, place: compiler.BirPlace, item: str, kinds: KindCache = KindCache { slots: [], regs: [] }) -> str fails { RustEmitError } {
+    place_access(m, f, place, false, item, kinds)?.ro
 }
 
-priv fn place_read_scalar(m: compiler.BirModule, f: compiler.BirFunction, place: compiler.BirPlace, item: str) -> str fails { RustEmitError } {
-    let acc = place_access(m, f, place, false, item)?
+priv fn place_read_scalar(m: compiler.BirModule, f: compiler.BirFunction, place: compiler.BirPlace, item: str, kinds: KindCache = KindCache { slots: [], regs: [] }) -> str fails { RustEmitError } {
+    let acc = place_access(m, f, place, false, item, kinds)?
     if acc.kind is .Scalar { acc.raw } else { fail RustEmitError.Unsupported { item: item.clone(), message: "scalar load from a composite place" } }
 }
 
@@ -681,12 +1044,16 @@ priv fn reg_scalar_expr(f: compiler.BirFunction, reg: u32, item: str) -> str {
     "r$reg"
 }
 
-priv fn reg_text_ref(m: compiler.BirModule, f: compiler.BirFunction, reg: u32, item: str) -> str fails { RustEmitError } {
+priv fn reg_text_ref(m: compiler.BirModule, f: compiler.BirFunction, reg: u32, item: str, kinds: KindCache = KindCache { slots: [], regs: [] }) -> str fails { RustEmitError } {
     let ty = f.reg_types[reg.to_u64()]
-    match reg_kind(m, f, reg) {
-        .OwnedBox => match m.types[ty.to_u64()] {
-            .Str => "r$reg.as_ref().unwrap().as_str()",
-            _ => fail RustEmitError.Unsupported { item: item.clone(), message: "owned text operand" },
+    match reg_kind(m, f, reg, kinds) {
+        .OwnedBox => if compiler.is_view_str(m, ty) {
+            "r$reg.as_ref().unwrap().as_str()"
+        } else {
+            match m.types[ty.to_u64()] {
+                .Str => "r$reg.as_ref().unwrap().as_str()",
+                _ => fail RustEmitError.Unsupported { item: item.clone(), message: "owned text operand" },
+            }
         },
         .SharedBox => match m.types[ty.to_u64()] {
             .Str | .View { .. } => "(*r$reg.as_ref().unwrap())",
@@ -696,9 +1063,9 @@ priv fn reg_text_ref(m: compiler.BirModule, f: compiler.BirFunction, reg: u32, i
     }
 }
 
-priv fn reg_slice_ref(m: compiler.BirModule, f: compiler.BirFunction, reg: u32, item: str) -> str fails { RustEmitError } {
+priv fn reg_slice_ref(m: compiler.BirModule, f: compiler.BirFunction, reg: u32, item: str, kinds: KindCache = KindCache { slots: [], regs: [] }) -> str fails { RustEmitError } {
     let ty = f.reg_types[reg.to_u64()]
-    match reg_kind(m, f, reg) {
+    match reg_kind(m, f, reg, kinds) {
         .SharedBox => if slice_elem_type(m, ty) is .Some {
             if own_shared_slices(m, f) {
                 "r$reg.as_ref().unwrap().as_slice()"
@@ -716,9 +1083,9 @@ priv fn reg_slice_ref(m: compiler.BirModule, f: compiler.BirFunction, reg: u32, 
     }
 }
 
-priv fn reg_slice_mut_ref(m: compiler.BirModule, f: compiler.BirFunction, reg: u32, item: str) -> str fails { RustEmitError } {
+priv fn reg_slice_mut_ref(m: compiler.BirModule, f: compiler.BirFunction, reg: u32, item: str, kinds: KindCache = KindCache { slots: [], regs: [] }) -> str fails { RustEmitError } {
     let ty = f.reg_types[reg.to_u64()]
-    match reg_kind(m, f, reg) {
+    match reg_kind(m, f, reg, kinds) {
         .MutBox => match m.types[ty.to_u64()] {
             .Slice { .. } => "(&mut **r$reg.as_mut().unwrap())",
             _ => fail RustEmitError.Unsupported { item: item.clone(), message: "mutable slice operand" },
@@ -727,14 +1094,14 @@ priv fn reg_slice_mut_ref(m: compiler.BirModule, f: compiler.BirFunction, reg: u
     }
 }
 
-priv fn write_reg_expr(f: compiler.BirFunction, m: compiler.BirModule, dst: u32, raw_expr: str, mut out: str) {
-    let expr = if reg_kind(m, f, dst) is .SharedBox && own_shared_slices(m, f)
+priv fn write_reg_expr(f: compiler.BirFunction, m: compiler.BirModule, dst: u32, raw_expr: str, mut out: str, kinds: KindCache = KindCache { slots: [], regs: [] }) {
+    let expr = if reg_kind(m, f, dst, kinds) is .SharedBox && own_shared_slices(m, f)
         && slice_elem_type(m, f.reg_types[dst.to_u64()]) is .Some {
         "(${raw_expr}).to_vec()"
     } else {
         raw_expr
     }
-    match reg_kind(m, f, dst) {
+    match reg_kind(m, f, dst, kinds) {
         .Scalar => out.push("    r$dst = $expr;
 "),
         _ => out.push("    r$dst = Some($expr);
@@ -742,8 +1109,8 @@ priv fn write_reg_expr(f: compiler.BirFunction, m: compiler.BirModule, dst: u32,
     }
 }
 
-priv fn reg_raw_copy(m: compiler.BirModule, f: compiler.BirFunction, reg: u32, take: bool, item: str) -> str fails { RustEmitError } {
-    match reg_kind(m, f, reg) {
+priv fn reg_raw_copy(m: compiler.BirModule, f: compiler.BirFunction, reg: u32, take: bool, item: str, kinds: KindCache = KindCache { slots: [], regs: [] }) -> str fails { RustEmitError } {
+    match reg_kind(m, f, reg, kinds) {
         .Scalar => "r$reg",
         .OwnedBox => if take { "r$reg.take().unwrap()" } else { "r$reg.as_ref().unwrap().clone()" },
         .SharedBox => if take {
@@ -758,8 +1125,8 @@ priv fn reg_raw_copy(m: compiler.BirModule, f: compiler.BirFunction, reg: u32, t
     }
 }
 
-priv fn reg_take_raw(m: compiler.BirModule, f: compiler.BirFunction, reg: u32, item: str) -> str fails { RustEmitError } {
-    match reg_kind(m, f, reg) {
+priv fn reg_take_raw(m: compiler.BirModule, f: compiler.BirFunction, reg: u32, item: str, kinds: KindCache = KindCache { slots: [], regs: [] }) -> str fails { RustEmitError } {
+    match reg_kind(m, f, reg, kinds) {
         .Scalar => "r$reg",
         .SharedBox => if own_shared_slices(m, f) && slice_elem_type(m, f.reg_types[reg.to_u64()]) is .Some {
             "r$reg.as_ref().unwrap().clone()"
@@ -924,19 +1291,95 @@ priv fn field_storage_type(m: compiler.BirModule, ty: u32, item: str) -> str fai
     if scalar_like(m, ty) { return basic_type_lt(m, ty, "'a", item)? }
     match m.types[ty.to_u64()] {
         .Struct { .. } | .Tuple { .. } | .Enum { .. } | .Str | .Buf { .. } | .Array { .. } | .Fn { .. } => "Option<${basic_type_lt(m, ty, "'a", item)?}>",
-        .Slice { .. } | .View { .. } => "Option<${rust_ref(m, ty, "'a", false, item)?}>",
+        .Slice { .. } => "Option<${rust_ref(m, ty, "'a", false, item)?}>",
+        .View { .. } => match view_struct_owned_inner(m, ty) {
+            .Some(elem) => "Option<${basic_type_lt(m, elem, "'a", item)?}>",
+            .None => "Option<${rust_ref(m, ty, "'a", false, item)?}>",
+        },
         .Mut { .. } => fail RustEmitError.Unsupported { item: item.clone(), message: "mutable borrowed field" },
         .Closure { .. } => fail RustEmitError.Unsupported { item: item.clone(), message: "stored closure field" },
         _ => fail RustEmitError.Unsupported { item: item.clone(), message: "reference field" },
     }
 }
 
-priv fn emit_fields(m: compiler.BirModule, fields: Vec<compiler.BirField>, item: str, mut types: Vec<u32>, mut out: str) fails { RustEmitError } {
+priv fn enum_self_field(m: compiler.BirModule, owner_def: u32, field_ty: u32) -> bool {
+    if field_ty.to_u64() >= m.types.len() { return false }
+    match m.types[field_ty.to_u64()] {
+        .Enum { def } => def == owner_def,
+        _ => false,
+    }
+}
+
+priv fn enum_variant_field_ty(m: compiler.BirModule, def: u32, variant_idx: u32, field_idx: u64) -> Option<u32> {
+    let row = compiler.enum_at(m, def) ?? return .None
+    let e = m.enums[row.to_u64()]
+    if variant_idx.to_u64() >= e.variants.len() { return .None }
+    let v = e.variants[variant_idx.to_u64()]
+    if field_idx >= v.fields.len() { return .None }
+    .Some(v.fields[field_idx].ty)
+}
+
+priv fn emit_fields(m: compiler.BirModule, fields: Vec<compiler.BirField>, item: str, mut types: Vec<u32>, mut out: str, owner_enum: u32 = 0xFFFF_FFFFu32) fails { RustEmitError } {
     for i in 0..fields.len() {
         let ty = fields[i].ty
-        let name = field_storage_type(m, ty, item)?
+        let name = if owner_enum != 0xFFFF_FFFFu32 && enum_self_field(m, owner_enum, ty) {
+            "Option<Box<${basic_type_lt(m, ty, "'a", item)?}>>"
+        } else {
+            field_storage_type(m, ty, item)?
+        }
         if !types.contains(ty) { types.push(ty) }
         out.push("f${i}: $name, ")
+    }
+}
+
+/// The Rust atomic cell type behind a single-scalar `@interior_mut` struct
+/// (`std.sync.Atomic<T>`). Such a struct is emitted as `S { f0: Arc<Atomic*> }`
+/// so clones share one atomic cell and shared views can update it safely.
+priv fn atomic_cell_type(m: compiler.BirModule, def: u32) -> Option<str> {
+    let row = compiler.struct_at(m, def) ?? return .None
+    let s = m.structs[row.to_u64()]
+    if !s.interior_mut || s.fields.len() != 1 { return .None }
+    match m.types[s.fields[0].ty.to_u64()] {
+        .Scalar { scalar } => match scalar {
+            compiler.BirScalar.U8 => .Some("std::sync::atomic::AtomicU8"),
+            compiler.BirScalar.U16 => .Some("std::sync::atomic::AtomicU16"),
+            compiler.BirScalar.U32 => .Some("std::sync::atomic::AtomicU32"),
+            compiler.BirScalar.U64 => .Some("std::sync::atomic::AtomicU64"),
+            compiler.BirScalar.I8 => .Some("std::sync::atomic::AtomicI8"),
+            compiler.BirScalar.I16 => .Some("std::sync::atomic::AtomicI16"),
+            compiler.BirScalar.I32 => .Some("std::sync::atomic::AtomicI32"),
+            compiler.BirScalar.I64 => .Some("std::sync::atomic::AtomicI64"),
+            compiler.BirScalar.F32 => .Some("std::sync::atomic::AtomicU64"),
+            compiler.BirScalar.F64 => .Some("std::sync::atomic::AtomicU64"),
+            _ => .None,
+        },
+        .Bool => .Some("std::sync::atomic::AtomicBool"),
+        _ => .None,
+    }
+}
+
+priv fn atom_width_bytes(width: compiler.AtomWidth) -> u64 {
+    match width { .U8 => 1u64, .U16 => 2u64, .U32 => 4u64, .U64 => 8u64 }
+}
+
+priv fn word_to_scalar_expr(m: compiler.BirModule, ty: u32, expr: str, item: str) -> str fails { RustEmitError } {
+    if ty.to_u64() >= m.types.len() { fail RustEmitError.Malformed { item: item.clone(), at: ty.to_u64() } }
+    match m.types[ty.to_u64()] {
+        .Bool => "(${expr} != 0u64)",
+        .Scalar { scalar } => {
+            let rn = scalar_type_name(scalar) ?? fail RustEmitError.Unsupported { item: item.clone(), message: "type ${compiler.scalar_spelling(scalar)}" }
+            "(${expr} as ${rn})"
+        },
+        _ => fail RustEmitError.Unsupported { item: item.clone(), message: "non-scalar atomic value" },
+    }
+}
+
+priv fn place_atomic_cell_type(m: compiler.BirModule, f: compiler.BirFunction, place: compiler.BirPlace) -> Option<str> {
+    let ty = compiler.place_ty(f, place)
+    if ty.to_u64() >= m.types.len() { return .None }
+    match m.types[ty.to_u64()] {
+        .Struct { def } => atomic_cell_type(m, def),
+        _ => .None,
     }
 }
 
@@ -969,7 +1412,7 @@ priv fn emit_nominals(m: compiler.BirModule, mut types: Vec<u32>, mut out: str) 
             .Tuple { items } => {
                 // Tuples have the same per-field move and drop rules as structs.
                 let fields = [compiler.BirField { name: "", ty: t } for t in items]
-                let lt = if type_has_borrow(m, ty, 0u64) { "<'a>" } else { "" }
+                let lt = if nominal_borrows(m, ty) { "<'a>" } else { "" }
                 out.push("#[derive(Clone)]\nstruct Tuple$ty$lt { ")
                 emit_fields(m, fields, "tuple#$ty", mut types, mut out)?
                 out.push("}\n")
@@ -981,26 +1424,44 @@ priv fn emit_nominals(m: compiler.BirModule, mut types: Vec<u32>, mut out: str) 
                 // No Rust struct crosses a native ABI. A scoped address of an
                 // all-word C record exposes an independent atomic word region.
                 let word_value = word_record(m, s)
+                let lt = if nominal_borrows(m, ty) { "<'a>" } else { "" }
                 if s.interior_mut && !word_value {
-                    let nm = ""
-                    for n in m.names { if n.def == def { nm = n.name.clone() } }
-                    fail RustEmitError.Unsupported { item: item.clone(), message: "non-value struct ${nm} (#${def}) interior-mut" }
-                }
-                let lt = if type_has_borrow(m, ty, 0u64) { "<'a>" } else { "" }
-                out.push("#[derive(Clone)]
-struct S$def$lt { ")
-                emit_fields(m, s.fields, item, mut types, mut out)?
-                out.push("}
+                    match atomic_cell_type(m, def) {
+                        .Some(atomic_ty) => {
+                            out.push("#[derive(Clone)]
+struct S$def$lt { f0: std::sync::Arc<${atomic_ty}>, }
 ")
+                        },
+                        .None => {
+                            out.push("#[derive(Clone)]
+struct S$def$lt { ")
+                            emit_fields(m, s.fields, item, mut types, mut out)?
+                            out.push("}
+")
+                        },
+                    }
+                } else {
+                    out.push("#[derive(Clone)]
+struct S$def$lt { ")
+                    emit_fields(m, s.fields, item, mut types, mut out)?
+                    out.push("}
+")
+                }
             },
             .Enum { def } => {
                 let item = "enum#$def"
                 let row = compiler.enum_at(m, def) ?? fail RustEmitError.Malformed { item: item.clone(), at: def.to_u64() }
                 let e = m.enums[row.to_u64()]
-                if !(e.repr is .Default) || e.linear || e.group.len() != 0u64 {
-                    fail RustEmitError.Unsupported { item: item.clone(), message: "recursive, linear or repr enum" }
+                let all_fieldless = e.variants.any { v => v.fields.len() == 0u64 } && e.variants.all { v => v.fields.len() == 0u64 }
+                let repr_ok = match e.repr {
+                    .Default => true,
+                    .Tag { .. } => all_fieldless,
+                    _ => false,
                 }
-                let lt = if type_has_borrow(m, ty, 0u64) { "<'a>" } else { "" }
+                if e.linear || !repr_ok {
+                    fail RustEmitError.Unsupported { item: item.clone(), message: "linear or repr enum" }
+                }
+                let lt = if nominal_borrows(m, ty) { "<'a>" } else { "" }
                 if scalar_enum_type(m, ty) { out.push("#[derive(Clone, Copy)]
 enum E$def$lt {
 ") } else { out.push("#[derive(Clone)]
@@ -1008,7 +1469,7 @@ enum E$def$lt {
 ") }
                 for j in 0..e.variants.len() {
                     out.push("    V${j} { ")
-                    emit_fields(m, e.variants[j].fields, item, mut types, mut out)?
+                    emit_fields(m, e.variants[j].fields, item, mut types, mut out, def)?
                     out.push("},
 ")
                 }
