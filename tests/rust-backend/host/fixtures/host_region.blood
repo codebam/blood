@@ -1,0 +1,45 @@
+// host: expect-exit 0
+// Exercises region-backed mmap/munmap trimming: std.rt.slab maps twice a chunk,
+// aligns the chunk up, and unmaps the misaligned ends. An interior unmap must keep
+// the remaining live span addressable until the last span is unmapped.
+namespace host_region;
+
+extern service Map {
+    fn mmap(hint: u64, bytes: u64, prot: i32, flags: i32, fd: i32, off: u64) -> u64 = "mmap";
+    fn munmap(addr: u64, bytes: u64) -> i32 = "munmap";
+}
+
+pub fn main() -> u8 {
+    provide { Map } {
+        provide { std.Unsafe } {
+            let span: u64 = 2097152u64
+            let chunk: u64 = 1048576u64
+            let mask: u64 = 18446744073708503040u64
+
+            // Prefix trim: the aligned chunk stays live after the leading span is unmapped.
+            let got: u64 = Map.mmap(0u64, span, 3i32, 34i32, -1i32, 0u64)
+            if got == 0u64 || got == 18446744073709551615u64 { return 1u8 }
+            let at: u64 = (got + chunk - 1u64) & mask
+            if at > got {
+                if Map.munmap(got, at - got) != 0i32 { return 2u8 }
+            }
+            if got + span > at + chunk {
+                if Map.munmap(at + chunk, got + span - at - chunk) != 0i32 { return 3u8 }
+            }
+            let p = std.ffi.MutPtr.from_raw<u64>(at)
+            p.write(63u64)
+            if p.read() != 63u64 { return 4u8 }
+            if Map.munmap(at, chunk) != 0i32 { return 5u8 }
+
+            // Tail trim: unmapping the upper half keeps the lower half live.
+            let got2: u64 = Map.mmap(0u64, span, 3i32, 34i32, -1i32, 0u64)
+            if got2 == 0u64 || got2 == 18446744073709551615u64 { return 6u8 }
+            if Map.munmap(got2 + chunk, chunk) != 0i32 { return 7u8 }
+            let p2 = std.ffi.MutPtr.from_raw<u64>(got2)
+            p2.write(127u64)
+            if p2.read() != 127u64 { return 8u8 }
+            if Map.munmap(got2, chunk) != 0i32 { return 9u8 }
+        }
+    }
+    0u8
+}

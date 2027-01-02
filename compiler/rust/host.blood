@@ -396,7 +396,8 @@ priv fn host_call(m: compiler.BirModule, f: compiler.BirFunction, sig: compiler.
     }
     if sig.symbol == "munmap" && !sig.errno && sig.ret is .Int { scalar: .I32 } && args.len() == 2 {
         let .Some(addr) = scalar_call_arg(m, f, args[0], compiler.BirScalar.U64, item)? else { return .None }
-        return .Some("{ blood_rust_runtime::rt_free($addr); 0i32 }")
+        let .Some(bytes) = scalar_call_arg(m, f, args[1], compiler.BirScalar.U64, item)? else { return .None }
+        return .Some("blood_rust_runtime::region_munmap($addr, $bytes)")
     }
     if (sig.symbol == "mprotect" || sig.symbol == "madvise") && !sig.errno && sig.ret is .Int { scalar: .I32 } {
         return .Some("0i32")

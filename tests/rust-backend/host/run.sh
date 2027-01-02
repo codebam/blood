@@ -135,7 +135,7 @@ for fx in "$fixtures"/*.blood; do
   dir="$work/$name"
   mkdir -p "$dir/src"
   cp "$fx" "$dir/src/main.blood"
-  printf 'Package { name: "%s", entry: "%s.main", ffi: Ffi { symbols: ["artery_sys_*", "vein_*", "artery_pam_*", "artery_dbus_*", "artery_pw_*"] } }\n' "$name" "$ns" > "$dir/package.blood"
+  printf 'Package { name: "%s", entry: "%s.main", ffi: Ffi { symbols: ["artery_sys_*", "vein_*", "artery_pam_*", "artery_dbus_*", "artery_pw_*", "mmap", "munmap"] } }\n' "$name" "$ns" > "$dir/package.blood"
 
   set +e
   (cd "$dir" && "$BLOOD" build --dev --offline --emit=rust "$ns.main" -o "$dir/out.rs") >"$dir/emit.log" 2>&1

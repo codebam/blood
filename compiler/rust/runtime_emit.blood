@@ -378,23 +378,64 @@ priv fn runtime_prelude() -> str {
         static HEAP_VALUES: std::cell::RefCell<std::collections::BTreeMap<u64, Box<dyn std::any::Any>>> =
             std::cell::RefCell::new(std::collections::BTreeMap::new());
     }
+    // Live byte ranges of each mapped region. std.rt.slab maps twice a chunk,
+    // aligns the chunk up, and unmaps the misaligned ends, so a munmap may free
+    // an interior span while the rest of the same region stays live. Track the
+    // remaining spans and drop the region's cells only when the last is unmapped.
+    std::thread_local! {
+        static REGION_RANGES: std::cell::RefCell<std::collections::BTreeMap<u64, Vec<(u64, u64)>>> =
+            const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+    }
+    fn region_drop(key: u64) {
+        LOCALS.with_borrow_mut(|locals| { locals.remove(&key); });
+        HEAP_VALUES.with_borrow_mut(|values| { values.retain(|&k, _| (k & !(REGION - 1)) != key); });
+        REGION_RANGES.with_borrow_mut(|ranges| { ranges.remove(&key); });
+    }
     pub fn rt_alloc(bytes: u64) -> u64 {
         let words = ((bytes + 7) / 8).max(1) as usize;
         let key = region_key(1);
         let cells: Vec<AtomicU64> = (0..words).map(|_| AtomicU64::new(0)).collect();
         LOCALS.with_borrow_mut(|locals| { locals.insert(key, cells); });
+        let span = (words as u64).saturating_mul(8);
+        REGION_RANGES.with_borrow_mut(|ranges| { ranges.insert(key, vec![(key, key.saturating_add(span))]); });
         key
     }
     pub fn rt_free(addr: u64) {
         if addr == 0 { return; }
         let key = addr & !(REGION - 1);
         if key == ROOT || key == ARGV { return; }
-        LOCALS.with_borrow_mut(|locals| { locals.remove(&key); });
-        HEAP_VALUES.with_borrow_mut(|values| { values.retain(|&k, _| (k & !(REGION - 1)) != key); });
+        // A whole-block free names the region's base key. An interior address
+        // cannot identify the block's extent, so leave the live region intact.
+        if addr != key { return; }
+        region_drop(key);
     }
     pub fn region_mmap(bytes: u64) -> u64 {
         if bytes == 0u64 { return 0u64; }
         rt_alloc(bytes)
+    }
+    pub fn region_munmap(addr: u64, bytes: u64) -> i32 {
+        if addr == 0u64 || bytes == 0u64 { return 0i32; }
+        let key = addr & !(REGION - 1);
+        if key == ROOT || key == ARGV { return 0i32; }
+        let end = addr.saturating_add(bytes);
+        let mut empty = false;
+        REGION_RANGES.with_borrow_mut(|ranges| {
+            if let Some(live) = ranges.get_mut(&key) {
+                let mut kept: Vec<(u64, u64)> = Vec::new();
+                for &(lo, hi) in live.iter() {
+                    if hi <= addr || lo >= end {
+                        kept.push((lo, hi));
+                    } else {
+                        if lo < addr { kept.push((lo, addr)); }
+                        if hi > end { kept.push((end, hi)); }
+                    }
+                }
+                *live = kept;
+                empty = live.is_empty();
+            }
+        });
+        if empty { region_drop(key); }
+        0i32
     }
     pub fn region_posix_memalign(out: &mut u64, bytes: u64) -> i32 {
         *out = rt_alloc(bytes);

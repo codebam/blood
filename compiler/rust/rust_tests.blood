@@ -1037,6 +1037,34 @@ test "rust emit: unresolved needs and wired evidence are refused" {
     }
     }
 
+    test "rust emit: mmap and munmap track live region spans" {
+    let prelude = runtime_prelude()
+    assert prelude.contains("static REGION_RANGES:")
+    assert prelude.contains("pub fn region_munmap(addr: u64, bytes: u64) -> i32")
+    assert prelude.contains("if addr != key { return; }")
+    let src = "namespace rp;
+extern service Map {
+    fn mmap(hint: u64, bytes: u64, prot: i32, flags: i32, fd: i32, off: u64) -> u64 = \"mmap\";
+    fn munmap(addr: u64, bytes: u64) -> i32 = \"munmap\";
+}
+pub fn main() -> u8 {
+    provide { Map } {
+        let got: u64 = Map.mmap(0u64, 2097152u64, 3i32, 34i32, -1i32, 0u64)
+        let rc: i32 = Map.munmap(got, 1048576u64)
+        if rc == 0i32 { 0u8 } else { 1u8 }
+    }
+}
+"
+    provide { std.os.Libc } {
+    let target = blood.drive_core.host_target_triple()
+    let prog = close_sample([("src/main.blood", src)], "rp.main", target)?
+    let text = emit_rust_source(prog)?
+    assert text.contains("#![forbid(unsafe_code)]")
+    assert text.contains("blood_rust_runtime::region_mmap(")
+    assert text.contains("blood_rust_runtime::region_munmap(")
+    }
+    }
+
     test "rust emit: returned views have explicit lifetimes from origins" {
     let src = "namespace rp;
     fn idv(a: [u64]) -> [u64] { a }
