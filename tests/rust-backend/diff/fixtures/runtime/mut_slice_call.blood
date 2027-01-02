@@ -1,0 +1,15 @@
+// diff: expect-exit 74
+// A call that receives a mutable slice from std.Vec.view_of_mut must write through to the
+// owning Vec, not a dropped temporary copy.
+priv fn fill(mut xs: [u8]) {
+    if xs.len > 0u64 { xs[0] = 42u8 }
+}
+
+pub fn main() -> u8 {
+    let buf = std.Vec.zeroed_u8(8u64)
+    fill(mut std.Vec.view_of_mut(mut buf))
+    if buf.len() != 8u64 { return 1u8 }
+    if buf[0] != 42u8 { return 2u8 }
+    if buf[1] != 0u8 { return 3u8 }
+    74u8
+}

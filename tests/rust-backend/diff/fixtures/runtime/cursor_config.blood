@@ -1,0 +1,36 @@
+// diff: expect-exit 73
+// std.json.Cursor parses {} and a nested config-shaped document, and next_doc returns
+// .None once only whitespace remains.
+priv fn parse_config_shape(text: str) -> bool {
+    let raw = std.bytes.of_str(text)
+    let stream = std.json.Cursor.new(raw.view_of())
+    match (stream.kind() catch { std.json.Bad { .. } => return false }) {
+        .Object => {}
+        _ => return false,
+    }
+    let first = try { stream.next_doc()? } catch {
+        std.json.Bad { .. } => return false
+    }
+    if first is .None { return false }
+    if !stream.at_end() { return false }
+    true
+}
+
+priv fn has_no_first_doc(text: str) -> bool {
+    let raw = std.bytes.of_str(text)
+    let stream = std.json.Cursor.new(raw.view_of())
+    let first = try { stream.next_doc()? } catch {
+        std.json.Bad { .. } => return false
+    }
+    first is .None
+}
+
+pub fn main() -> u8 {
+    if !parse_config_shape("{}") { return 1u8 }
+    let nested = "{\"layout\":\"dwindle\",\"renderer\":\"vulkan\",\"adaptive_sync\":true,\"xwayland_scale\":1.25,\"outputs\":{\"DP-1\":{\"mode\":\"2560x1440@165\",\"scale\":1.0,\"vrr\":\"fullscreen\",\"hdr\":true},\"HDMI-A-1\":{\"enabled\":false}},\"input\":{\"repeat_rate\":40,\"repeat_delay\":250,\"left_handed\":false},\"binds\":{\"mod+q\":\"quit\",\"mod+Return\":\"spawn $$terminal\"},\"env\":{\"TERM\":\"foot\",\"MOZ_ENABLE_WAYLAND\":\"1\"},\"wallpaper_extensions\":{\"oled-snake\":\"wallpapers/oled-snake.js\"}}"
+    if !parse_config_shape(nested) { return 2u8 }
+    if !has_no_first_doc("") { return 3u8 }
+    if !has_no_first_doc("   \n\t ") { return 4u8 }
+    if has_no_first_doc("{}") { return 5u8 }
+    73u8
+}

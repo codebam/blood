@@ -2136,3 +2136,83 @@ test "rust emit: mutable subslices stay mutable views" {
     emit_inst(m, "b", f, 0, 4, mut store_out, mut pending)?
     assert store_out.contains("slot1 = Some(r1.take().unwrap());")
 }
+
+test "rust emit: mutable slice call results trace back to the caller place" {
+    let m = compiler.empty_module()
+    m.types = [
+        compiler.BirTypeNode.Buf { elem: 1u32 },
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U8 },
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U64 },
+    ]
+    let callee_buf = compiler.BirPlace { root: 0u32, projections: [] }
+    let callee_insts: Vec<compiler.BirInst> = [
+        compiler.BirInst {
+            origin: .None, ownership: .None, body_start: 0u64, body_len: 0u64,
+            op: compiler.BirOp.BufLen { dst: 0u32, source: .Place { place: callee_buf.clone() } },
+        },
+        compiler.BirInst {
+            origin: .None, ownership: .None, body_start: 0u64, body_len: 0u64,
+            op: compiler.BirOp.Const { dst: 1u32, value: .Scalar { scalar: compiler.BirScalar.U64, bits: 0u64 } },
+        },
+        compiler.BirInst {
+            origin: .None, ownership: .None, body_start: 0u64, body_len: 0u64,
+            op: compiler.BirOp.Copy { dst: 2u32, src: 0u32 },
+        },
+        compiler.BirInst {
+            origin: .None, ownership: .None, body_start: 0u64, body_len: 0u64,
+            op: compiler.BirOp.BufSlice {
+                dst: 3u32, elem_ty: 1u32, place: callee_buf, start: 1u32, end: 2u32,
+                writable: true, bounds: compiler.Bounds.Checked,
+            },
+        },
+    ]
+    let callee = compiler.BirFunction {
+        def: 9u32, always_inline: false, budget: .None, overflow: .None,
+        params: [compiler.BirParam { name: "buf", slot: 0u32, ty: 0u32, convention: .Inout }],
+        return_type: 0u32,
+        slots: [compiler.BirSlot { id: 0u32, name: "buf", ty: 0u32, kind: .Local }],
+        reg_types: [0u32, 2u32, 2u32, 0u32], uses_arena: false,
+        fails: .None, wired: [], needs: [], call_caps: [],
+        blocks: [compiler.BirBlock { id: 0u32, label: "callee", insts: callee_insts, term: .Return { value: 3u32, origin: .None }, loop_origin: .None }],
+    }
+    let caller_buf = compiler.BirPlace { root: 0u32, projections: [] }
+    let caller_tmp = compiler.BirPlace { root: 1u32, projections: [] }
+    let caller_insts: Vec<compiler.BirInst> = [
+        compiler.BirInst {
+            origin: .None, ownership: .None, body_start: 0u64, body_len: 0u64,
+            op: compiler.BirOp.Call {
+                dst: 0u32, callee: 9u32,
+                args: [compiler.BirCallArg.ByPlace { place: caller_buf, convention: .Inout }],
+            },
+        },
+        compiler.BirInst {
+            origin: .None, ownership: .None, body_start: 0u64, body_len: 0u64,
+            op: compiler.BirOp.StorePlace { place: caller_tmp, src: 0u32 },
+        },
+    ]
+    let caller = compiler.BirFunction {
+        def: 0u32, always_inline: false, budget: .None, overflow: .None,
+        params: [compiler.BirParam { name: "buf", slot: 0u32, ty: 0u32, convention: .Inout }],
+        return_type: 0u32,
+        slots: [
+            compiler.BirSlot { id: 0u32, name: "buf", ty: 0u32, kind: .Local },
+            compiler.BirSlot { id: 1u32, name: "tmp", ty: 0u32, kind: .Local },
+        ],
+        reg_types: [0u32], uses_arena: false,
+        fails: .None, wired: [], needs: [], call_caps: [],
+        blocks: [compiler.BirBlock { id: 0u32, label: "caller", insts: caller_insts, term: .Return { value: 0u32, origin: .None }, loop_origin: .None }],
+    }
+    m.functions = [
+        compiler.BirFunctionEntry { def: 0u32, function: caller.clone() },
+        compiler.BirFunctionEntry { def: 9u32, function: callee },
+    ]
+    match find_mut_slice_origin(m, caller, 0u64, 1u64, 1u32) {
+        .Some(origin) => {
+            assert origin.place.root == 0u32
+            assert origin.place.projections.len() == 0u64
+            assert origin.start is .None
+            assert origin.end is .None
+        },
+        .None => assert false,
+    }
+}

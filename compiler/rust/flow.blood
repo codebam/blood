@@ -1055,6 +1055,146 @@ priv fn callable_copy_expr(m: compiler.BirModule, f: compiler.BirFunction, src: 
 
 priv struct MutSliceOrigin { priv place: compiler.BirPlace, priv start: Option<u32>, priv end: Option<u32> }
 
+/// Resolves a scalar register to a constant by walking copies and scalar slot stores backwards
+/// from `before` in `bi`. Returns None when the value is computed rather than a constant.
+priv fn reg_const_u64_before(f: compiler.BirFunction, bi: u64, before: u64, reg: u32, depth: u64) -> Option<u64> {
+    if depth > 16u64 { return .None }
+    let block = f.blocks[bi]
+    let i = before
+    while i > 0u64 {
+        i -= 1u64
+        if op_writes_reg(f, block.insts[i].op, reg) {
+            match block.insts[i].op {
+                .Const { value: .Scalar { bits, .. }, .. } => return .Some(bits),
+                .Copy { src, .. } => return reg_const_u64_before(f, bi, i, src, depth + 1u64),
+                .LoadPlace { place, .. } => return slot_store_const_before(f, bi, i, place, depth + 1u64),
+                _ => return .None,
+            }
+        }
+    }
+    .None
+}
+
+priv fn slot_store_const_before(f: compiler.BirFunction, bi: u64, before: u64, place: compiler.BirPlace, depth: u64) -> Option<u64> {
+    if depth > 16u64 { return .None }
+    let block = f.blocks[bi]
+    let i = before
+    while i > 0u64 {
+        i -= 1u64
+        match block.insts[i].op {
+            .StorePlace { place: p, src } => if p == place {
+                return reg_const_u64_before(f, bi, i, src, depth + 1u64)
+            },
+            _ => (),
+        }
+    }
+    .None
+}
+
+/// Whether `reg` holds the length of `want` (`BufLen` of that exact place, through copies and
+/// scalar slot stores) before `before` in `bi`.
+priv fn reg_is_buf_len_before(f: compiler.BirFunction, bi: u64, before: u64, reg: u32, want: compiler.BirPlace, depth: u64) -> bool {
+    if depth > 16u64 { return false }
+    let block = f.blocks[bi]
+    let i = before
+    while i > 0u64 {
+        i -= 1u64
+        if op_writes_reg(f, block.insts[i].op, reg) {
+            match block.insts[i].op {
+                .BufLen { source: .Place { place }, .. } => return place == want,
+                .Copy { src, .. } => return reg_is_buf_len_before(f, bi, i, src, want, depth + 1u64),
+                .LoadPlace { place, .. } => return slot_store_is_buf_len_before(f, bi, i, place, want, depth + 1u64),
+                _ => return false,
+            }
+        }
+    }
+    false
+}
+
+priv fn slot_store_is_buf_len_before(f: compiler.BirFunction, bi: u64, before: u64, place: compiler.BirPlace, want: compiler.BirPlace, depth: u64) -> bool {
+    if depth > 16u64 { return false }
+    let block = f.blocks[bi]
+    let i = before
+    while i > 0u64 {
+        i -= 1u64
+        match block.insts[i].op {
+            .StorePlace { place: p, src } => if p == place {
+                return reg_is_buf_len_before(f, bi, i, src, want, depth + 1u64)
+            },
+            _ => (),
+        }
+    }
+    false
+}
+
+/// True when a callee's returned mutable slice is the whole buffer of its origin place: bounds
+/// start at 0 and end at that place's length, so a sync can copy the full temporary back.
+priv fn mut_slice_bounds_whole(cf: compiler.BirFunction, bi: u64, origin: MutSliceOrigin) -> bool {
+    let before: u64 = cf.blocks[bi].insts.len()
+    match origin.start {
+        .None => match origin.end {
+            .None => true,
+            _ => false,
+        },
+        .Some(s) => match origin.end {
+            .Some(e) => {
+                match reg_const_u64_before(cf, bi, before, s, 0u64) {
+                    .Some(v) => if v != 0u64 { return false },
+                    .None => return false,
+                }
+                reg_is_buf_len_before(cf, bi, before, e, origin.place, 0u64)
+            },
+            .None => false,
+        },
+    }
+}
+
+/// Maps a place expressed relative to a callee's slots onto the caller argument place for the
+/// matching parameter. Only mutable (`Inout`) by-place arguments are mapped.
+priv fn map_callee_place(cf: compiler.BirFunction, args: Vec<compiler.BirCallArg>, p: compiler.BirPlace) -> Option<compiler.BirPlace> {
+    for i in 0..cf.params.len() {
+        if cf.params[i].slot == p.root {
+            let .ByPlace { place, convention } = args[i] else { return .None }
+            if !(convention is .Inout) { return .None }
+            let mapped: compiler.BirPlace = place.clone()
+            for proj in p.projections {
+                mapped.projections.push(proj.clone())
+            }
+            return .Some(mapped)
+        }
+    }
+    .None
+}
+
+/// Follows a direct call whose callee returns a mutable slice of one of its parameters (for
+/// example `std.Vec.view_of_mut`) back to the caller's mutable place so the temporary owned
+/// slice can be synced back after the call. Returns None for partial or non-parameter results.
+priv fn call_mut_slice_origin(m: compiler.BirModule, callee: u32, args: Vec<compiler.BirCallArg>, depth: u64) -> Option<MutSliceOrigin> {
+    if depth > 16u64 { return .None }
+    let row = find_function_row(m, callee) ?? return .None
+    let cf = m.functions[row].function
+    let found = false
+    let mapped_place: compiler.BirPlace = compiler.BirPlace { root: 0u32, projections: [] }
+    for bi in 0..cf.blocks.len() {
+        match cf.blocks[bi].term {
+            .Return { value, .. } => {
+                let co = trace_mut_slice_origin(m.clone(), cf.clone(), bi, cf.blocks[bi].insts.len(), value, depth + 1u64) ?? return .None
+                if !mut_slice_bounds_whole(cf, bi, co.clone()) { return .None }
+                let mp = map_callee_place(cf, args.clone(), co.place.clone()) ?? return .None
+                if found {
+                    if mp != mapped_place { return .None }
+                } else {
+                    mapped_place = mp
+                    found = true
+                }
+            },
+            _ => (),
+        }
+    }
+    if !found { return .None }
+    .Some(MutSliceOrigin { place: mapped_place, start: .None, end: .None })
+}
+
 priv fn trace_mut_slice_origin(m: compiler.BirModule, f: compiler.BirFunction, bi: u64, before: u64, reg: u32, depth: u64 = 0u64) -> Option<MutSliceOrigin> {
     if depth > 16u64 { return .None }
     let block = f.blocks[bi]
@@ -1072,6 +1212,7 @@ priv fn trace_mut_slice_origin(m: compiler.BirModule, f: compiler.BirFunction, b
                     }
                 },
                 .BufSlice { place, start, end, .. } => return .Some(MutSliceOrigin { place: place.clone(), start: .Some(start), end: .Some(end) }),
+                .Call { callee, args, .. } => return call_mut_slice_origin(m, callee, args, depth + 1u64),
                 _ => return .None,
             }
         }
