@@ -628,7 +628,7 @@ priv fn bridge_return_expr(m: compiler.BirModule, sig: compiler.CSignature, dst_
 priv fn bridge_call(m: compiler.BirModule, f: compiler.BirFunction, sig: compiler.CSignature, args: Vec<compiler.BirCallArg>, item: str, dst_ty: u32 = 0u32) -> Option<str> fails { RustEmitError } {
     if !bridge_symbol(sig.symbol) { return .None }
     if !(sig.kind is .Plain) || sig.callbacks.len() != 0 || sig.ctx_params.len() != 0
-        || sig.variadic_from is .Some || sig.errno || sig.target_mask != 255 { return .None }
+        || sig.variadic_from is .Some || sig.errno || sig.target_mask != blood.TARGET_OS_ALL { return .None }
     if args.len() != sig.params.len() { return .None }
 
     let pre: Vec<str> = []

@@ -288,16 +288,30 @@ priv fn cell_is_mutbox_kinds(id: u32, base: u32, slot_kinds: Vec<CellKind>, reg_
     }
 }
 
+/// Whether a cell's generated Rust storage actually holds a Rust reference.
+/// Owned snapshots (Vec/Bytes/Text) and owned aggregates never borrow, so they
+/// need no borrow-clearing stores at block entry.
+priv fn cell_storage_borrows(m: compiler.BirModule, f: compiler.BirFunction, ty: u32, k: CellKind) -> bool {
+    if k is .SharedBox {
+        return !(own_shared_slices(m, f) && slice_elem_type(m, ty) is .Some)
+    }
+    if k is .MutBox {
+        return true
+    }
+    if k is .OwnedBox {
+        return is_closure_ty(m, ty)
+    }
+    false
+}
+
 priv fn live_has_borrowed(m: compiler.BirModule, f: compiler.BirFunction, live: Vec<u32>) -> bool {
     let base = f.slots.len().to_u32()
     for id in live {
-        let k = if id < base { slot_kind(m, f, id) } else { reg_kind(m, f, id - base) }
-        if k is .SharedBox || k is .MutBox { return true }
-        if k is .OwnedBox {
-            let ty = if id < base { f.slots[id.to_u64()].ty } else { f.reg_types[(id - base).to_u64()] }
-            if is_closure_ty(m, ty) || type_has_borrow(m, ty, 0u64) || (ty.to_u64() < m.types.len() && m.types[ty.to_u64()] is .Str) {
-                return true
-            }
+        if id < base {
+            if cell_storage_borrows(m, f, f.slots[id.to_u64()].ty, slot_kind(m, f, id)) { return true }
+        } else {
+            let j = (id - base).to_u64()
+            if j < f.reg_types.len() && cell_storage_borrows(m, f, f.reg_types[j], reg_kind(m, f, id - base)) { return true }
         }
     }
     false
@@ -323,14 +337,16 @@ priv fn compute_held(m: compiler.BirModule, f: compiler.BirFunction, live: LiveI
     for s in 0..kinds.slots.len() {
         let k = kinds.slots[s]
         slot_kinds.push(k)
-        slot_box.push(k is .SharedBox || k is .MutBox)
+        let ty = if s < f.slots.len() { f.slots[s].ty } else { 0u32 }
+        slot_box.push(cell_storage_borrows(m, f, ty, k))
     }
     let reg_kinds: Vec<CellKind> = []
     let reg_box: Vec<bool> = []
     for j in 0..kinds.regs.len() {
         let k = kinds.regs[j]
         reg_kinds.push(k)
-        reg_box.push(k is .SharedBox || k is .MutBox)
+        let ty = if j < f.reg_types.len() { f.reg_types[j] } else { 0u32 }
+        reg_box.push(cell_storage_borrows(m, f, ty, k))
     }
     let block_in: Vec<Vec<u32>> = Vec.filled<Vec<u32>>(n, [])
     let block_out: Vec<Vec<u32>> = Vec.filled<Vec<u32>>(n, [])
@@ -342,8 +358,7 @@ priv fn compute_held(m: compiler.BirModule, f: compiler.BirFunction, live: LiveI
     let entry_held: Vec<u32> = []
     for s in 0..f.slots.len() {
         if !f.params.any({ p => p.slot == s.to_u32() }) { continue }
-        let k = slot_kinds[s]
-        if k is .OwnedBox || k is .SharedBox || k is .MutBox { entry_held.push(s.to_u32()) }
+        if slot_box[s] { entry_held.push(s.to_u32()) }
     }
     let inst_live_borrowed: Vec<Vec<bool>> = []
     for bi in 0..n {
@@ -431,37 +446,29 @@ priv fn emit_borrow_clears(m: compiler.BirModule, f: compiler.BirFunction, live:
     // no live borrowed cell remains.
     let live_borrowed = false
     for id in live {
-        let k = if id < base { slot_kinds[id.to_u64()] } else { reg_kinds[(id - base).to_u64()] }
-        if k is .SharedBox || k is .MutBox { live_borrowed = true; break }
-        if k is .OwnedBox {
-            let ty = if id < base { f.slots[id.to_u64()].ty } else { f.reg_types[(id - base).to_u64()] }
-            if is_closure_ty(m, ty) || type_has_borrow(m, ty, 0u64) || (ty.to_u64() < m.types.len() && m.types[ty.to_u64()] is .Str) {
-                live_borrowed = true; break
-            }
+        if id < base {
+            if cell_storage_borrows(m, f, f.slots[id.to_u64()].ty, slot_kinds[id.to_u64()]) { live_borrowed = true; break }
+        } else {
+            let j = (id - base).to_u64()
+            if j < f.reg_types.len() && cell_storage_borrows(m, f, f.reg_types[j], reg_kinds[j]) { live_borrowed = true; break }
         }
     }
     for i in 0..f.slots.len() {
         let k = slot_kinds[i]
-        let owned_borrowing = k is .OwnedBox
-            && (is_closure_ty(m, f.slots[i].ty) || type_has_borrow(m, f.slots[i].ty, 0u64) || (f.slots[i].ty.to_u64() < m.types.len() && m.types[f.slots[i].ty.to_u64()] is .Str))
-        let drop = (k is .SharedBox || k is .MutBox) || owned_borrowing
-        let owned_slice = k is .SharedBox && own_shared_slices(m, f) && slice_elem_type(m, f.slots[i].ty) is .Some
-        if drop && held.contains(i.to_u32()) && !live.contains(i.to_u32()) {
+        if !cell_storage_borrows(m, f, f.slots[i].ty, k) { continue }
+        if held.contains(i.to_u32()) && !live.contains(i.to_u32()) {
             if protected.contains(i.to_u32()) { continue }
-            if (k is .MutBox || owned_slice || owned_borrowing) && live_borrowed { continue }
+            if (k is .MutBox || k is .OwnedBox) && live_borrowed { continue }
             out.push("    slot$i = None;
 ")
         }
     }
     for j in 0..f.reg_types.len() {
         let k = reg_kinds[j]
-        let owned_borrowing = k is .OwnedBox
-            && (is_closure_ty(m, f.reg_types[j]) || type_has_borrow(m, f.reg_types[j], 0u64) || (f.reg_types[j].to_u64() < m.types.len() && m.types[f.reg_types[j].to_u64()] is .Str))
-        let drop = (k is .SharedBox || k is .MutBox) || owned_borrowing
-        let owned_slice = k is .SharedBox && own_shared_slices(m, f) && slice_elem_type(m, f.reg_types[j]) is .Some
-        if drop && held.contains(base + j.to_u32()) && !live.contains(base + j.to_u32()) {
+        if !cell_storage_borrows(m, f, f.reg_types[j], k) { continue }
+        if held.contains(base + j.to_u32()) && !live.contains(base + j.to_u32()) {
             if protected.contains(base + j.to_u32()) { continue }
-            if (k is .MutBox || owned_slice || owned_borrowing) && live_borrowed { continue }
+            if (k is .MutBox || k is .OwnedBox) && live_borrowed { continue }
             out.push("    r$j = None;
 ")
         }

@@ -439,14 +439,21 @@ one branch do not poison the returned borrow.
   Rust struct crosses the native ABI.
 - **Borrowed values in aggregates and region addresses:** tuples, structs and enums whose
   fields carry borrowed slices or views (such as `Option<[u8]>` from
-  `std.path.OsPath.file_name_in`) get a generated `<'a>` lifetime parameter and borrowed field
-  storage (`Option<&'a [u8]>`). Returned borrowed aggregates derive their lifetime from BIR
-  origins. Shared slice views in functions whose return carries no borrowed data use owned
-  snapshot storage (`Vec<T>`) so Rust borrow scopes remain valid across state-machine arms.
-  Raw host pointers are still not values: `AT_PLATFORM`, `RawCPath`, `CNameStack256` and
-  `std.bytes.Bytes` path headers are served through checked region keys and offsets, never host
-  pointers. Library-backed Vein/Artery calls go through the audited native bridge described in
-  the host boundary section; symbols outside that allowlist remain explicit refusals.
+  `std.path.OsPath.file_name_in`) own every field: slices become `Vec<T>`/`Bytes`, strings
+  become `Text`, and views of aggregates become owned aggregates. Generated aggregate types
+  therefore carry no lifetime parameter, and a returned parser value never keeps a mutable
+  borrow of its parser alive. Borrowed `str` locals in functions that return borrowed data
+  stay borrowed (`Option<&str>`) when they are never mutated and are only assigned from
+  borrowed text. Calls that mutate an aggregate while reading an overlapping place snapshot
+  the read value first, while disjoint field borrows stay direct. Jumps to return-only
+  forwarding blocks are emitted as early returns so each borrowed return is produced on a
+  terminating path. Shared slice views in functions whose return carries no borrowed data use
+  owned snapshot storage (`Vec<T>`), and borrow-clearing stores are emitted only for cells
+  whose generated Rust storage actually holds a reference. Raw host pointers are still not
+  values: `AT_PLATFORM`, `RawCPath`, `CNameStack256` and `std.bytes.Bytes` path headers
+  are served through checked region keys and offsets, never host pointers. Library-backed
+  Vein/Artery calls go through the audited native bridge described in the host boundary
+  section; symbols outside that allowlist remain explicit refusals.
 - **Strict ownership lowering:** implicit copies of owned values, moves from borrowed
   places, mutation through shared borrows, and owned stores from arbitrary borrowed views
   are refused rather than silently cloned. Borrowed text copied into an owned `str`

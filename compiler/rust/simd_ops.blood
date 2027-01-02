@@ -303,7 +303,9 @@ priv fn lane_op_value_expr(m: compiler.BirModule, item: str, f: compiler.BirFunc
             code.push("]); } __blood_o }")
             code
         },
-        .Load | .LoadSlice | .Store | .StoreSlice => fail RustEmitError.Unsupported { item: item.clone(), message: "lane op shape" },
+        .Load | .LoadSlice | .Store | .StoreSlice
+        | .MulQ15 | .WrappingMulQ15 | .MulQ15Add | .MulQ15Sub | .SatUsMadd | .Permute | .AesRound | .Permute2 | .Expand
+        => fail RustEmitError.Unsupported { item: item.clone(), message: "lane op shape" },
     }
 }
 

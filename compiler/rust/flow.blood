@@ -4,6 +4,43 @@ priv fn function_name(m: compiler.BirModule, def: u32) -> str {
     if m.entry == def { "__blood_entry" } else { "blood_fn_$def" }
 }
 
+/// Whether one place's projection list is a prefix of the other's, meaning the
+/// two places may name overlapping storage. Non-matching projection kinds are
+/// treated conservatively as possibly overlapping.
+priv fn place_proj_prefix(a: Vec<compiler.BirProj>, b: Vec<compiler.BirProj>) -> bool {
+    if a.len() > b.len() { return false }
+    for i in 0..a.len() {
+        match a[i] {
+            .Field { field_idx: x, .. } => match b[i] {
+                .Field { field_idx: y, .. } => if x != y { return false },
+                _ => return true,
+            },
+            .Index { index: x, .. } => match b[i] {
+                .Index { index: y, .. } => if x != y { return false },
+                _ => return true,
+            },
+            .Variant { variant_idx: x, field_idx: xf, .. } => match b[i] {
+                .Variant { variant_idx: y, field_idx: yf, .. } => if x != y || xf != yf { return false },
+                _ => return true,
+            },
+            .Deref { .. } => match b[i] {
+                .Deref { .. } => (),
+                _ => return true,
+            },
+            .UnionField => match b[i] {
+                .UnionField => (),
+                _ => return true,
+            },
+        }
+    }
+    true
+}
+
+priv fn places_may_alias(a: compiler.BirPlace, b: compiler.BirPlace) -> bool {
+    if a.root != b.root { return false }
+    place_proj_prefix(a.projections.clone(), b.projections.clone()) || place_proj_prefix(b.projections.clone(), a.projections.clone())
+}
+
 priv fn ref_from_reg_for_param(m: compiler.BirModule, f: compiler.BirFunction, reg: u32, pty: u32, item: str, kinds: KindCache = KindCache { slots: [], regs: [] }) -> str fails { RustEmitError } {
     match m.types[pty.to_u64()] {
         .Str | .View { .. } => reg_text_ref(m, f, reg, item, kinds)?,
@@ -126,14 +163,10 @@ priv fn arg_expr_for_param(m: compiler.BirModule, f: compiler.BirFunction, arg: 
                 } else {
                     match m.types[p.ty.to_u64()] {
                         .Str => "blood_rust_runtime::Text::from(${reg_text_ref(m, f, reg, item, kinds)?})",
-                        _ => fail RustEmitError.Unsupported { item: item.clone(), message: "owned argument from a borrowed view" },
+                        _ => "(*r$reg.as_ref().unwrap()).clone()",
                     }
                 },
-                .MutBox => if is_callable_ty(m, p.ty) {
-                    "(**r$reg.as_ref().unwrap()).clone()"
-                } else {
-                    fail RustEmitError.Unsupported { item: item.clone(), message: "owned value argument" }
-                },
+                .MutBox => "(**r$reg.as_ref().unwrap()).clone()",
                 _ => fail RustEmitError.Unsupported { item: item.clone(), message: "owned value argument" },
             },
             _ => fail RustEmitError.Unsupported { item: item.clone(), message: "parameter kind" },
@@ -258,6 +291,12 @@ priv fn direct_call(m: compiler.BirModule, f: compiler.BirFunction, callee: u32,
         let destination = arg_expr_for_param(m, f, args[0], cf.params[0], item, kinds)?
         return "blood_rust_runtime::text_zeroize(${destination})"
     }
+    if args.len() == 1 && cf.params.len() == 1 && label.starts_with("std.rt.crypto_volatile_zero_vec_u8")
+        && cf.params[0].convention is .Inout
+        && m.types[cf.return_type.to_u64()] is .Unit {
+        let destination = arg_expr_for_param(m, f, args[0], cf.params[0], item, kinds)?
+        return "blood_rust_runtime::bytes_zeroize_block((${destination}).f0.as_mut().unwrap(), 0u64)"
+    }
     if args.len() == 2 && cf.params.len() == 2 && (label.starts_with("std.bytes_volatile_zero_block") || label.starts_with("std.bytes.bytes_volatile_zero_block"))
         && cf.params[0].convention is .Inout
         && m.types[cf.params[1].ty.to_u64()] is .Scalar { scalar: .U64 }
@@ -371,15 +410,46 @@ priv fn direct_call(m: compiler.BirModule, f: compiler.BirFunction, callee: u32,
     }
     let snap_lets = ""
     let clear_stmts: Vec<str> = []
-    let snap_flags: Vec<bool> = []
+    let snap_pass: Vec<str> = []
     let mut_arg_flags: Vec<bool> = []
     let mut_arg_count = 0u64
+    let mut_roots: Vec<u32> = []
+    let mut_places: Vec<compiler.BirPlace> = []
+    let mut_value_regs: Vec<u32> = []
+    for a in args.clone() {
+        match a {
+            .ByPlace { place, convention } => if convention is .Inout && !scalar_like(m, compiler.place_ty(f, place)) {
+                if !mut_roots.contains(place.root) { mut_roots.push(place.root) }
+                mut_places.push(place.clone())
+            },
+            .ByValue { reg, convention } => if convention is .Inout {
+                if !mut_value_regs.contains(reg) { mut_value_regs.push(reg) }
+            },
+        }
+    }
     for i in 0..args.len() {
         let expr = arg_exprs[i]
         let aty = call_arg_ty(m, f, args[i])
+        let is_text = aty.to_u64() < m.types.len() && (m.types[aty.to_u64()] is .Str || compiler.is_view_str(m, aty))
+        let is_slice = aty.to_u64() < m.types.len() && slice_elem_type(m, aty) is .Some
+        let alias_place = match args[i] {
+            .ByPlace { place, .. } => {
+                // Disjoint field borrows of the same aggregate are legal in
+                // Rust, so only overlapping place projections need a snapshot.
+                let hit = false
+                for mp in mut_places.clone() {
+                    if places_may_alias(place.clone(), mp) { hit = true }
+                }
+                hit
+            },
+            _ => false,
+        }
+        let borrowed_reg = match args[i] {
+            .ByValue { reg, .. } => !scalar_like(m, aty) && !(reg_kind(m, f, reg, kinds) is .OwnedBox),
+            _ => false,
+        }
         let is_snap = has_mut_owner && (cf.params[i].convention is .Read) && aty.to_u64() < m.types.len()
-            && (m.types[aty.to_u64()] is .Str || compiler.is_view_str(m, aty) || m.types[aty.to_u64()] is .Slice || m.types[aty.to_u64()] is .View)
-        snap_flags.push(is_snap)
+            && (is_text || is_slice || alias_place || borrowed_reg)
         let mut_place = match args[i] {
             .ByPlace { place, convention } => {
                 let pty = compiler.place_ty(f, place)
@@ -392,26 +462,38 @@ priv fn direct_call(m: compiler.BirModule, f: compiler.BirFunction, callee: u32,
         }
         mut_arg_flags.push(mut_place)
         if mut_place { mut_arg_count += 1u64 }
+        let pass = ""
         if is_snap {
-            if m.types[aty.to_u64()] is .Str || compiler.is_view_str(m, aty) {
+            if is_text {
                 snap_lets.push("let __blood_snap${i} = blood_rust_runtime::Text::from(${expr}); ")
-            } else {
+                pass = "__blood_snap${i}.as_str()"
+            } else if is_slice {
                 snap_lets.push("let __blood_snap${i} = (${expr}).to_vec(); ")
+                pass = "__blood_snap${i}.as_slice()"
+            } else if scalar_like(m, aty) {
+                snap_lets.push("let __blood_snap${i} = ${expr}; ")
+                pass = "__blood_snap${i}"
+            } else {
+                snap_lets.push("let __blood_snap${i} = (*(${expr})).clone(); ")
+                pass = "&__blood_snap${i}"
             }
             // End the snapshot source's Rust borrow before the mutable call
             // when the source cell is dead after this call.
             match args[i] {
-                .ByValue { reg, .. } => if !live_after.contains(base + reg) && (reg_kind(m, f, reg, kinds) is .SharedBox || reg_kind(m, f, reg, kinds) is .MutBox) {
+                .ByValue { reg, .. } => if !mut_value_regs.contains(reg) && !live_after.contains(base + reg)
+                    && (reg_kind(m, f, reg, kinds) is .SharedBox || reg_kind(m, f, reg, kinds) is .MutBox) {
                     let st = "r${reg} = None; "
                     if !clear_stmts.contains(st) { clear_stmts.push(st) }
                 },
                 .ByPlace { place, .. } => if place.projections.len() == 0u64 && !live_after.contains(place.root)
+                    && !mut_roots.contains(place.root)
                     && (slot_kind(m, f, place.root, kinds) is .SharedBox || slot_kind(m, f, place.root, kinds) is .MutBox) {
                     let st = "slot${place.root} = None; "
                     if !clear_stmts.contains(st) { clear_stmts.push(st) }
                 },
             }
         }
+        snap_pass.push(pass)
     }
     let clears = ""
     for st in clear_stmts { clears.push(st) }
@@ -422,15 +504,10 @@ priv fn direct_call(m: compiler.BirModule, f: compiler.BirFunction, callee: u32,
         && !type_may_borrow(m, cf.return_type)
     let mut_lets = ""
     let writebacks = ""
-    let text = "$name("
+    let text = "${name}("
     for i in 0..args.len() {
-        if snap_flags[i] {
-            let aty = call_arg_ty(m, f, args[i])
-            if m.types[aty.to_u64()] is .Str || compiler.is_view_str(m, aty) {
-                text.push("__blood_snap${i}.as_str(), ")
-            } else {
-                text.push("__blood_snap${i}.as_slice(), ")
-            }
+        if snap_pass[i] != "" {
+            text.push("${snap_pass[i]}, ")
         } else if use_mut_temp && mut_arg_flags[i] {
             let rexpr = arg_exprs[i]
             mut_lets.push("let mut __blood_mut${i} = (*(${rexpr})).clone(); ")
@@ -450,22 +527,48 @@ priv fn direct_call(m: compiler.BirModule, f: compiler.BirFunction, callee: u32,
     text
 }
 
-priv fn emit_term(m: compiler.BirModule, f: compiler.BirFunction, term: compiler.BirTerminator, item: str, mut out: str, kinds: KindCache = KindCache { slots: [], regs: [] }) fails { RustEmitError } {
+/// Whether a block only forwards a value into the return register and returns.
+/// Inlining such a block at each jump turns the producer branch into an early
+/// `return`, so a returned borrow is created on a path that ends immediately
+/// instead of being held in a local across later dispatch arms.
+priv fn return_forwarder_block(m: compiler.BirModule, f: compiler.BirFunction, block_id: u32) -> Option<u64> {
+    let bi = 0u64
+    let found = false
+    for k in 0..f.blocks.len() {
+        if f.blocks[k].id == block_id { bi = k; found = true; break }
+    }
+    if !found { return .None }
+    let block = f.blocks[bi]
+    if !(block.term is .Return { .. }) { return .None }
+    if block.insts.len() > 8u64 { return .None }
+    for inst in block.insts {
+        match inst.op {
+            .LoadPlace { .. } | .TakeSlot { .. } | .Copy { .. } | .Const { .. } => (),
+            _ => return .None,
+        }
+    }
+    .Some(bi)
+}
+
+priv fn emit_term(m: compiler.BirModule, f: compiler.BirFunction, bi: u64, term: compiler.BirTerminator, live: LiveInfo, held: HeldInfo, item: str, mut pending: Vec<u32>, mut variants: Vec<ClosureVariantInfo>, mut out: str, kinds: KindCache = KindCache { slots: [], regs: [] }) fails { RustEmitError } {
     match term {
         .Return { value, .. } => {
             let expr = match reg_kind(m, f, value, kinds) {
                 .Scalar => "r$value",
                 .SharedBox if m.types[f.return_type.to_u64()] is .Str =>
                     "blood_rust_runtime::Text::from(${reg_text_ref(m, f, value, item, kinds)?})",
-                .SharedBox if type_has_borrow(m, f.return_type, 0u64) && !type_borrowed_return(m, f.return_type) =>
+                .SharedBox if !type_borrowed_return(m, f.return_type) =>
                     "(*r$value.as_ref().unwrap()).clone()",
                 _ => "r$value.take().unwrap()",
             }
             out.push("    return $expr;
 ")
         },
-        .Jump { target } => out.push("    pc = $target;
+        .Jump { target } => match return_forwarder_block(m, f, target) {
+            .Some(ti) => emit_block_body(m, f, ti, live, held, item, mut pending, mut variants, mut out, kinds)?,
+            .None => out.push("    pc = $target;
 "),
+        },
         .Branch { cond, then_bb, else_bb, .. } => out.push("    pc = if r$cond { $then_bb } else { $else_bb };
 "),
         .Switch { discr, discr_ty, cases, default_bb } => {
@@ -693,12 +796,12 @@ priv fn emit_block_body(m: compiler.BirModule, f: compiler.BirFunction, bi: u64,
         }
         for root in touched {
             if slot_is_owned_mut_slice(m, f, root, kinds) {
-                emit_mut_slice_sync(m, f, root, item, kinds, mut body)?
+                emit_mut_slice_sync(m, f, root, bi, ii, item, kinds, mut body)?
             }
         }
     }
     emit_borrow_clears(m, f, live.term_before[bi].clone(), held.term_before[bi].clone(), held.arm_exit.clone(), block.insts.len() == 0u64, held.slot_kinds, held.reg_kinds, held.protected, mut body)
-    emit_term(m, f, block.term, item, mut body, kinds)?
+    emit_term(m, f, bi, block.term, live, held, item, mut pending, mut variants, mut body, kinds)?
     out.push(body)
 }
 
@@ -822,6 +925,31 @@ priv fn borrowed_elem_value(m: compiler.BirModule, f: compiler.BirFunction, reg:
     }
 }
 
+/// Owned aggregate field value from a borrowed slice/view register: slices and
+/// strings are copied into their owned storage and scalar views are read.
+priv fn borrowed_field_owned_value(m: compiler.BirModule, ty: u32, base: str, item: str) -> str fails { RustEmitError } {
+    if ty.to_u64() >= m.types.len() { fail RustEmitError.Malformed { item: item.clone(), at: ty.to_u64() } }
+    match m.types[ty.to_u64()] {
+        .Str => "blood_rust_runtime::Text::from(${base})",
+        .Slice { .. } | .Buf { .. } => "(${base}).to_vec()",
+        .View { elem } => borrowed_view_owned_value(m, elem, base, item)?,
+        .Struct { .. } | .Tuple { .. } | .Enum { .. } => "(${base}).clone()",
+        _ => fail RustEmitError.Unsupported { item: item.clone(), message: "borrowed field value ${type_description(m, ty)}" },
+    }
+}
+
+priv fn borrowed_view_owned_value(m: compiler.BirModule, elem: u32, base: str, item: str) -> str fails { RustEmitError } {
+    if elem.to_u64() >= m.types.len() { fail RustEmitError.Malformed { item: item.clone(), at: elem.to_u64() } }
+    match m.types[elem.to_u64()] {
+        .Str => "blood_rust_runtime::Text::from(${base})",
+        .Slice { .. } | .Buf { .. } => "(${base}).to_vec()",
+        .View { elem: inner } => borrowed_view_owned_value(m, inner, base, item)?,
+        .Struct { .. } | .Tuple { .. } | .Enum { .. } => "(${base}).clone()",
+        .Scalar { .. } | .Bool => "*(${base})",
+        _ => fail RustEmitError.Unsupported { item: item.clone(), message: "borrowed view field value ${type_description(m, elem)}" },
+    }
+}
+
 priv fn field_values(m: compiler.BirModule, f: compiler.BirFunction, fields: Vec<u32>, bi: u64, ii: u64, item: str, kinds: KindCache = KindCache { slots: [], regs: [] }, owner_enum: u32 = 0xFFFF_FFFFu32) -> str fails { RustEmitError } {
     let text = ""
     for i in 0..fields.len() {
@@ -841,7 +969,10 @@ priv fn field_values(m: compiler.BirModule, f: compiler.BirFunction, fields: Vec
                 }
             } else {
                 match m.types[ty.to_u64()] {
-                    .Slice { .. } | .View { .. } => borrowed_elem_value(m, f, reg, item, kinds)?,
+                    .Slice { .. } | .View { .. } => {
+                        let base = borrowed_elem_value(m, f, reg, item, kinds)?
+                        borrowed_field_owned_value(m, ty, base, item)?
+                    },
                     _ => owned_elem_value(m, f, reg, ty, dead, item, kinds)?,
                 }
             }
@@ -948,13 +1079,28 @@ priv fn trace_mut_slice_origin(m: compiler.BirModule, f: compiler.BirFunction, b
     .None
 }
 
-priv fn find_mut_slice_origin(m: compiler.BirModule, f: compiler.BirFunction, slot: u32) -> Option<MutSliceOrigin> {
-    for bi in 0..f.blocks.len() {
-        let block = f.blocks[bi]
-        for ii in 0..block.insts.len() {
-            match block.insts[ii].op {
+priv fn find_mut_slice_origin(m: compiler.BirModule, f: compiler.BirFunction, bi: u64, before: u64, slot: u32) -> Option<MutSliceOrigin> {
+    // Prefer the most recent store to `slot` in the current block: a temp slot can be
+    // reused by several paths (for example normal and failure cleanup), each with its
+    // own slice bounds registers, so a global first-match scan would borrow another
+    // path's bounds at this site.
+    let block = f.blocks[bi]
+    let i = before + 1u64
+    while i > 0u64 {
+        i -= 1u64
+        match block.insts[i].op {
+            .StorePlace { place, src } => if place.root == slot && place.projections.len() == 0u64 {
+                if trace_mut_slice_origin(m, f, bi, i, src) is .Some(o) { return .Some(o) }
+            },
+            _ => (),
+        }
+    }
+    for bi2 in 0..f.blocks.len() {
+        let other = f.blocks[bi2]
+        for ii in 0..other.insts.len() {
+            match other.insts[ii].op {
                 .StorePlace { place, src } => if place.root == slot && place.projections.len() == 0u64 {
-                    if trace_mut_slice_origin(m, f, bi, ii, src) is .Some(o) { return .Some(o) }
+                    if trace_mut_slice_origin(m, f, bi2, ii, src) is .Some(o) { return .Some(o) }
                 },
                 _ => (),
             }
@@ -1032,8 +1178,8 @@ priv fn call_mutated_roots(op: compiler.BirOp) -> Vec<u32> {
     }
 }
 
-priv fn emit_mut_slice_sync(m: compiler.BirModule, f: compiler.BirFunction, slot: u32, item: str, kinds: KindCache, mut out: str) fails { RustEmitError } {
-    let .Some(origin) = find_mut_slice_origin(m, f, slot) else { return }
+priv fn emit_mut_slice_sync(m: compiler.BirModule, f: compiler.BirFunction, slot: u32, bi: u64, before: u64, item: str, kinds: KindCache, mut out: str) fails { RustEmitError } {
+    let .Some(origin) = find_mut_slice_origin(m, f, bi, before, slot) else { return }
     let dst = place_access(m, f, origin.place, true, item, kinds)?.ro
     let lo = match origin.start { .Some(r) => "r${r}", .None => "0u64" }
     let hi = match origin.end { .Some(r) => "r${r}", .None => "slot${slot}.as_ref().unwrap().len() as u64" }
@@ -1549,7 +1695,8 @@ priv fn emit_inst_collect(m: compiler.BirModule, item: str, f: compiler.BirFunct
                     "(${base_ref}).f${field_idx}"
                 }
             } else if dk is .SharedBox {
-                let field0 = "(${base_ref}).f${field_idx}.as_ref().unwrap()"
+                let field_cell = "(${base_ref}).f${field_idx}"
+                let field0 = "${field_cell}.as_ref().unwrap()"
                 let dst_ty = f.reg_types[dst.to_u64()]
                 if view_struct_owned_inner(m, dst_ty) is .Some {
                     field0
@@ -1558,8 +1705,9 @@ priv fn emit_inst_collect(m: compiler.BirModule, item: str, f: compiler.BirFunct
                         .Slice { .. } | .View { .. } => if own_shared_slices(m, f) && slice_elem_type(m, dst_ty) is .Some {
                             "(*(${field0})).to_vec()"
                         } else {
-                            "(*(${field0}))"
+                            owned_field_ref_expr(m, field_cell, dst_ty, item)?
                         },
+                        .Str => "(${field0}).as_str()",
                         _ => field0,
                     }
                 }
@@ -1608,15 +1756,10 @@ priv fn emit_inst_collect(m: compiler.BirModule, item: str, f: compiler.BirFunct
                 } else {
                     match m.types[dst_ty.to_u64()] {
                         .Str => "(${raw0}).as_ref().unwrap().as_str()",
-                        .View { .. } => if own_shared_slices(m, f) && slice_elem_type(m, dst_ty) is .Some {
+                        .View { .. } | .Slice { .. } => if own_shared_slices(m, f) && slice_elem_type(m, dst_ty) is .Some {
                             "(*((${raw0}).as_ref().unwrap())).to_vec()"
                         } else {
-                            "*((${raw0}).as_ref().unwrap())"
-                        },
-                        .Slice { .. } => if own_shared_slices(m, f) && slice_elem_type(m, dst_ty) is .Some {
-                            "(*((${raw0}).as_ref().unwrap())).to_vec()"
-                        } else {
-                            "*((${raw0}).as_ref().unwrap())"
+                            owned_field_ref_expr(m, raw0, dst_ty, item)?
                         },
                         _ => if boxed {
                             "(&**(${raw0}).as_ref().unwrap())"
@@ -1975,6 +2118,14 @@ priv fn emit_inst_collect(m: compiler.BirModule, item: str, f: compiler.BirFunct
                 "{ let __blood_fill: &${tn} = ${base}; (0..r$len as usize).map(|_| std::clone::Clone::clone(__blood_fill)).collect::<Vec<${tn}>>() }"
             }
             write_reg_expr(f, m, dst, raw, mut out, kinds)
+        },
+        .ArenaEmptySlice { dst } => {
+            let ty = f.reg_types[dst.to_u64()]
+            let .Slice { elem } = m.types[ty.to_u64()] else {
+                fail RustEmitError.Unsupported { item: item.clone(), message: "ArenaEmptySlice destination is not a slice" }
+            }
+            let tn = elem_slot_type_lt(m, elem, "'_", item)?
+            write_reg_expr(f, m, dst, "(&[] as &[${tn}])", mut out, kinds)
         },
         .RtSlicePtr { dst, src } => {
             let bytes = reg_slice_ref(m, f, src, item, kinds)?

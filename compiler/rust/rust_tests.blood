@@ -431,7 +431,7 @@ test "rust emit: C string host shims bind borrowed handles" {
         symbol: "artery_sys_unlink", kind: .Plain, errno: false,
         ret: .Int { scalar: .I32 },
         params: [.Handle { nullable: false }],
-        variadic_from: .None, callbacks: [], target_mask: 255,
+        variadic_from: .None, callbacks: [], target_mask: blood.TARGET_OS_ALL,
     }
     let unlink_out = host_call(m, f, unlink_sig, [compiler.BirCallArg.ByPlace { place: p0.clone(), convention: .Read }], "t")?
     let .Some(unlink_expr) = unlink_out else { assert false; return }
@@ -441,7 +441,7 @@ test "rust emit: C string host shims bind borrowed handles" {
         symbol: "artery_sys_unix_listen", kind: .Plain, errno: false,
         ret: .Int { scalar: .I32 },
         params: [.Handle { nullable: false }, .Int { scalar: .I32 }, .Int { scalar: .I32 }],
-        variadic_from: .None, callbacks: [], target_mask: 255,
+        variadic_from: .None, callbacks: [], target_mask: blood.TARGET_OS_ALL,
     }
     let listen_out = host_call(m, f, listen_sig, [
         compiler.BirCallArg.ByPlace { place: p0.clone(), convention: .Read },
@@ -454,7 +454,7 @@ test "rust emit: C string host shims bind borrowed handles" {
         symbol: "artery_sys_inotify_add_watch", kind: .Plain, errno: false,
         ret: .Int { scalar: .I32 },
         params: [.Int { scalar: .I32 }, .Handle { nullable: false }],
-        variadic_from: .None, callbacks: [], target_mask: 255,
+        variadic_from: .None, callbacks: [], target_mask: blood.TARGET_OS_ALL,
     }
     let watch_out = host_call(m, f, watch_sig, [
         compiler.BirCallArg.ByValue { reg: 0u32, convention: .Read },
@@ -471,7 +471,7 @@ test "rust emit: C string host shims bind borrowed handles" {
             .Int { scalar: .I32 },
             .Handle { nullable: false }, .Handle { nullable: false },
         ],
-        variadic_from: .None, callbacks: [], target_mask: 255,
+        variadic_from: .None, callbacks: [], target_mask: blood.TARGET_OS_ALL,
     }
     let env_out = host_call(m, f, env_sig, [
         compiler.BirCallArg.ByPlace { place: compiler.BirPlace { root: 0u32, projections: [] }, convention: .Read },
@@ -669,7 +669,7 @@ test "rust emit: target-int C host shim reads the size word" {
             .SlicePtr { writable: false, nullable: false },
             .TargetInt { kind: .Size, signed: false },
         ],
-        variadic_from: .None, callbacks: [], target_mask: 255,
+        variadic_from: .None, callbacks: [], target_mask: blood.TARGET_OS_ALL,
     }
     let args: Vec<compiler.BirCallArg> = [
         compiler.BirCallArg.ByPlace { place: compiler.BirPlace { root: 0u32, projections: [] }, convention: .Read },
@@ -707,7 +707,7 @@ test "rust emit: native bridge lowering stays inside the safe host wrapper" {
         symbol: "vein_wl_obj_client", kind: .Plain, errno: false,
         ret: .Int { scalar: .U64 },
         params: [.Int { scalar: .U64 }],
-        variadic_from: .None, callbacks: [], target_mask: 255,
+        variadic_from: .None, callbacks: [], target_mask: blood.TARGET_OS_ALL,
     }
     let ret_check = bridge_return_expr(m, sig, 0u32, "t")?
     assert ret_check is .Some
@@ -1056,7 +1056,44 @@ test "rust emit: unresolved needs and wired evidence are refused" {
     }
     }
 
-    test "rust emit: borrowed slices inside aggregates keep a lifetime parameter" {
+        test "rust emit: borrowed text slots stay borrowed in borrowing functions" {
+    let m = compiler.empty_module()
+    m.entry = 7u32
+    m.types = [.Unit, .Str, .View { elem: 1u32 }]
+    let place0 = compiler.BirPlace { root: 0u32, projections: [] }
+    let place1 = compiler.BirPlace { root: 1u32, projections: [] }
+    let insts: Vec<compiler.BirInst> = [
+    compiler.BirInst { origin: .None, ownership: .None, op: compiler.BirOp.LoadPlace { dst: 0u32, place: place0 }, body_start: 0u64, body_len: 0u64 },
+    compiler.BirInst { origin: .None, ownership: .None, op: compiler.BirOp.StorePlace { place: place1.clone(), src: 0u32 }, body_start: 0u64, body_len: 0u64 },
+    compiler.BirInst { origin: .None, ownership: .None, op: compiler.BirOp.LoadPlace { dst: 1u32, place: place1.clone() }, body_start: 0u64, body_len: 0u64 },
+    ]
+    let own = compiler.FnOwnership {
+    regs: [compiler.RcFlags { borrowed: true, needs_zero: false }, compiler.RcFlags { borrowed: true, needs_zero: false }],
+    slots: [compiler.RcFlags { borrowed: false, needs_zero: false }, compiler.RcFlags { borrowed: true, needs_zero: false }],
+    blocks: [],
+    }
+    let f = compiler.BirFunction {
+    counted: .Some(own), def: 0, always_inline: false, budget: .None, overflow: .None,
+    params: [compiler.BirParam { name: "key", slot: 0u32, ty: 1u32, convention: .Read }],
+    return_type: 2u32,
+    slots: [
+    compiler.BirSlot { id: 0u32, name: "key", ty: 1u32, kind: .ParamBorrow },
+    compiler.BirSlot { id: 1u32, name: "copy", ty: 1u32, kind: .Local },
+    ],
+    reg_types: [1u32, 1u32], uses_arena: false, fails: .None, wired: [], needs: [], call_caps: [],
+    blocks: [compiler.BirBlock { id: 0u32, label: "b", insts, term: .Return { value: 1u32, origin: .None }, loop_origin: .None }],
+    }
+    assert slot_kind(m, f, 1u32) is CellKind.SharedBox
+    let out = ""
+    let pending: Vec<u32> = []
+    let types: Vec<u32> = []
+    emit_function(m, f, mut types, mut pending, mut out)?
+    assert out.contains("let mut slot1: Option<&str> = None;")
+    assert out.contains("fn blood_fn_0<'a>(arg0: &'a str, ) -> &'a str {")
+    assert !out.contains("Option<blood_rust_runtime::Text>")
+}
+
+    test "rust emit: borrowed slices inside aggregates are stored as owned copies" {
     let src = "namespace rp;
     enum MaybeBytes { None, Some { value: [u8] } }
     fn leaf(a: [u8]) -> MaybeBytes {
@@ -1074,10 +1111,11 @@ test "rust emit: unresolved needs and wired evidence are refused" {
     let target = blood.drive_core.host_target_triple()
     let prog = close_sample([("src/main.blood", src)], "rp.main", target)?
     let text = emit_rust_source(prog)?
-    assert text.contains("f0: Option<&'a [u8]>")
+    assert text.contains("f0: Option<blood_rust_runtime::Bytes>")
     assert text.contains("enum E")
     assert text.contains("-> E")
-    assert text.contains("<'a>")
+    assert !text.contains("f0: Option<&'a [u8]>")
+    assert text.contains("arg0: &'a [u8]")
     }
     }
 
@@ -1109,6 +1147,30 @@ test "rust emit: unresolved needs and wired evidence are refused" {
     let looped = ""
     emit_function(m, f, mut types, mut pending, mut looped)?
     assert looped.contains("loop { match pc {")
+    }
+
+        test "rust emit: jumps to pure return blocks become early returns" {
+    let m = compiler.empty_module()
+    m.types = [.Scalar { scalar: .U64 }]
+    let inst = compiler.BirInst {
+    origin: .None, ownership: .None,
+    op: .Const { dst: 0u32, value: compiler.BirLiteral.Scalar { scalar: compiler.BirScalar.U64, bits: 7u64 } },
+    body_start: 0, body_len: 0,
+    }
+    let f = compiler.BirFunction {
+    def: 0, always_inline: false, budget: .None, overflow: .None,
+    params: [], return_type: 0, slots: [], reg_types: [0u32], uses_arena: false,
+    fails: .None, wired: [], needs: [], call_caps: [],
+    blocks: [
+    compiler.BirBlock { id: 0, label: "a", insts: [], term: .Jump { target: 1 }, loop_origin: .None },
+    compiler.BirBlock { id: 1, label: "b", insts: [inst], term: .Return { value: 0, origin: .None }, loop_origin: .None },
+    ],
+    }
+    let out = ""
+    let pending: Vec<u32> = []
+    let types: Vec<u32> = []
+    emit_function(m, f, mut types, mut pending, mut out)?
+    assert out.contains("if pc == 0 {\n    r0 = 7u64;\n    return r0;\n    }")
     }
 
     test "rust emit: borrowed reads do not clone owners and moves consume" {

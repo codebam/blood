@@ -1,0 +1,10 @@
+// diff: expect-exit 42
+// A view returned from a text local copied from a parameter stays borrowed from the argument.
+priv fn leaf(key: str) -> view str {
+  let copy: str = key
+  copy[1..copy.len]
+}
+pub fn main() -> u8 {
+  let s = leaf("ab")
+  if s.len == 1u64 && s == "b" { 42 } else { 0 }
+}

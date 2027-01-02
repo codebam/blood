@@ -359,6 +359,23 @@ priv fn host_call(m: compiler.BirModule, f: compiler.BirFunction, sig: compiler.
         let .Some(len) = scalar_call_arg(m, f, args[2], compiler.BirScalar.U64, item)? else { return .None }
         return .Some("blood_rust_host::read_words_raw($fd, (${acc.ro}).f0.as_mut().unwrap(), $len)")
     }
+    if sig.symbol == "read" && !sig.errno && sig.ret is .Int { scalar: .I64 } && args.len() == 3
+        && sig.params[2] is .Int { scalar: .U64 } {
+        match raw_cpath_call_arg(m, f, args[1], item)? {
+            .Some(addr) => {
+                let .Some(fd) = i32_call_arg(m, f, args[0], item)? else { return .None }
+                let .Some(len) = scalar_call_arg(m, f, args[2], compiler.BirScalar.U64, item)? else { return .None }
+                return .Some("blood_rust_runtime::with_region_bytes_mut($addr, $len, |__blood_buf| blood_rust_host::read_bytes_raw($fd, __blood_buf))")
+            },
+            .None => (),
+        }
+        if sig.params[1] is .Int { scalar: .U64 } {
+            let .Some(fd) = i32_call_arg(m, f, args[0], item)? else { return .None }
+            let .Some(addr) = scalar_call_arg(m, f, args[1], compiler.BirScalar.U64, item)? else { return .None }
+            let .Some(len) = scalar_call_arg(m, f, args[2], compiler.BirScalar.U64, item)? else { return .None }
+            return .Some("blood_rust_runtime::with_region_bytes_mut($addr, $len, |__blood_buf| blood_rust_host::read_bytes_raw($fd, __blood_buf))")
+        }
+    }
     if sig.symbol == "pthread_self" && !sig.errno && sig.ret is .Int { scalar: .U64 } && args.len() == 0 {
         return .Some("blood_rust_runtime::current_tid()")
     }
@@ -419,13 +436,30 @@ priv fn host_call(m: compiler.BirModule, f: compiler.BirFunction, sig: compiler.
         let .Some(buf) = slice_call_arg(m, f, args[1], false, compiler.BirScalar.U8, item)? else { return .None }
         return .Some("blood_rust_host::write_fd_bytes($fd, $buf)")
     }
+    if sig.symbol == "write" && !sig.errno && sig.ret is .Int { scalar: .I64 } && args.len() == 3
+        && sig.params[2] is .Int { scalar: .U64 } {
+        match raw_cpath_call_arg(m, f, args[1], item)? {
+            .Some(addr) => {
+                let .Some(fd) = i32_call_arg(m, f, args[0], item)? else { return .None }
+                let .Some(len) = scalar_call_arg(m, f, args[2], compiler.BirScalar.U64, item)? else { return .None }
+                return .Some("blood_rust_runtime::with_region_bytes($addr, $len, |__blood_buf| blood_rust_host::write_fd_bytes($fd, __blood_buf))")
+            },
+            .None => (),
+        }
+        if sig.params[1] is .Int { scalar: .U64 } {
+            let .Some(fd) = i32_call_arg(m, f, args[0], item)? else { return .None }
+            let .Some(addr) = scalar_call_arg(m, f, args[1], compiler.BirScalar.U64, item)? else { return .None }
+            let .Some(len) = scalar_call_arg(m, f, args[2], compiler.BirScalar.U64, item)? else { return .None }
+            return .Some("blood_rust_runtime::with_region_bytes($addr, $len, |__blood_buf| blood_rust_host::write_fd_bytes($fd, __blood_buf))")
+        }
+    }
     if sig.symbol == "nanosleep" && !sig.errno && sig.ret is .Int { scalar: .I32 } && args.len() == 2 {
         match timespec_call_arg(m, f, args[0], item)? {
             .Some(ts) => return .Some("blood_rust_host::nanosleep_sec_nsec(($ts).f0, ($ts).f1)"),
             .None => (),
         }
     }
-    if sig.errno || sig.target_mask != 255 { return stdio_call(m, f, sig, args, item)? }
+    if sig.errno || sig.target_mask != blood.TARGET_OS_ALL { return stdio_call(m, f, sig, args, item)? }
     if (item == "std.rt.rt_arg_span" || item == "std.rt.arg0_bytes") && sig.symbol == "strlen"
         && sig.ret is .Int { scalar: .U64 } && args.len() == 1 && sig.params[0] is .Handle { nullable: false } {
         let ty = call_arg_ty(m, f, args[0])
@@ -1123,7 +1157,7 @@ priv fn stdio_call(m: compiler.BirModule, f: compiler.BirFunction, sig: compiler
         if !is_u8_type(m, elem) { return .None }
         return .Some("blood_rust_host::write_once($fd, ${acc.ro})")
     }
-    if (sig.target_mask & 1) == 0u8 { return .None }
+    if (sig.target_mask & 1u16) == 0u16 { return .None }
     if sig.symbol == "pread" && sig.errno && sig.ret is .Int { scalar: .I64 } && args.len() == 3
         && sig.params.len() == 3 && sig.params[0] is .Int { scalar: .I32 }
         && sig.params[1] is .Slice { writable: true } && sig.params[2] is .Int { scalar: .I64 } {
@@ -1279,6 +1313,13 @@ priv fn stdio_call(m: compiler.BirModule, f: compiler.BirFunction, sig: compiler
         let helper = if sig.symbol == "fsync" { "fsync_fd" } else { "fdatasync_fd" }
         return .Some("blood_rust_host::${helper}($fd)")
     }
+    if sig.symbol == "fchmod" && sig.errno && sig.ret is .Int { scalar: .I32 }
+        && args.len() == 2 && sig.params.len() == 2
+        && sig.params[0] is .Int { scalar: .I32 } && sig.params[1] is .Int { scalar: .U32 } {
+        let fd = i32_call_arg(m, f, args[0], item)? ?? return .None
+        let mode = scalar_call_arg(m, f, args[1], compiler.BirScalar.U32, item)? ?? return .None
+        return .Some("blood_rust_host::fchmod_fd($fd, $mode)")
+    }
     if sig.symbol == "close" && sig.errno && sig.ret is .Int { scalar: .I32 } && args.len() == 1
         && sig.params.len() == 1 && sig.params[0] is .Int { scalar: .I32 } {
         let fd = i32_call_arg(m, f, args[0], item)? ?? return .None
@@ -1306,13 +1347,13 @@ priv fn stdio_call(m: compiler.BirModule, f: compiler.BirFunction, sig: compiler
         let helper = if sig.symbol == "lstat" { "lstat_words" } else { "stat_words" }
         return .Some("blood_rust_host::${helper}($path, $out)")
     }
-    if !(sig.ret is .Int { scalar: .I32 }) || sig.target_mask != 1 { return .None }
+    if !(sig.ret is .Int { scalar: .I32 }) || sig.target_mask != 1u16 { return .None }
     if item == "std.tty_sigpipe_pending" && sig.symbol == "sigpending" && sig.errno && args.len() == 1
         && sig.params[0] is .StructPtr { writable: true, nullable: false } {
         let set = signal_words(m, f, args[0], true, item)? ?? return .None
         return .Some("blood_rust_host::pending($set)")
     }
-    if item != "std.linux_write_fd_no_sigpipe" || args.len() != 3 { return .None }
+    if !(item == "std.linux_write_fd_no_sigpipe" || item == "std.linux_write_fd_no_sigpipe_with" || item == "std.linux_pthread_sigmask") || args.len() != 3 { return .None }
     if sig.symbol == "pthread_sigmask" && !sig.errno && sig.params[0] is .Int { scalar: .I32 }
         && sig.params[1] is .StructPtr { writable: false, nullable: false }
         && sig.params[2] is .StructPtr { writable: true, nullable: false } {

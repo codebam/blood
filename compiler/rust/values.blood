@@ -109,42 +109,9 @@ priv fn view_struct_owned_inner(m: compiler.BirModule, ty: u32) -> Option<u32> {
 }
 
 /// Whether an aggregate type's generated Rust definition needs a lifetime
-/// parameter: only borrowed slice/mut views and view of non-struct values do.
+/// parameter. Aggregates own every field (borrowed slices and views are stored
+/// as owned copies), so their generated Rust type never carries a borrow.
 priv fn nominal_borrows(m: compiler.BirModule, ty: u32, depth: u64 = 0u64) -> bool {
-    if depth > 16u64 || ty.to_u64() >= m.types.len() { return false }
-    let seen: Vec<bool> = Vec.filled<bool>(m.types.len(), false)
-    let frontier: Vec<u32> = [ty]
-    let d = depth
-    while frontier.len() != 0u64 && d <= 16u64 {
-        let next: Vec<u32> = []
-        for t in frontier {
-            let ti = t.to_u64()
-            if ti >= m.types.len() || seen[ti] { continue }
-            seen[ti] = true
-            match m.types[ti] {
-                .View { .. } => match view_struct_owned_inner(m, t) {
-                    .Some(elem) => next.push(elem),
-                    .None => return true,
-                },
-                .Slice { .. } | .Mut { .. } => return true,
-                .Tuple { items } => for c in items { next.push(c) },
-                .Array { elem, .. } | .Buf { elem } => next.push(elem),
-                .Struct { def } => match compiler.struct_at(m, def) {
-                    .Some(row) => for fld in m.structs[row.to_u64()].fields { next.push(fld.ty) },
-                    .None => (),
-                },
-                .Enum { def } => match compiler.enum_at(m, def) {
-                    .Some(row) => for v in m.enums[row.to_u64()].variants {
-                        for fld in v.fields { next.push(fld.ty) }
-                    },
-                    .None => (),
-                },
-                _ => (),
-            }
-        }
-        frontier = next
-        d += 1u64
-    }
     false
 }
 
@@ -177,40 +144,15 @@ priv fn own_shared_slices(m: compiler.BirModule, f: compiler.BirFunction) -> boo
     !type_may_borrow(m, f.return_type)
 }
 
-/// Whether a value of `ty` carries a borrowed slice/view/mutable view, either
-/// directly or inside an aggregate. Such aggregates get a lifetime parameter.
+/// Whether a value of `ty` carries a borrowed slice/view/mutable view.
+/// Aggregates own their fields, so only direct references are stored as
+/// borrows; the depth parameter is kept for callers that recurse.
 priv fn type_has_borrow(m: compiler.BirModule, ty: u32, depth: u64) -> bool {
-    if depth > 16u64 { return false }
-    let seen: Vec<bool> = Vec.filled<bool>(m.types.len(), false)
-    let frontier: Vec<u32> = [ty]
-    let d = depth
-    while frontier.len() != 0u64 && d <= 16u64 {
-        let next: Vec<u32> = []
-        for t in frontier {
-            let ti = t.to_u64()
-            if ti >= m.types.len() || seen[ti] { continue }
-            seen[ti] = true
-            match m.types[ti] {
-                .Slice { .. } | .View { .. } | .Mut { .. } => return true,
-                .Tuple { items } => for c in items { next.push(c) },
-                .Array { elem, .. } | .Buf { elem } => next.push(elem),
-                .Struct { def } => match compiler.struct_at(m, def) {
-                    .Some(row) => for fld in m.structs[row.to_u64()].fields { next.push(fld.ty) },
-                    .None => (),
-                },
-                .Enum { def } => match compiler.enum_at(m, def) {
-                    .Some(row) => for v in m.enums[row.to_u64()].variants {
-                        for fld in v.fields { next.push(fld.ty) }
-                    },
-                    .None => (),
-                },
-                _ => (),
-            }
-        }
-        frontier = next
-        d += 1u64
+    if ty.to_u64() >= m.types.len() { return false }
+    match m.types[ty.to_u64()] {
+        .Slice { .. } | .View { .. } | .Mut { .. } => true,
+        _ => false,
     }
-    false
 }
 
 /// Fail-closed ownership check for a type stored in a buffer: copying it bitwise
@@ -528,12 +470,37 @@ priv fn slot_has_owned_store(m: compiler.BirModule, f: compiler.BirFunction, slo
     false
 }
 
+/// A `.Str` slot in a function that may return borrowed data can keep a borrowed
+/// `&str` when it is never mutated and is only ever assigned from borrowed text.
+priv fn slot_is_borrowed_text(m: compiler.BirModule, f: compiler.BirFunction, slot: u32) -> bool {
+    if slot.to_u64() >= f.slots.len() { return false }
+    let ty = f.slots[slot.to_u64()].ty
+    if ty.to_u64() >= m.types.len() || !(m.types[ty.to_u64()] is .Str) { return false }
+    if slot_mut_used(m, f, slot, 0u64) { return false }
+    let stores = 0u64
+    for block in f.blocks {
+        for inst in block.insts {
+            match inst.op {
+                .StorePlace { place, src } => if place.root == slot {
+                    if place.projections.len() != 0u64 { return false }
+                    if !reg_borrowed(f, src) { return false }
+                    stores += 1u64
+                },
+                .TakeSlot { slot: ts, .. } => if ts == slot { return false },
+                _ => (),
+            }
+        }
+    }
+    stores != 0u64
+}
+
 priv fn slot_kind(m: compiler.BirModule, f: compiler.BirFunction, slot: u32, kinds: KindCache = KindCache { slots: [], regs: [] }) -> CellKind {
     if slot.to_u64() < kinds.slots.len() { return kinds.slots[slot.to_u64()] }
     for p in f.params {
         if p.slot == slot { return param_kind(m, p) }
     }
     let ty = f.slots[slot.to_u64()].ty
+    if !own_shared_slices(m, f) && slot_is_borrowed_text(m, f, slot) { return .SharedBox }
     if own_shared_slices(m, f) && !scalar_like(m, ty) && view_owned_inner(m, ty) is .Some && !slot_mut_used(m, f, slot) { return .OwnedBox }
     if !scalar_like(m, ty) && slot_borrowed(f, slot) {
         let view_like = match m.types[ty.to_u64()] {
@@ -686,7 +653,9 @@ priv fn build_kind_cache(m: compiler.BirModule, f: compiler.BirFunction) -> Kind
             .Some(k) => slot_kinds.push(k),
             .None => {
                 let ty = f.slots[s].ty
-                if own_shared_slices(m, f) && !scalar_like(m, ty) && view_owned_inner(m, ty) is .Some && !slot_mut[s] {
+                if !own_shared_slices(m, f) && slot_is_borrowed_text(m, f, slot) {
+                    slot_kinds.push(.SharedBox)
+                } else if own_shared_slices(m, f) && !scalar_like(m, ty) && view_owned_inner(m, ty) is .Some && !slot_mut[s] {
                     slot_kinds.push(.OwnedBox)
                 } else if !scalar_like(m, ty) && slot_borrowed(f, slot) {
                     let view_like = match m.types[ty.to_u64()] {
@@ -900,7 +869,7 @@ priv fn access_field(m: compiler.BirModule, acc: PlaceAccess, field_idx: u64, fi
         },
         .Slice { .. } | .View { .. } => {
             if writable { fail RustEmitError.Unsupported { item: item.clone(), message: "mutation through a borrowed field" } }
-            let ro = "(*(${field_cell}).as_ref().unwrap())"
+            let ro = owned_field_ref_expr(m, field_cell, field_ty, item)?
             PlaceAccess { ty: field_ty, kind: CellKind.SharedBox, cell: field_cell, ro, raw: "", indexed_owned: false }
         },
         .Closure { .. } => fail RustEmitError.Unsupported { item: item.clone(), message: "stored closure field" },
@@ -1001,7 +970,7 @@ priv fn access_variant(m: compiler.BirModule, acc: PlaceAccess, variant_idx: u32
         },
         .Slice { .. } | .View { .. } => {
             if writable { fail RustEmitError.Unsupported { item: item.clone(), message: "mutation through a borrowed enum field" } }
-            let ro = "(*(${view}).as_ref().unwrap())"
+            let ro = owned_field_ref_expr(m, view, field_ty, item)?
             PlaceAccess { ty: field_ty, kind: CellKind.SharedBox, cell: view, ro, raw: "", indexed_owned: false }
         },
         _ => fail RustEmitError.Unsupported { item: item.clone(), message: "reference enum field" },
@@ -1287,15 +1256,52 @@ priv fn scalar_enum_type(m: compiler.BirModule, ty: u32) -> bool {
     }
 }
 
+/// Owned Rust storage for a borrowed slice or view kept inside an aggregate.
+/// Shared slices become Vec/Bytes, strings become Text, views of aggregates
+/// become owned aggregates, and views of scalars become the scalar value.
+priv fn owned_field_value_type(m: compiler.BirModule, ty: u32, item: str) -> str fails { RustEmitError } {
+    if ty.to_u64() >= m.types.len() { fail RustEmitError.Malformed { item: item.clone(), at: ty.to_u64() } }
+    match m.types[ty.to_u64()] {
+        .Str => basic_type_lt(m, ty, "'a", item)?,
+        .Slice { elem } => if is_u8_type(m, elem) {
+            "blood_rust_runtime::Bytes"
+        } else {
+            "Vec<${elem_slot_type_lt(m, elem, "'a", item)?}>"
+        },
+        .View { elem } => owned_field_value_type(m, elem, item)?,
+        .Struct { .. } | .Tuple { .. } | .Enum { .. } | .Buf { .. } | .Scalar { .. } | .Bool => basic_type_lt(m, ty, "'a", item)?,
+        _ => fail RustEmitError.Unsupported { item: item.clone(), message: "borrowed field ${type_description(m, ty)}" },
+    }
+}
+
+/// Shared-reference expression for an owned borrowed field stored in an aggregate.
+/// The field is an `Option<T>`; slices and strings yield a reference into the
+/// owned bytes and scalars/aggregates yield a reference to the stored value.
+priv fn owned_field_ref_expr(m: compiler.BirModule, cell: str, ty: u32, item: str) -> str fails { RustEmitError } {
+    if ty.to_u64() >= m.types.len() { fail RustEmitError.Malformed { item: item.clone(), at: ty.to_u64() } }
+    match m.types[ty.to_u64()] {
+        .Slice { .. } => "(${cell}).as_ref().unwrap().as_slice()",
+        .View { elem } => owned_view_ref_expr(m, cell, elem, item)?,
+        .Str => "(${cell}).as_ref().unwrap().as_str()",
+        _ => "(${cell}).as_ref().unwrap()",
+    }
+}
+
+priv fn owned_view_ref_expr(m: compiler.BirModule, cell: str, elem: u32, item: str) -> str fails { RustEmitError } {
+    if elem.to_u64() >= m.types.len() { fail RustEmitError.Malformed { item: item.clone(), at: elem.to_u64() } }
+    match m.types[elem.to_u64()] {
+        .Str => "(${cell}).as_ref().unwrap().as_str()",
+        .Slice { .. } => "(${cell}).as_ref().unwrap().as_slice()",
+        .View { elem: inner } => owned_view_ref_expr(m, cell, inner, item)?,
+        _ => "(${cell}).as_ref().unwrap()",
+    }
+}
+
 priv fn field_storage_type(m: compiler.BirModule, ty: u32, item: str) -> str fails { RustEmitError } {
     if scalar_like(m, ty) { return basic_type_lt(m, ty, "'a", item)? }
     match m.types[ty.to_u64()] {
         .Struct { .. } | .Tuple { .. } | .Enum { .. } | .Str | .Buf { .. } | .Array { .. } | .Fn { .. } => "Option<${basic_type_lt(m, ty, "'a", item)?}>",
-        .Slice { .. } => "Option<${rust_ref(m, ty, "'a", false, item)?}>",
-        .View { .. } => match view_struct_owned_inner(m, ty) {
-            .Some(elem) => "Option<${basic_type_lt(m, elem, "'a", item)?}>",
-            .None => "Option<${rust_ref(m, ty, "'a", false, item)?}>",
-        },
+        .Slice { .. } | .View { .. } => "Option<${owned_field_value_type(m, ty, item)?}>",
         .Mut { .. } => fail RustEmitError.Unsupported { item: item.clone(), message: "mutable borrowed field" },
         .Closure { .. } => fail RustEmitError.Unsupported { item: item.clone(), message: "stored closure field" },
         _ => fail RustEmitError.Unsupported { item: item.clone(), message: "reference field" },

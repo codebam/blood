@@ -579,6 +579,11 @@ pub fn read_words_raw(fd: i32, words: &mut [u64], len: u64) -> i64 {
     unsafe { c_read(fd, words.as_mut_ptr().cast(), want as usize) as i64 }
 }
 
+pub fn read_bytes_raw(fd: i32, buf: &mut [u8]) -> i64 {
+    // SAFETY: buf is live exclusive storage for its length.
+    unsafe { c_read(fd, buf.as_mut_ptr().cast(), buf.len()) as i64 }
+}
+
 pub fn fcntl_arg(fd: i32, cmd: i32, arg: i32) -> (i32, i32) {
     // SAFETY: fcntl takes plain descriptor and command integers.
     let rc = unsafe { c_fcntl(fd, cmd, arg) };
@@ -4414,6 +4419,12 @@ pub fn fdatasync_fd(fd: i32) -> (i32, i32) {
     (rc, if rc < 0 { errno() } else { 0 })
 }
 
+pub fn fchmod_fd(fd: i32, mode: u32) -> (i32, i32) {
+    // SAFETY: fchmod takes only the descriptor number and a plain permission mask.
+    let rc = unsafe { c_fchmod(fd, mode as c_uint) };
+    (rc, if rc < 0 { errno() } else { 0 })
+}
+
 pub fn getpagesize() -> i32 {
     // SAFETY: getpagesize has no arguments and no failure mode.
     unsafe { c_getpagesize() }
@@ -4588,6 +4599,8 @@ fn posix_file_wrappers_roundtrip() {
     assert!(st2.iter().any(|&w| w != 0));
     assert_eq!(fsync_fd(fd3), (0, 0));
     assert_eq!(fdatasync_fd(fd3), (0, 0));
+    assert_eq!(fchmod_fd(fd3, 0o600), (0, 0));
+    assert_eq!(fchmod_fd(-1, 0o600), (-1, EBADF));
     assert_eq!(posix_close(fd3), (0, 0));
     assert_eq!(getauxval(15), AUX_PLATFORM_KEY);
     let mut uts = [0u8; 1536];
